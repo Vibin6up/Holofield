@@ -724,6 +724,7 @@ class TestHolofieldPhase0(unittest.TestCase):
                     self.assertIn("HOLOFIELD OBSERVATORY", html)
                     self.assertIn('name="viewport"', html)
                     self.assertIn("Chat &amp; Room", html)
+                    self.assertLess(html.index("card panel-chat"), html.index("card panel-room"))
                 req = urllib.request.Request(f"http://127.0.0.1:{port}/api/control?cmd=speed&val=fast", method="POST")
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     self.assertEqual(resp.status, 200)

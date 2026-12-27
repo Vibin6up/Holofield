@@ -218,7 +218,7 @@ _WEB_HTML = """<!doctype html>
   .tabs { display:none; gap:6px; margin-top:8px; }
   .tabs button { flex:1; min-height:38px; border-radius:8px; border:1px solid #263248; background:#0f172a; color:var(--muted); font-family:inherit; font-size:12px; font-weight:600; cursor:pointer; }
   .tabs button.active { background:#1e293b; color:#f8fafc; border-color:var(--bus); }
-  .grid { display:grid; grid-template-columns:1.15fr 0.95fr 1.15fr; gap:12px; padding:12px; }
+  .dashboard { display:grid; grid-template-columns:repeat(6, minmax(0, 1fr)); gap:12px; padding:12px; }
   .card { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:10px; min-width:0; }
   .card h2 { margin:0 0 8px 0; font-size:11px; text-transform:uppercase; letter-spacing:0.07em; color:var(--muted); display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
   canvas { width:100%; height:auto; display:block; border-radius:8px; background:#070b13; }
@@ -226,8 +226,7 @@ _WEB_HTML = """<!doctype html>
   .bar { background:#0b1220; border-radius:6px; padding:5px 7px; }
   .track { height:5px; background:#1f2937; border-radius:4px; margin-top:3px; overflow:hidden; }
   .fill { height:100%; border-radius:4px; transition:width 0.2s; }
-  .bottom { display:grid; grid-template-columns:1.6fr 1fr; gap:12px; padding:0 12px 14px 12px; }
-  .chat-scroll { height:320px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; padding:4px 2px; -webkit-overflow-scrolling:touch; }
+  .chat-scroll { height:260px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; padding:4px 2px; -webkit-overflow-scrolling:touch; }
   .bubble-row { display:flex; flex-direction:column; max-width:86%; }
   .bubble-row.a { align-self:flex-start; }
   .bubble-row.b { align-self:flex-end; }
@@ -238,24 +237,34 @@ _WEB_HTML = """<!doctype html>
   .bubble-row.b .bubble-meta { text-align:right; }
   .mini-btn { min-height:28px; padding:2px 9px; border-radius:999px; border:1px solid #334155; background:#0f172a; color:var(--muted); font-family:inherit; font-size:10px; cursor:pointer; }
   .mini-btn.on { color:var(--a); border-color:rgba(52,211,153,0.5); }
-  .stats-list { max-height:280px; overflow-y:auto; font-size:12px; line-height:1.5; }
+  .stats-list { max-height:260px; overflow-y:auto; font-size:12px; line-height:1.5; }
   .stat-item { border-bottom:1px solid #182235; padding:6px 2px; }
+  @media (min-width: 901px) {
+    .panel-brain-a { grid-column:1 / 3; grid-row:1; }
+    .panel-room    { grid-column:3 / 5; grid-row:1; }
+    .panel-brain-b { grid-column:5 / 7; grid-row:1; }
+    .panel-chat    { grid-column:1 / 5; grid-row:2; }
+    .panel-stats   { grid-column:5 / 7; grid-row:2; }
+  }
   @media (max-width: 900px) {
-    .tabs { display:flex; }
-    .grid, .bottom { grid-template-columns:1fr; padding:10px; gap:10px; }
-    .bottom { padding-top:0; }
-    .bubble { font-size:15px; }
-    .chat-scroll { height:52vh; min-height:260px; max-height:460px; }
+    header { padding:7px 10px; }
+    h1 { font-size:12px; }
+    .controls button { min-height:34px; padding:4px 10px; font-size:11px; }
+    .tabs { display:flex; margin-top:6px; }
+    .tabs button { min-height:32px; font-size:11px; }
+    .dashboard { display:flex; flex-direction:column; padding:8px; gap:8px; }
+    .card { padding:6px 8px; }
+    .card h2 { margin-bottom:5px; font-size:10px; }
+    .bubble { padding:6px 10px; font-size:14px; line-height:1.25; }
+    .bubble-meta { font-size:9.5px; }
+    .chat-scroll { height:24vh; min-height:145px; max-height:205px; gap:5px; }
+    #room { max-height:31vh; width:auto; max-width:100%; margin:0 auto; }
+    #bus { max-height:54px; width:100%; margin-top:5px !important; }
     body.tab-chat .panel-brain { display:none; }
     body.tab-chat .panel-stats { display:none; }
     body.tab-brains .panel-room { display:none; }
     body.tab-brains .panel-chat { display:none; }
     body.tab-all .panel-brain, body.tab-all .panel-room, body.tab-all .panel-chat, body.tab-all .panel-stats { display:block; }
-    .mobile-order-chat { order:1; }
-    .mobile-order-room { order:2; }
-    .mobile-order-brain-a { order:3; }
-    .mobile-order-brain-b { order:4; }
-    .mobile-order-stats { order:5; }
   }
 </style>
 </head>
@@ -276,36 +285,34 @@ _WEB_HTML = """<!doctype html>
     <button id="tabBtn-all" onclick="setTab('all')">All Panels</button>
   </nav>
 </header>
-<div class="grid">
-  <section class="card panel-brain mobile-order-brain-a">
-    <h2><span style="color:var(--a)">Marmoset-A · 12 Ganglia</span><span id="infoA"></span></h2>
-    <canvas id="brainA" width="460" height="320"></canvas>
-    <div class="bars" id="barsA"></div>
-  </section>
-  <section class="card panel-room mobile-order-room">
-    <h2><span>2D Room &amp; Wave Bus</span><span id="waveInfo"></span></h2>
-    <canvas id="room" width="360" height="240"></canvas>
-    <canvas id="bus" width="360" height="92" style="margin-top:8px;"></canvas>
-  </section>
-  <section class="card panel-brain mobile-order-brain-b">
-    <h2><span style="color:var(--b)">Marmoset-B · 12 Ganglia</span><span id="infoB"></span></h2>
-    <canvas id="brainB" width="460" height="320"></canvas>
-    <div class="bars" id="barsB"></div>
-  </section>
-</div>
-<div class="bottom">
-  <section class="card panel-chat mobile-order-chat">
+<main class="dashboard">
+  <section class="card panel-chat">
     <h2>
       <span>SharedTextChannel · Micro-English Chat</span>
       <button id="btnAutoScroll" class="mini-btn on" onclick="toggleAutoScroll()">Auto-scroll: ON</button>
     </h2>
     <div class="chat-scroll" id="log"></div>
   </section>
-  <section class="card panel-stats mobile-order-stats">
+  <section class="card panel-room">
+    <h2><span>2D Room &amp; Wave Bus</span><span id="waveInfo"></span></h2>
+    <canvas id="room" width="360" height="240"></canvas>
+    <canvas id="bus" width="360" height="92" style="margin-top:8px;"></canvas>
+  </section>
+  <section class="card panel-brain panel-brain-a">
+    <h2><span style="color:var(--a)">Marmoset-A · 12 Ganglia</span><span id="infoA"></span></h2>
+    <canvas id="brainA" width="460" height="320"></canvas>
+    <div class="bars" id="barsA"></div>
+  </section>
+  <section class="card panel-brain panel-brain-b">
+    <h2><span style="color:var(--b)">Marmoset-B · 12 Ganglia</span><span id="infoB"></span></h2>
+    <canvas id="brainB" width="460" height="320"></canvas>
+    <div class="bars" id="barsB"></div>
+  </section>
+  <section class="card panel-stats">
     <h2><span>Holon Growth, Myelin &amp; Vigilance</span></h2>
     <div class="stats-list" id="stats"></div>
   </section>
-</div>
+</main>
 <script>
 const SHORT = {
   sensory_colliculus:'SC', trn_thalamic_gate:'TRN', basal_action_gate:'Basal/PAG',
@@ -583,7 +590,10 @@ def create_web_server(
             self.end_headers()
             self.wfile.write(body)
 
-    server = ThreadingHTTPServer((host, port), Handler)
+    class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+
+    server = ReusableThreadingHTTPServer((host, port), Handler)
     server.stop_event = stop_event  # type: ignore[attr-defined]
     server.world = world  # type: ignore[attr-defined]
     server.bus = bus  # type: ignore[attr-defined]
