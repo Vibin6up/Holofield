@@ -194,3 +194,10 @@ Conceptual & Scientific Attribution:
   - Makino, H., & Sakai, H. (2026, IEEE ICA 2026, arXiv:2612.11008v1) —
     two-agent divergent association temperament asymmetry and normal-mixture
     best-arm racing (deferred Phase 3+ roadmap).
+  - Gazzaniga, M. S. (2000, Brain 123:1293-1326, doi:10.1093/brain/123.7.1293);
+    and Jung-Beeman, M. (2005, Trends Cogn. Sci. 9:512-518,
+    doi:10.1016/j.tics.2005.09.009) — bi-hemispheric fine/coarse coding and
+    callosal integration (deferred Phase 3 roadmap).
+  - NVIDIA Warp (https://github.com/NVIDIA/warp, Apache-2.0) — planned
+    Phase 2/3 differentiable GPU world-simulation and wp.quat/wp.tile kernel
+    tooling.
