@@ -37,7 +37,7 @@ No corporate interest, investor, sponsor, or source of revenue should ever take 
 
 `Holofield` pairs compact, local `Holospheres` with a shared `HolographicWaveBus` following Norbert Wiener's broadcast principle (*"to whom it may concern"*): active microcircuits emit structured signals into a bounded shared medium rather than wiring $O(L^2)$ dense point-to-point channels, and only resonant receivers read them. That pairing addresses three fundamental mathematical obstructions on $(S^{D-1})^L$:
 
-1. **Spatial locality.** Nearest-neighbor coupling delays cross-modal binding by $O(\operatorname{diam})$, whereas dense all-to-all wiring scales as $O(L^2)$. A shared $M$-mode wave bus coordinates ganglia in $O(G \cdot M)$.
+1. **Spatial locality.** Nearest-neighbor coupling delays cross-modal binding by $O(\mathrm{diam})$, whereas dense all-to-all wiring scales as $O(L^2)$. A shared $M$-mode wave bus coordinates ganglia in $O(G \cdot M)$.
 2. **Closed-system Liouville volume lock ($\gamma = 0$).** Pure skew-symmetric unitary precession preserves phase-space measure and cannot contract noise onto attractors. Breaking that lock requires open dissipative relaxation ($\gamma > 0$) paired with a persistent input-injection anchor ($\lambda_{\text{anc}} > 0$) so deep loops do not collapse distinct inputs onto a single trivial pole.
 3. **Single-potential Vainberg reciprocity.** Any vector field derived from a single scalar potential has a symmetric Jacobian ($D\mathbf{F} = (D\mathbf{F})^\top$) and cannot express asymmetric causal order ($A \to B$) or directed encode/retrieve cycles. Breaking reciprocity requires non-potential skew-symmetric precession, non-commutative wave binding, and biphasic gating.
 
