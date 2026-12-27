@@ -763,6 +763,53 @@ class TestHolofieldPhase0(unittest.TestCase):
         # Communication MUST beat mute control on cooperative barter outcomes
         self.assertGreater(int(last_c["learning"]["barters"]), int(last_m["learning"]["barters"]))
 
+    def test_23_no_spatial_freeze_or_dialogue_repetition_loop(self) -> None:
+        world = DualMarmosetWorld(seed=20261227, mode="autonomous", control_mode="contingent")
+        cells_a_late: set[tuple[int, int]] = set()
+        cells_b_late: set[tuple[int, int]] = set()
+        last_frame: dict = {}
+        for s in range(1, 361):
+            last_frame = world.step()
+            if s >= 200:
+                ax, ay = last_frame["brain_a"]["position"]
+                bx, by = last_frame["brain_b"]["position"]
+                cells_a_late.add((int(ax), int(ay)))
+                cells_b_late.add((int(bx), int(by)))
+
+        self.assertIn(world.stage, ("D4", "D5", "D6"))
+        judge = HumanTranscriptJudge()
+        ok, bad = judge.judge_transcript(world.dialogue_log)
+        self.assertTrue(ok, f"Transcript failed judge: {bad}")
+        self.assertEqual(world.channel.turn_ctrl.overlap_count, 0)
+        self.assertEqual(world.lex_a.max_base_drift(), 0.0)
+        self.assertEqual(world.lex_b.max_base_drift(), 0.0)
+
+        # Active spatial mobility well into D4/D5 (no permanent partner_tired freeze)
+        self.assertGreaterEqual(len(cells_a_late), 5, f"Marmoset-A frozen: {cells_a_late}")
+        self.assertGreaterEqual(len(cells_b_late), 5, f"Marmoset-B frozen: {cells_b_late}")
+
+        # Ongoing cooperative puzzle solving & cerebellar convergence
+        lrn = last_frame["learning"]
+        self.assertGreaterEqual(int(lrn["doors_opened"]), 3)
+        self.assertGreaterEqual(int(lrn["barters"]), 3)
+        self.assertLess(float(lrn["cb_err"]), 0.75)
+        self.assertGreater(float(world.agent_a.w_cb.norm().item()), 0.5)
+        self.assertGreater(float(world.agent_b.w_cb.norm().item()), 0.5)
+        da = last_frame["brain_a"]["drives"]
+        db = last_frame["brain_b"]["drives"]
+        self.assertFalse(da["hunger"] >= 0.999 and da["thirst"] >= 0.999)
+        self.assertFalse(db["hunger"] >= 0.999 and db["thirst"] >= 0.999)
+
+        # Varied, non-looping conversation in the final 20 utterances
+        last_20 = world.dialogue_log[-20:]
+        self.assertGreaterEqual(len({m["text"] for m in last_20}), 6)
+        for spk in ("Marmoset-A", "Marmoset-B"):
+            seq = [m["text"] for m in world.dialogue_log[-40:] if m["speaker"] == spk]
+            streak = 1
+            for i in range(1, len(seq)):
+                streak = streak + 1 if seq[i] == seq[i - 1] else 1
+                self.assertLess(streak, 4, f"{spk} repeated '{seq[i]}' {streak} times consecutively")
+
 
 if __name__ == "__main__":
     unittest.main()

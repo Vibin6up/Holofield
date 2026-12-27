@@ -64,6 +64,16 @@ STAGE_MAX_ARITY: Dict[str, int] = {
     "D5": 5,
     "D6": 5,
 }
+# Flechsig-inspired developmental tract myelination: expose feature bands as stages unlock
+STAGE_CTX_LIMIT: Dict[str, int] = {
+    "D0": 4,
+    "D1": 10,
+    "D2": 18,
+    "D3": 23,
+    "D4": 24,
+    "D5": 24,
+    "D6": 24,
+}
 
 # 24-D grounded perceptual, interoceptive, spatial, social & epistemic context features
 CTX_DIM = 24
@@ -113,12 +123,18 @@ class AgentBeliefState:
     partner_uncertainty: float = 1.8
     partner_needs_food: bool = False
     partner_needs_drink: bool = False
-    partner_tired: bool = False
+    partner_tired_ttl: int = 0
+    patrol_idx: int = 0
     known_door_color: str | None = None
     entities: Dict[str, EntityBelief] = field(default_factory=dict)
 
+    @property
+    def partner_tired(self) -> bool:
+        return self.partner_tired_ttl > 0
+
     def decay_uncertainty(self, rate: float = 0.08) -> None:
         self.partner_uncertainty = min(4.0, self.partner_uncertainty + rate)
+        self.partner_tired_ttl = max(0, self.partner_tired_ttl - 1)
         for eb in self.entities.values():
             eb.uncertainty = min(4.0, eb.uncertainty + rate)
 
@@ -162,6 +178,9 @@ class AutonomousMarmosetAgent:
         self.last_ctx: Tensor = torch.zeros((CTX_DIM,), dtype=torch.float32)
         self.last_emitted_mask: Tensor = torch.zeros((len(FULL_VOCAB_34),), dtype=torch.float32)
         self.last_emitted_words: List[str] = []
+        self.vocal_habituation: Tensor = torch.zeros((len(FULL_VOCAB_34),), dtype=torch.float32)
+        self.recent_utterances: List[str] = []
+        self.last_spoken_ctx: Tensor | None = None
         self.last_action: int = 6  # wait
         self.last_intended_targets: List[str] = []
         self.partner_utterance_pending: str = ""
@@ -174,11 +193,14 @@ class AutonomousMarmosetAgent:
         self.belief.held_item = None
         self.belief.partner_needs_food = False
         self.belief.partner_needs_drink = False
-        self.belief.partner_tired = False
+        self.belief.partner_tired_ttl = 0
         self.belief.decay_uncertainty(rate=0.6)
         self.last_cb_input = None
         self.last_cb_pred = None
         self.vocal_trace.reset()
+        self.vocal_habituation.zero_()
+        self.recent_utterances.clear()
+        self.last_spoken_ctx = None
         self.last_emitted_mask.zero_()
         self.last_emitted_words = []
 
@@ -188,6 +210,12 @@ class AutonomousMarmosetAgent:
         self.w_vocal = torch.randn((CTX_DIM, len(FULL_VOCAB_34)), generator=self.rng, dtype=torch.float32) * 0.02
         self.w_cb.zero_()
         self.vocal_trace.reset()
+        self.vocal_habituation.zero_()
+        self.recent_utterances.clear()
+        self.last_spoken_ctx = None
+        self.belief.partner_tired_ttl = 0
+        self.belief.patrol_idx = 0
+        self.belief.known_door_color = None
         self.locked_vocab_words.clear()
         self.danger_nogo.clear()
         self.vocal_attempts = 0
@@ -203,6 +231,7 @@ class AutonomousMarmosetAgent:
         partner_visible_pos: Tuple[float, float] | None,
         room_w: int,
         room_h: int,
+        stage: str = "D5",
     ) -> Tuple[Tensor, Tensor, List[str]]:
         """Update local belief map, online cerebellar model, and build (ctx[24], obs[12], target_words)."""
         self.belief.decay_uncertainty(rate=0.05)
@@ -244,17 +273,17 @@ class AutonomousMarmosetAgent:
                 self.danger_nogo[(int(o["pos"][0]), int(o["pos"][1]))] = max(
                     self.danger_nogo.get((int(o["pos"][0]), int(o["pos"][1])), 0.0), 0.7
                 )
-            elif kind == "food":
+            elif kind == "food" and dist <= 2.5:
                 near_food = 1.0
                 if color == "red":
                     is_red = 1.0
                 dx_ref, dy_ref = ox - ax, oy - ay
-            elif kind == "drink":
+            elif kind == "drink" and dist <= 2.5:
                 near_drink = 1.0
                 if color == "blue":
                     is_blue = 1.0
                 dx_ref, dy_ref = ox - ax, oy - ay
-            elif kind == "key":
+            elif kind == "key" and dist <= 2.5:
                 near_key = 1.0
                 if color == "blue":
                     is_blue = 1.0
@@ -264,22 +293,30 @@ class AutonomousMarmosetAgent:
                     want_press = 1.0
                 dx_ref, dy_ref = ox - ax, oy - ay
             elif kind == "door":
-                near_door = 1.0
-                if locked:
-                    is_locked = 1.0
-                    self.belief.known_door_color = color
-                else:
-                    is_open = 1.0
-                if color == "blue":
-                    is_blue = 1.0
-                elif color == "red":
-                    is_red = 1.0
-                dx_ref, dy_ref = ox - ax, oy - ay
+                if dist <= 2.8:
+                    if locked:
+                        self.belief.known_door_color = color
+                    else:
+                        self.belief.known_door_color = None
+                if dist <= 2.5:
+                    near_door = 1.0
+                    if locked:
+                        is_locked = 1.0
+                    else:
+                        is_open = 1.0
+                    if color == "blue":
+                        is_blue = 1.0
+                    elif color == "red":
+                        is_red = 1.0
+                    dx_ref, dy_ref = ox - ax, oy - ay
 
         if partner_visible_pos is not None:
             self.belief.partner_pos = partner_visible_pos
             self.belief.partner_uncertainty = 0.05
             dx_ref, dy_ref = partner_visible_pos[0] - ax, partner_visible_pos[1] - ay
+
+        if abs(dx_ref) <= 0.35 and abs(dy_ref) <= 0.35 and self.last_action in (0, 1, 2, 3):
+            dx_ref, dy_ref = ACTION_DELTAS[self.last_action]
 
         if abs(dx_ref) >= abs(dy_ref) and abs(dx_ref) > 0.35:
             if dx_ref > 0:
@@ -294,6 +331,18 @@ class AutonomousMarmosetAgent:
                 dir_n = 1.0
             want_go = 1.0
 
+        # Active quest / inventory grounding so color/door queries and offers stay grounded
+        if self.belief.known_door_color == "red":
+            is_red = max(is_red, 0.55)
+            is_locked = max(is_locked, 0.55)
+        elif self.belief.known_door_color == "blue":
+            is_blue = max(is_blue, 0.55)
+            is_locked = max(is_locked, 0.55)
+        if self.belief.held_item == "food":
+            is_red = max(is_red, 0.55)
+        elif self.belief.held_item == "drink":
+            is_blue = max(is_blue, 0.55)
+
         # Interoceptive drives
         h = self.brain.drives.hunger
         th = self.brain.drives.thirst
@@ -306,39 +355,46 @@ class AutonomousMarmosetAgent:
         there_flag = 1.0 if (partner_visible_pos is None and (near_door or high_unc)) else 0.0
         done_flag = 1.0 if (is_open > 0.5 or (h < 0.32 and th < 0.32 and ad < 0.45)) else 0.0
         wait_flag = 1.0 if self.belief.partner_tired else 0.0
-        yes_flag = 1.0 if (not near_danger and not is_tired and (want_give or is_open or done_flag)) else 0.0
-        no_flag = 1.0 if (is_locked or (near_danger and not is_tired)) else 0.0
+        yes_flag = 1.0 if (
+            near_danger < 0.5
+            and is_tired < 0.5
+            and (near_food > 0.5 or near_drink > 0.5 or want_give > 0.5 or is_open > 0.5 or done_flag > 0.5)
+        ) else 0.0
+        no_flag = 1.0 if (near_danger < 0.5 and is_tired < 0.5 and yes_flag < 0.5) else 0.0
 
-        # 24-D grounded context vector
+        # 24-D grounded context vector (phasic primary stimuli weighted above tonic 'see')
         ctx = torch.tensor(
             [
-                near_danger,   # 0
-                is_tired,      # 1
-                yes_flag,      # 2
-                no_flag,       # 3
-                near_food,     # 4
-                near_drink,    # 5
-                near_key,      # 6
-                near_door,     # 7
-                is_need,       # 8
-                1.0 if len(seen_names) > 0 else 0.0,  # 9: see
-                is_red,        # 10
-                is_blue,       # 11
-                is_open,       # 12
-                is_locked,     # 13
-                has_obj,       # 14: have
-                want_go,       # 15: go
-                want_press,    # 16: press
-                want_give,     # 17: give
-                dir_n,         # 18: north
-                dir_s,         # 19: south
-                dir_e,         # 20: east
-                dir_w,         # 21: west
-                high_unc,      # 22: ? / where
+                1.5 * near_danger,   # 0
+                1.4 * is_tired,      # 1
+                1.2 * yes_flag,      # 2
+                1.1 * no_flag,       # 3
+                near_food,           # 4
+                near_drink,          # 5
+                near_key,            # 6
+                near_door,           # 7
+                is_need,             # 8
+                0.65 if len(seen_names) > 0 else 0.0,  # 9: see
+                is_red,              # 10
+                is_blue,             # 11
+                is_open,             # 12
+                is_locked,           # 13
+                has_obj,             # 14: have
+                want_go,             # 15: go
+                want_press,          # 16: press
+                want_give,           # 17: give
+                dir_n,               # 18: north
+                dir_s,               # 19: south
+                dir_e,               # 20: east
+                dir_w,               # 21: west
+                high_unc,            # 22: ? / where
                 0.6 * here_flag + 0.4 * there_flag + 0.5 * wait_flag + 0.5 * done_flag,  # 23: deixis/turn
             ],
             dtype=torch.float32,
         )
+        ctx_limit = STAGE_CTX_LIMIT.get(stage, CTX_DIM)
+        if ctx_limit < CTX_DIM:
+            ctx[ctx_limit:] = 0.0
         nrm = ctx.norm().clamp_min(1e-6)
         ctx = ctx / nrm
 
@@ -363,7 +419,8 @@ class AutonomousMarmosetAgent:
         # Online cerebellar climbing-fiber update via normalized LMS (zero BPTT, stable)
         if self.last_cb_pred is not None and self.last_cb_input is not None:
             e_cf = obs - self.last_cb_pred
-            self.last_cb_err_norm = min(1.5, float(e_cf.norm().item()))
+            raw_err = min(1.5, float(e_cf.norm().item()) / math.sqrt(float(OBS_DIM)))
+            self.last_cb_err_norm = 0.65 * self.last_cb_err_norm + 0.35 * raw_err
             denom = 0.5 + float((self.last_cb_input * self.last_cb_input).sum().item())
             self.w_cb = self.w_cb + (self.eta_cb / denom) * torch.outer(e_cf, self.last_cb_input)
             self.w_cb.clamp_(-1.0, 1.0)
@@ -379,13 +436,13 @@ class AutonomousMarmosetAgent:
         else:
             targets.append("no")
 
-        if near_food > 0.5 or h >= 0.55:
+        if near_food > 0.5 or h >= 0.48 or self.belief.held_item == "food":
             targets.append("food")
-        if near_drink > 0.5 or th >= 0.55:
+        if near_drink > 0.5 or th >= 0.48 or self.belief.held_item == "drink":
             targets.append("drink")
-        if near_key > 0.5:
+        if near_key > 0.5 or self.belief.known_door_color is not None:
             targets.append("key")
-        if near_door > 0.5:
+        if near_door > 0.5 or self.belief.known_door_color is not None:
             targets.append("door")
         if is_need > 0.5:
             targets.append("need")
@@ -450,6 +507,8 @@ class AutonomousMarmosetAgent:
             self.last_emitted_words = []
             return "", []
 
+        self.vocal_habituation.mul_(0.55)
+        self.vocal_habituation.clamp_(0.0, 1.4)
         vocab = unlocked_words_for_stage(stage)
         max_arity = STAGE_MAX_ARITY.get(stage, 1)
         idx_list = [WORD_TO_IDX[w] for w in vocab]
@@ -457,17 +516,16 @@ class AutonomousMarmosetAgent:
 
         # Disynaptic cerebello-striatal precision shifts smoothly from exploration to sharp recall
         beta_pi = cerebello_striatal_precision(self.beta_0, min(1.0, self.last_cb_err_norm))
-        # Early stage / untrained weights sample broadly (babble); learned weights sharpen naturally
-        temp = max(0.28, 1.25 / max(0.8, beta_pi))
-        sel_logits = logits_full[idx_list] / temp
-        probs = torch.softmax(sel_logits, dim=-1)
+        # Keep minimum exploration temperature so softmax never collapses into a deterministic loop
+        temp = max(0.34, 1.15 / max(0.8, beta_pi))
+        hab_scale = 0.0 if stage in ("D0", "D1") else (0.15 if stage in ("D2", "D3") else 0.42)
 
-        if max_arity == 1:
-            # Sample 1-word proto-call directly from learned neural distribution (genuine babble at D0!)
-            chosen_local = int(torch.multinomial(probs, num_samples=1, generator=self.rng).item())
-            chosen = [vocab[chosen_local]]
-        else:
-            # Sample up to max_arity distinct words across distinct thematic roles
+        def _sample_words(adj_logits: Tensor) -> List[str]:
+            sel_logits = adj_logits[idx_list] / temp
+            probs = torch.softmax(sel_logits, dim=-1)
+            if max_arity == 1:
+                chosen_local = int(torch.multinomial(probs, num_samples=1, generator=self.rng).item())
+                return [vocab[chosen_local]]
             k_pick = min(max_arity, len(vocab))
             draw_idx = torch.multinomial(probs, num_samples=k_pick, replacement=False, generator=self.rng).tolist()
             by_role: Dict[str, str] = {}
@@ -476,22 +534,27 @@ class AutonomousMarmosetAgent:
                 role = WORD_ROLE.get(w, "EPIST")
                 if role not in by_role:
                     by_role[role] = w
-            chosen = [by_role[r] for r in ROLE_ORDER if r in by_role][:max_arity]
+            return [by_role[r] for r in ROLE_ORDER if r in by_role][:max_arity]
 
-            # 1-step RSA brevity pruning when partner already expects the bare noun
-            if len(chosen) >= 2 and "blue" in chosen and "key" in chosen and self.belief.known_door_color is None:
-                utt_rsa, _ = rsa_select_utterance(
-                    target_id="blue_key",
-                    candidates=("key", "blue key"),
-                    candidate_semantics={
-                        "key": {"blue_key": 1.0, "box": 0.0},
-                        "blue key": {"blue_key": 1.0, "box": 0.0},
-                    },
-                    partner_prior={"blue_key": 0.5, "box": 0.5},
-                    lambda_cost=0.08,
-                )
-                if utt_rsa == "key":
-                    chosen = [w for w in chosen if w != "blue"]
+        chosen = _sample_words(logits_full - hab_scale * self.vocal_habituation)
+        if max_arity >= 3 and self.recent_utterances and " ".join(chosen) == self.recent_utterances[-1]:
+            # Stronger short-term depression re-sample to avoid exact back-to-back self-repeat
+            chosen = _sample_words(logits_full - 0.78 * self.vocal_habituation)
+
+        # 1-step RSA brevity pruning when partner already expects the bare noun
+        if len(chosen) >= 2 and "blue" in chosen and "key" in chosen and self.belief.known_door_color is None:
+            utt_rsa, _ = rsa_select_utterance(
+                target_id="blue_key",
+                candidates=("key", "blue key"),
+                candidate_semantics={
+                    "key": {"blue_key": 1.0, "box": 0.0},
+                    "blue key": {"blue_key": 1.0, "box": 0.0},
+                },
+                partner_prior={"blue_key": 0.5, "box": 0.5},
+                lambda_cost=0.08,
+            )
+            if utt_rsa == "key":
+                chosen = [w for w in chosen if w != "blue"]
 
         # Pre-vocal corollary discharge check on single/multi-word frames
         role_map = {WORD_ROLE.get(w, "EPIST"): w for w in chosen}
@@ -499,15 +562,34 @@ class AutonomousMarmosetAgent:
         if not ok_cor and len(chosen) > 1:
             chosen = chosen[:1]
 
+        text = " ".join(chosen)
+        # Pragmatic silence gate: suppress verbatim repetition when context barely moved (D4-D6)
+        if (
+            stage in ("D4", "D5", "D6")
+            and self.recent_utterances
+            and text == self.recent_utterances[-1]
+            and self.last_spoken_ctx is not None
+            and float((ctx - self.last_spoken_ctx).norm().item()) < 0.08
+        ):
+            self.vocal_trace.step(torch.zeros_like(self.w_vocal))
+            self.last_emitted_mask.zero_()
+            self.last_emitted_words = []
+            return "", []
+
         # Record strict causal Yagishita eligibility trace (exactly 1 step per tick; peak at Delta_t = 2)
         mask = torch.zeros((len(FULL_VOCAB_34),), dtype=torch.float32)
         for w in chosen:
-            mask[WORD_TO_IDX[w]] = 1.0
+            w_idx = WORD_TO_IDX[w]
+            mask[w_idx] = 1.0
+            self.vocal_habituation[w_idx] += 1.0
         self.vocal_trace.step(torch.outer(ctx, mask))
         self.last_emitted_mask = mask
         self.last_emitted_words = list(chosen)
+        self.recent_utterances.append(text)
+        if len(self.recent_utterances) > 6:
+            self.recent_utterances = self.recent_utterances[-6:]
+        self.last_spoken_ctx = ctx.clone()
 
-        text = " ".join(chosen)
         return text, chosen
 
     def apply_delayed_vocal_feedback(
@@ -529,7 +611,9 @@ class AutonomousMarmosetAgent:
         # Update vocal weights purely through delayed eligibility * signed RPE
         eff_rpe = da_rpe
         self.w_vocal = self.w_vocal + self.eta_vocal * eff_rpe * elig
-        self.w_vocal.clamp_(-4.5, 4.5)
+        self.w_vocal.clamp_(-3.5, 3.5)
+        col_norms = self.w_vocal.norm(dim=0, keepdim=True).clamp_min(2.6)
+        self.w_vocal.mul_(2.6 / col_norms)
         self.brain.opal.update(action_idx=0, da_rpe=eff_rpe, eligibility=min(1.0, elig_norm))
         # Update 3-factor OMP-1 myelin on rewarded vocal/social tracts only
         if not yoked and eff_rpe > 0.05:
@@ -556,20 +640,32 @@ class AutonomousMarmosetAgent:
         self.brain.last_src_tag = "PARTNER_TESTIMONY"
         self.brain.partner_reliability = self.reliability.reliability
 
-        if "drink" in toks or "thirsty" in toks:
+        if ("drink" in toks or "thirsty" in toks) and not ("have" in toks and "need" not in toks):
             self.belief.partner_needs_drink = True
-        if "food" in toks or "hungry" in toks:
+        if ("food" in toks or "hungry" in toks) and not ("have" in toks and "need" not in toks):
             self.belief.partner_needs_food = True
         if "tired" in toks:
-            self.belief.partner_tired = True
-        if "red" in toks and ("door" in toks or "locked" in toks):
+            self.belief.partner_tired_ttl = 2
+        else:
+            self.belief.partner_tired_ttl = 0
+        if "red" in toks and any(w in toks for w in ("door", "locked", "key", "press")):
             self.belief.known_door_color = "red"
-        if "blue" in toks and ("door" in toks or "locked" in toks):
+        if "blue" in toks and any(w in toks for w in ("door", "locked", "key", "press")):
             self.belief.known_door_color = "blue"
         if speaker_pos is not None and ("here" in toks or "there" in toks or any(d in toks for d in ("north", "south", "east", "west"))):
             self.belief.partner_pos = speaker_pos
             self.belief.partner_uncertainty = max(0.15, self.belief.partner_uncertainty * (1.0 - 0.5 * vig))
         return vig
+
+    def _finalize_action(self, action: int) -> int:
+        """Record cerebellar forward-model input/prediction on every action path."""
+        a_oh = torch.zeros((N_ACTIONS,), dtype=torch.float32)
+        a_oh[action] = 1.0
+        cb_in = torch.cat((self.last_ctx, a_oh), dim=0)
+        self.last_cb_input = cb_in
+        self.last_cb_pred = self.w_cb @ cb_in
+        self.last_action = action
+        return action
 
     def select_action(
         self,
@@ -578,43 +674,101 @@ class AutonomousMarmosetAgent:
         door_pos: Tuple[int, int],
         door_locked: bool,
     ) -> int:
-        """Select motor/social action via closed-form continuous EFE + OpAL* danger avoidance."""
+        """Select motor/social action via wall-aware routing + closed-form EFE + OpAL* avoidance."""
         ax, ay = self.brain.position[0], self.brain.position[1]
         h = self.brain.drives.hunger
         th = self.brain.drives.thirst
         ad = self.brain.sleep.astro.mean_adenosine
+        door_cx = float(door_pos[0]) + 0.5
 
-        # Sleep automatically when adenosine saturates near NREM threshold
+        def _across_wall(ty: float) -> bool:
+            return (ay < 2.0 < ty) or (ty < 2.0 < ay)
+
+        # 1. Sleep automatically when adenosine saturates near NREM threshold
         if ad >= 0.65:
-            self.last_action = 7
-            return 7
+            return self._finalize_action(7)
+        # 2. Brief bounded wait when partner just signaled tired
         if self.belief.partner_tired:
-            self.last_action = 6
-            return 6
+            return self._finalize_action(6)
 
-        # Decide pragmatic target from internal drives & beliefs
-        goal_pos: Tuple[float, float] | None = None
-        if self.belief.held_item == "drink" and self.belief.partner_needs_drink and self.belief.partner_pos:
-            goal_pos = self.belief.partner_pos
-            if math.hypot(goal_pos[0] - ax, goal_pos[1] - ay) < 1.8:
-                self.last_action = 4
-                return 4
-        elif self.belief.held_item == "food" and self.belief.partner_needs_food and self.belief.partner_pos:
-            goal_pos = self.belief.partner_pos
-            if math.hypot(goal_pos[0] - ax, goal_pos[1] - ay) < 1.8:
-                self.last_action = 4
-                return 4
-        elif th >= h and "drink" in self.belief.entities:
-            goal_pos = self.belief.entities["drink"].pos
-        elif h > th and "food" in self.belief.entities:
-            goal_pos = self.belief.entities["food"].pos
-        elif door_locked and self.belief.known_door_color:
-            k_name = f"{self.belief.known_door_color}_key"
-            if k_name in self.belief.entities:
-                goal_pos = self.belief.entities[k_name].pos
-                if math.hypot(goal_pos[0] - ax, goal_pos[1] - ay) < 1.2:
-                    self.last_action = 5  # press matching key/lever!
-                    return 5
+        # 3. Reachable local drive satisfaction or spare ration pickup (never across a locked wall)
+        raw_goal: Tuple[float, float] | None = None
+        if (
+            "food" in self.belief.entities
+            and not (door_locked and _across_wall(self.belief.entities["food"].pos[1]))
+            and (h > 0.38 or (self.belief.held_item is None and self.belief.partner_needs_food))
+        ):
+            raw_goal = self.belief.entities["food"].pos
+        elif (
+            "drink" in self.belief.entities
+            and not (door_locked and _across_wall(self.belief.entities["drink"].pos[1]))
+            and (th > 0.38 or (self.belief.held_item is None and self.belief.partner_needs_drink))
+        ):
+            raw_goal = self.belief.entities["drink"].pos
+        # 4. Cooperative barter delivery when door is OPEN or partner is on the same side
+        elif (
+            (
+                (self.belief.held_item == "drink" and self.belief.partner_needs_drink)
+                or (self.belief.held_item == "food" and self.belief.partner_needs_food)
+            )
+            and self.belief.partner_pos is not None
+            and not (door_locked and _across_wall(self.belief.partner_pos[1]))
+        ):
+            p_goal = self.belief.partner_pos
+            if math.hypot(p_goal[0] - ax, p_goal[1] - ay) < 2.0:
+                if self.last_action == 4:
+                    # Already attempted GIVE last tick and still adjacent: clear stale need & resume foraging
+                    if self.belief.held_item == "food":
+                        self.belief.partner_needs_food = False
+                    elif self.belief.held_item == "drink":
+                        self.belief.partner_needs_drink = False
+                else:
+                    return self._finalize_action(4)
+            else:
+                raw_goal = p_goal
+
+        # 5. Locked-door inspection & key-unlock priority
+        if raw_goal is None and door_locked:
+            if self.belief.known_door_color is None:
+                raw_goal = (door_cx, 1.35 if ay < 2.0 else 2.65)
+            else:
+                k_name = f"{self.belief.known_door_color}_key"
+                if k_name in self.belief.entities and not _across_wall(self.belief.entities[k_name].pos[1]):
+                    k_pos = self.belief.entities[k_name].pos
+                    if math.hypot(k_pos[0] - ax, k_pos[1] - ay) < 1.25:
+                        return self._finalize_action(5)
+                    raw_goal = k_pos
+                else:
+                    wps = (
+                        ((1.5, 1.0), (4.5, 1.35), (6.5, 1.0))
+                        if ay < 2.0
+                        else ((2.0, 4.3), (4.5, 2.65), (6.2, 4.3))
+                    )
+                    wp = wps[self.belief.patrol_idx % len(wps)]
+                    if math.hypot(wp[0] - ax, wp[1] - ay) < 0.9:
+                        self.belief.patrol_idx = (self.belief.patrol_idx + 1) % len(wps)
+                        wp = wps[self.belief.patrol_idx % len(wps)]
+                    raw_goal = wp
+
+        # 6. Cross-room foraging or full-room exploration when door is OPEN
+        if raw_goal is None:
+            if th >= h and "drink" in self.belief.entities:
+                raw_goal = self.belief.entities["drink"].pos
+            elif "food" in self.belief.entities:
+                raw_goal = self.belief.entities["food"].pos
+            else:
+                full_wps = ((1.5, 1.0), (6.5, 1.0), (4.5, 2.0), (2.0, 4.4), (6.2, 4.4))
+                wp = full_wps[self.belief.patrol_idx % len(full_wps)]
+                if math.hypot(wp[0] - ax, wp[1] - ay) < 0.9:
+                    self.belief.patrol_idx = (self.belief.patrol_idx + 1) % len(full_wps)
+                    wp = full_wps[self.belief.patrol_idx % len(full_wps)]
+                raw_goal = wp
+
+        # 7. Doorway waypoint routing across y = 2.0
+        goal_pos: Tuple[float, float] | None = raw_goal
+        if raw_goal is not None and _across_wall(raw_goal[1]):
+            if not door_locked and abs(ax - door_cx) > 0.65:
+                goal_pos = (door_cx, 2.0)
 
         best_a = 6
         best_g = 1e9
@@ -623,10 +777,15 @@ class AutonomousMarmosetAgent:
             dx, dy = ACTION_DELTAS[a]
             nx = max(0.4, min(room_w - 0.4, ax + dx * 0.85))
             ny = max(0.4, min(room_h - 0.4, ay + dy * 0.85))
+            crossing = (ay < 2.0 <= ny) or (ny <= 2.0 < ay)
+            blocked = crossing and (door_locked or abs(nx - door_cx) > 0.75)
+            wall_pen = 0.0
+            if blocked:
+                ny = ay
+                wall_pen = 0.45
             dist_term = 0.0
             if goal_pos is not None:
-                dist_term = 0.35 * math.hypot(goal_pos[0] - nx, goal_pos[1] - ny)
-            # Small curiosity / epistemic bonus pulling toward less-visited coordinates
+                dist_term = 0.42 * math.hypot(goal_pos[0] - nx, goal_pos[1] - ny)
             unc_info = 0.25 if (dx != 0.0 or dy != 0.0) else 0.02
             tile_nogo = self.danger_nogo.get((int(nx), int(ny)), 0.0)
             mu_m = torch.tensor([max(0.0, h + dist_term * 0.2), max(0.0, th + dist_term * 0.2), ad], dtype=torch.float64)
@@ -638,22 +797,14 @@ class AutonomousMarmosetAgent:
                 sigma_meters_diag=torch.full((3,), 0.04, dtype=torch.float64),
                 sigma_state=sigma_s,
                 obs_info_matrix=obs_info,
-                action_cost=0.05 + 1.8 * tile_nogo + (0.25 if a == 6 else 0.0),
+                action_cost=0.05 + wall_pen + 1.8 * tile_nogo + (0.25 if a == 6 else 0.0),
             )
-            # Mild seeded exploration noise when cerebellar uncertainty is high
             noise = float(torch.randn((), generator=self.rng).item()) * min(0.28, 0.12 + 0.15 * self.last_cb_err_norm)
             if g_val + noise < best_g:
                 best_g = g_val + noise
                 best_a = a
 
-        # Store input/prediction for next step's online cerebellar update
-        a_oh = torch.zeros((N_ACTIONS,), dtype=torch.float32)
-        a_oh[best_a] = 1.0
-        cb_in = torch.cat((self.last_ctx, a_oh), dim=0)
-        self.last_cb_input = cb_in
-        self.last_cb_pred = self.w_cb @ cb_in
-        self.last_action = best_a
-        return best_a
+        return self._finalize_action(best_a)
 
 
 __all__ = [

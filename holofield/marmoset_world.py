@@ -123,16 +123,54 @@ class DualMarmosetWorld:
         self._total_attempts: int = 0
         self.barter_count: int = 0
         self.doors_opened: int = 0
+        self._ticks_open: int = 0
 
     def _build_objects(self) -> List[WorldObject]:
         return [
             WorldObject("food", "red", (1, 0), "food"),
             WorldObject("drink", "blue", (6, 5), "drink"),
             WorldObject("blue_key", "blue", (2, 4), "key"),
-            WorldObject("red_key", "red", (5, 4), "key"),
+            WorldObject("red_key", "red", (6, 0), "key"),
             WorldObject("door", self.required_key_color, self.door_pos, "door", locked=True),
             WorldObject("danger", "red", (3, 3), "danger"),
         ]
+
+    def _respawn_episode_objects(self) -> None:
+        """Relocate resources, keys, and danger across north/south rooms and re-lock door."""
+        erng = self.rng.py("env")
+        north_tiles = [(x, y) for y in (0, 1) for x in (0, 1, 2, 5, 6, 7)]
+        south_tiles = [(x, y) for y in (3, 4, 5) for x in (0, 1, 2, 3, 5, 6, 7) if (x, y) != (4, 3)]
+        n_pick = erng.sample(north_tiles, 2)
+        s_pick = erng.sample(south_tiles, 3)
+        n_key_color, s_key_color = ("red", "blue") if erng.random() < 0.5 else ("blue", "red")
+        red_key_pos = n_pick[1] if n_key_color == "red" else s_pick[1]
+        blue_key_pos = n_pick[1] if n_key_color == "blue" else s_pick[1]
+        has_north = (self.brain_a.position[1] < 2.0) or (self.brain_b.position[1] < 2.0)
+        has_south = (self.brain_a.position[1] >= 2.0) or (self.brain_b.position[1] >= 2.0)
+        if has_north and not has_south:
+            self.required_key_color = n_key_color
+        elif has_south and not has_north:
+            self.required_key_color = s_key_color
+        else:
+            self.required_key_color = "red" if self.required_key_color == "blue" else "blue"
+        self.objects = [
+            WorldObject("food", "red", n_pick[0], "food"),
+            WorldObject("drink", "blue", s_pick[0], "drink"),
+            WorldObject("blue_key", "blue", blue_key_pos, "key"),
+            WorldObject("red_key", "red", red_key_pos, "key"),
+            WorldObject("door", self.required_key_color, self.door_pos, "door", locked=True),
+            WorldObject("danger", "red", s_pick[2], "danger"),
+        ]
+        self._ticks_open = 0
+        for br in (self.brain_a, self.brain_b):
+            if 1.80 <= br.position[1] <= 2.20:
+                br.position[1] = 1.65 if br.position[1] < 2.0 else 2.35
+        for ag in (self.agent_a, self.agent_b):
+            ag.belief.known_door_color = None
+            ag.danger_nogo.clear()
+            ag.belief.decay_uncertainty(rate=1.2)
+            ag.last_cb_input = None
+            ag.last_cb_pred = None
 
     def reset_to_d0(self) -> Dict[str, object]:
         """Reset autonomous Marmoset brains back to raw D0 babble."""
@@ -147,6 +185,7 @@ class DualMarmosetWorld:
         self._total_attempts = 0
         self.barter_count = 0
         self.doors_opened = 0
+        self._ticks_open = 0
         self.channel = SharedTextChannel()
         self.objects = self._build_objects()
         self.agent_a.reset_to_d0(seed=self.rng.subseed("agent_a") + 7)
@@ -232,9 +271,12 @@ class DualMarmosetWorld:
             dist = math.hypot(ox - ax, oy - ay)
             # Occlude objects across dividing wall y=2 when door is locked (except door itself)
             across_wall = (ay < 2.0 < oy) or (oy < 2.0 < ay)
-            if o.kind != "door" and door_locked and across_wall:
-                continue
-            if dist <= sight_radius or o.kind == "door":
+            if o.kind == "door":
+                if dist <= sight_radius + 0.5:
+                    out.append(
+                        {"name": o.name, "kind": o.kind, "color": o.color, "pos": list(o.pos), "locked": o.locked}
+                    )
+            elif not (door_locked and across_wall) and dist <= sight_radius:
                 out.append(
                     {"name": o.name, "kind": o.kind, "color": o.color, "pos": list(o.pos), "locked": o.locked}
                 )
@@ -297,7 +339,8 @@ class DualMarmosetWorld:
                 rpe = self._yoked_reward_ring[(t + len(item["words"])) % len(self._yoked_reward_ring)]  # type: ignore[arg-type]
                 spk_agent.apply_delayed_vocal_feedback(rpe, grounded_hit=False, yoked=True, advance_trace=not is_spk_now)
             else:
-                rpe = 0.90 if hit else -0.65
+                frac = float(item.get("frac", 1.0 if hit else 0.0))
+                rpe = (0.38 + 0.62 * frac) if hit else (-0.62 + 0.35 * frac)
                 spk_agent.apply_delayed_vocal_feedback(rpe, grounded_hit=hit, yoked=False, advance_trace=not is_spk_now)
                 spk_agent.reliability.observe_outcome(hit)
                 if hit:
@@ -325,10 +368,10 @@ class DualMarmosetWorld:
         p_dist = math.hypot(self.brain_a.position[0] - self.brain_b.position[0], self.brain_a.position[1] - self.brain_b.position[1])
         can_see_partner = (not door.locked) or p_dist <= 2.6
         ctx_a, _, targets_a = self.agent_a.update_perception(
-            vis_a, tuple(self.brain_b.position) if can_see_partner else None, self.width, self.height
+            vis_a, tuple(self.brain_b.position) if can_see_partner else None, self.width, self.height, stage=self.stage
         )
         ctx_b, _, targets_b = self.agent_b.update_perception(
-            vis_b, tuple(self.brain_a.position) if can_see_partner else None, self.width, self.height
+            vis_b, tuple(self.brain_a.position) if can_see_partner else None, self.width, self.height, stage=self.stage
         )
 
         # 3. Antiphase unscripted speaking (A speaks on odd ticks, B speaks on even ticks)
@@ -338,16 +381,16 @@ class DualMarmosetWorld:
         if text_a:
             self._emit_turn(self.brain_a, self.brain_b, text_a, self.agent_b.reliability)
             self.agent_b.decode_partner_utterance(text_a, tuple(self.brain_a.position))
-            # Honest strict grounding: >= 67% of emitted words must match live perceptual targets
+            # Honest strict grounding: >= 2/3 of emitted words must match live perceptual targets
             frac_a = sum(1 for w in words_a if w in targets_a) / float(max(1, len(words_a)))
-            hit_a = frac_a >= 0.67
-            self._pending_feedback.append({"deliver_step": t + 2, "speaker_agent": self.agent_a, "words": words_a, "hit": hit_a})
+            hit_a = frac_a >= 0.66
+            self._pending_feedback.append({"deliver_step": t + 2, "speaker_agent": self.agent_a, "words": words_a, "hit": hit_a, "frac": frac_a})
         if text_b:
             self._emit_turn(self.brain_b, self.brain_a, text_b, self.agent_a.reliability)
             self.agent_a.decode_partner_utterance(text_b, tuple(self.brain_b.position))
             frac_b = sum(1 for w in words_b if w in targets_b) / float(max(1, len(words_b)))
-            hit_b = frac_b >= 0.67
-            self._pending_feedback.append({"deliver_step": t + 2, "speaker_agent": self.agent_b, "words": words_b, "hit": hit_b})
+            hit_b = frac_b >= 0.66
+            self._pending_feedback.append({"deliver_step": t + 2, "speaker_agent": self.agent_b, "words": words_b, "hit": hit_b, "frac": frac_b})
 
         # 4. Closed-form EFE + OpAL* autonomous motor actions
         act_a = self.agent_a.select_action(self.width, self.height, self.door_pos, door.locked)
@@ -368,25 +411,28 @@ class DualMarmosetWorld:
             dx, dy = ACTION_DELTAS[act]
             nx = max(0.35, min(self.width - 0.35, br.position[0] + dx * 0.75))
             ny = max(0.35, min(self.height - 0.35, br.position[1] + dy * 0.75))
-            # Respect locked door divider across y = 2 except door x = 4
-            if door.locked and ((br.position[1] < 2.0 < ny) or (ny < 2.0 < br.position[1])) and abs(nx - (self.door_pos[0] + 0.5)) > 0.75:
-                ny = br.position[1]
+            # Solid wall divider across y = 2.0; doorway gap around x = door_pos + 0.5
+            crossing = (br.position[1] < 2.0 <= ny) or (ny <= 2.0 < br.position[1])
+            in_doorway = abs(nx - (self.door_pos[0] + 0.5)) <= 0.75
+            if crossing and (door.locked or not in_doorway):
+                ny = 1.82 if br.position[1] < 2.0 else 2.18
             br.position[0], br.position[1] = nx, ny
             for o in self.objects:
                 dist = math.hypot((o.pos[0] + 0.5) - nx, (o.pos[1] + 0.5) - ny)
-                if o.kind == "food" and dist < 1.0:
-                    if br.drives.hunger > 0.35:
-                        br.drives.hunger = max(0.08, br.drives.hunger - 0.45)
-                    elif ag.belief.held_item is None:
+                if o.kind == "food" and dist < 1.15:
+                    if br.drives.hunger > 0.25:
+                        br.drives.hunger = max(0.08, br.drives.hunger - 0.55)
+                    if ag.belief.held_item is None:
                         ag.belief.held_item = "food"
-                elif o.kind == "drink" and dist < 1.0:
-                    if br.drives.thirst > 0.35:
-                        br.drives.thirst = max(0.08, br.drives.thirst - 0.45)
-                    elif ag.belief.held_item is None:
+                elif o.kind == "drink" and dist < 1.15:
+                    if br.drives.thirst > 0.25:
+                        br.drives.thirst = max(0.08, br.drives.thirst - 0.55)
+                    if ag.belief.held_item is None:
                         ag.belief.held_item = "drink"
-                elif o.kind == "key" and dist < 1.2 and door.locked and (act == 5 or o.color == ag.belief.known_door_color):
+                elif o.kind == "key" and dist < 1.25 and door.locked and (act == 5 or o.color == ag.belief.known_door_color):
                     if o.color == self.required_key_color:
                         door.locked = False
+                        self._ticks_open = 0
                         self.doors_opened += 1
                         event = "DOOR_UNLOCKED_COOP"
                         if ag is self.agent_a:
@@ -402,29 +448,42 @@ class DualMarmosetWorld:
                         da_b -= 0.75
                     event = "DANGER_D2_AVOID"
 
-        # Cooperative resource barter (rewarded only when communication informed need!)
-        if self.control_mode != "mute" and self.agent_a.belief.partner_needs_food and self.brain_b.drives.hunger > 0.40:
-            if math.hypot(self.brain_a.position[0] - self.brain_b.position[0], self.brain_a.position[1] - self.brain_b.position[1]) < 4.5:
-                self.brain_b.drives.hunger = max(0.10, self.brain_b.drives.hunger - 0.30)
-                self.barter_count += 1
-                self.agent_a.belief.partner_needs_food = False
-                da_a += 0.45
-                da_b += 0.45
-                event = "COOP_BARTER"
-        if self.control_mode != "mute" and self.agent_b.belief.partner_needs_drink and self.brain_a.drives.thirst > 0.40:
-            if math.hypot(self.brain_a.position[0] - self.brain_b.position[0], self.brain_a.position[1] - self.brain_b.position[1]) < 4.5:
-                self.brain_a.drives.thirst = max(0.10, self.brain_a.drives.thirst - 0.30)
-                self.barter_count += 1
-                self.agent_b.belief.partner_needs_drink = False
-                da_a += 0.45
-                da_b += 0.45
-                event = "COOP_BARTER"
+        # Cooperative resource barter (allowed whenever no locked wall separates A and B)
+        partner_dist = math.hypot(self.brain_a.position[0] - self.brain_b.position[0], self.brain_a.position[1] - self.brain_b.position[1])
+        across_ab = (self.brain_a.position[1] < 2.0 < self.brain_b.position[1]) or (self.brain_b.position[1] < 2.0 < self.brain_a.position[1])
+        can_reach_ab = (not door.locked) or (not across_ab)
+        if self.control_mode != "mute" and can_reach_ab and partner_dist < 3.4:
+            if self.agent_a.belief.partner_needs_food:
+                if self.brain_b.drives.hunger > 0.18:
+                    self.brain_b.drives.hunger = max(0.08, self.brain_b.drives.hunger - 0.50)
+                    if self.agent_a.belief.held_item == "food":
+                        self.agent_a.belief.held_item = None
+                    self.barter_count += 1
+                    self.agent_a.belief.partner_needs_food = False
+                    da_a += 0.55
+                    da_b += 0.55
+                    event = "COOP_BARTER"
+                elif partner_dist < 2.2:
+                    self.agent_a.belief.partner_needs_food = False
+            if self.agent_b.belief.partner_needs_drink:
+                if self.brain_a.drives.thirst > 0.18:
+                    self.brain_a.drives.thirst = max(0.08, self.brain_a.drives.thirst - 0.50)
+                    if self.agent_b.belief.held_item == "drink":
+                        self.agent_b.belief.held_item = None
+                    self.barter_count += 1
+                    self.agent_b.belief.partner_needs_drink = False
+                    da_a += 0.55
+                    da_b += 0.55
+                    event = "COOP_BARTER"
+                elif partner_dist < 2.2:
+                    self.agent_b.belief.partner_needs_drink = False
 
-        # Periodically unlock a new episode door after successful cooperative unlock
-        if not door.locked and t % 18 == 0:
-            self.required_key_color = "red" if self.required_key_color == "blue" else "blue"
-            door.color = self.required_key_color
-            door.locked = True
+        # Dynamic mini-episode respawn & door relock after open window
+        if not door.locked:
+            self._ticks_open += 1
+            if self._ticks_open >= 16:
+                self._respawn_episode_objects()
+                event = "NEW_FORAGE_CYCLE"
 
         # Check developmental stage promotion D0 -> D1 -> ... -> D5
         promo = self._maybe_advance_stage()
