@@ -1,6 +1,6 @@
 # Common Marmoset (*Callithrix jacchus*) Connectome & Circuit Specification
 
-**Status:** Engineering Design Specification (`v1.2`, December 27, 2026)  
+**Status:** Engineering Design Specification (`v1.4.1`, December 27, 2026)  
 **Target Module:** `holofield/connectome.py` (coupled with `holofield/holosphere.py`, `holofield/wave_bus.py`, and `holofield/grounded_language.py`)  
 **Parent Spec:** [`../BLUEPRINT.md`](../BLUEPRINT.md) §3.5 · **License:** Apache License, Version 2.0 (`Copyright 2026 Vibin6up`)
 
@@ -78,10 +78,18 @@ Grounded in Jürgens (2009), Hage & Nieder (2016), Eliades & Wang (2008), Eliade
    $$\Delta \mathbf{e}_{\text{self}} = \mathrm{Decode}\!\left(\mathrm{Encode}\!\left(\hat{\mathbf{u}}_{\text{utt}}\right)\right) - \hat{\mathbf{u}}_{\text{utt}}.$$
    Feed $\Delta \mathbf{e}_{\text{self}}$ back into `vocal_text_production` for `1` corrective Cayley step prior to evaluating the `>= tau_self` self-comprehension release gate (active feedback control rather than passive rejection).
 
+### 3.5 Wake/Sleep-Invariant $\mathbb{T}^{D \cdot L}$ Toroidal Grid-Cell Attractor (`dorsal_where`) & 4D Spatial Generalization
+1. **Rigid Multi-Scale Torus Across Environments & Sleep (Gardner et al., *Nature* 2022):**
+   `dorsal_where` maintains an explicit velocity-driven co-prime modular torus $(\boldsymbol{\theta}_1, \dots, \boldsymbol{\theta}_D) \in \mathbb{T}^{D \cdot L} = (\mathrm{U}(1))^{D \cdot L}$ (`D = 2` default for 2D rooms, dimension-agnostic up to `D = 4`), executing zero-drift $\mathrm{U}(1)$ rotor path integration per movement step even under complete visual occlusion. Because biological grid-cell modules preserve their intrinsic toroidal topology ($\beta_0 = 1, \beta_1 = 2, \beta_2 = 1$ per 2D module) across distinct rooms and across Wake, NREM, and REM sleep, this toroidal manifold locks early (`PNN_LOCKED`) and stays unchanged during NREM replay and Shadow-REM rollouts—**only `HippocampalHolon`'s *Plato's Key* Procrustes landmark taps remap across rooms**.
+2. **Dimension-General 4D Spatial OOD Benchmark (Aflalo & Graziano, 2008; Ambinder et al., 2009):**
+   Both human 4D maze path-integration (Aflalo & Graziano, 2008) and feedback-free 3D-slice integration via active motion along an orthogonal `w` axis (Ambinder et al., 2009) indicate that mammalian spatial circuits apply **dimension-general geometric operators** rather than hardcoded 3D maps. Coupling lower-dimensional perceptual slices (`ventral_what`) with active motor efference (`basal_action_gate` + `cerebellar_predictor`) supports an optional Phase 1/2 **4D occluded hyper-maze / 3D-slice path-integration OOD benchmark** in `marmoset_world.py` (e.g., bypassing a locked 3D barrier along a 4th axis `w` and pointing back to the occluded origin) with zero changes to `Holosphere` or `Holon` math.
+
 ---
 
 ## 4. Verified Primary References
 
+- Aflalo, T. N., & Graziano, M. S. A. (2008). Four-dimensional spatial reasoning in humans. *J. Exp. Psychol. Hum. Percept. Perform.*, 34(5), 1066–1077. DOI: `10.1037/0096-1523.34.5.1066`.
+- Ambinder, M. S., Wang, R. F., Crowell, J. A., Francis, G. K., & Brinkmann, P. (2009). Human four-dimensional spatial intuition in virtual reality. *Psychonomic Bulletin & Review*, 16(5), 818–823. DOI: `10.3758/PBR.16.5.818`.
 - Atapour, N., Majka, P., Wolkowicz, I. H., et al. (2019). *Cerebral Cortex*, 29(9), 3836–3863. DOI: `10.1093/cercor/bhy263`.
 - Bastos, A. M., Vezoli, J., Bosman, C. A., et al. (2015). *Neuron*, 85(2), 390–401. DOI: `10.1016/j.neuron.2014.12.018`.
 - Borjon, J. I., Takahashi, D. Y., Cervantes, D. C., & Ghazanfar, A. A. (2016). *J. Neurophysiol.*, 116(2), 753–764. DOI: `10.1152/jn.00136.2016`.
@@ -89,6 +97,7 @@ Grounded in Jürgens (2009), Hage & Nieder (2016), Eliades & Wang (2008), Eliade
 - Cléry, J. C., Hori, Y., Schaeffer, D. J., Menon, R. S., & Everling, S. (2021). *eLife*, 10, e65012. DOI: `10.7554/eLife.65012`.
 - Eliades, S. J., & Wang, X. (2008). *Nature*, 453(7198), 1102–1106. DOI: `10.1038/nature06910`.
 - Eliades, S. J., & Tsunada, J. (2018). *Nature Communications*, 9, 2540. DOI: `10.1038/s41467-018-04961-8`.
+- Gardner, R. J., Hermansen, E., Pachitariu, M., Burak, Y., Baas, N. A., Dunn, B. A., Moser, M.-B., & Moser, E. I. (2022). Toroidal topology of population activity in grid cells. *Nature*, 602(7895), 123–128. DOI: `10.1038/s41586-021-04268-7` (PMID `35022611`).
 - Gong, R., Ichinohe, N., Abe, H., et al. (2026). Brain/MINDS Marmoset Brain Atlas 2.0. *Scientific Data*, 13. DOI: `10.1038/s41597-026-06601-z`.
 - Hage, S. R., & Nieder, A. (2016). *Trends in Neurosciences*, 39(12), 813–829. DOI: `10.1016/j.tins.2016.10.006`.
 - Herculano-Houzel, S., Collins, C. E., Wong, P., & Kaas, J. H. (2007). *PNAS*, 104(9), 3562–3567. DOI: `10.1073/pnas.0611396104`.

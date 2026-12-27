@@ -1,6 +1,6 @@
 # Holofield Permanent Git Research Ledger
 
-**Status:** Locked Pre-Implementation Research Archive (`v1.4`, December 27, 2026)  
+**Status:** Locked Pre-Implementation Research Archive (`v1.4.1`, December 27, 2026)  
 **Parent Spec:** [`../BLUEPRINT.md`](../BLUEPRINT.md) · **License:** Apache License, Version 2.0 (`Copyright 2026 Vibin6up`)
 
 This ledger permanently records every verified upstream baseline, primary research reference, mathematical theorem, bibliographic correction, and explicit **ADOPT / SAFEGUARD / REJECT** decision informing `Holofield` `v1.4`. No unexecuted `Holofield` results are claimed here; upstream numbers belong strictly to pinned read-only `Vibin6up/Solis` and `Vibin6up/Helion`.
@@ -102,6 +102,9 @@ This ledger permanently records every verified upstream baseline, primary resear
 | **Eliades & Wang (2008); Eliades & Tsunada (2018)** | *Nature* 453:1102–1106; *Nat. Commun.* 9:2540 | Vocal-to-auditory corollary suppression & active error control | `0.25x` baseline suppression + 1-step $\Delta \mathbf{e}_{\mathrm{self}}$ fix | `ADOPTED_CORE` |
 | **Pomberger et al. (2018); Oren et al. (2024)** | *Curr. Biol.* 28:788–794; *Science* 385:996–1003 | Rapid vocal abort on interruption; marmoset receiver vocal labels | Single-cycle abort + `WHO` receiver GHRR role | `ADOPTED_CORE` |
 | **Borjon (2016); Cléry (2021); Hung (2015); Jovanovic (2022); Liu (2020); Majka (2016); Meisner (2025); Mustoe (2015); Skibbe (2023); Tian (2022); Woodward (2018)** | See [`MARMOSET_CONNECTOME_SPEC.md`](MARMOSET_CONNECTOME_SPEC.md) §4 | Marmoset autonomic rhythms, face/social circuits, oxytocin & cortical parcellation | Supporting anatomical priors in `connectome.py` | `ADOPTED_CORE` |
+| **Gardner, Hermansen, ..., M.-B. Moser, & E. I. Moser (2022)** | *Nature* 602(7895):123–128 (`10.1038/s41586-021-04268-7`, PMID `35022611`) | Grid-cell modules lie on a Wake/Sleep-invariant $\mathbb{T}^2$ torus ($\beta_0=1, \beta_1=2, \beta_2=1$) | `dorsal_where` `PNN_LOCKED` $\mathbb{T}^{D \cdot L}$ `RNS-FHRR` torus + tap-only remapping | `ADOPTED_CORE` |
+| **Aflalo & Graziano (2008)** | *J. Exp. Psychol. Hum. Percept. Perform.* 34(5):1066–1077 (`10.1037/0096-1523.34.5.1066`, PMID `18823195`) | Humans learn 4D maze path integration (occluded origin pointing) | Validates dimension-general operators; Phase 1/2 4D OOD maze benchmark | `ADOPTED_CORE` |
+| **Ambinder, Wang, Crowell, Francis, & Brinkmann (2009)** | *Psychon. Bull. Rev.* 16(5):818–823 (`10.3758/PBR.16.5.818`) | Feedback-free 4D distance/angle intuition from 3D slices + active `w`-axis motion *(local ref PDF kept untracked via `.gitignore`)* | Optional Phase 1/2 4D 3D-slice path-integration OOD benchmark | `ADOPTED_CORE` |
 
 ---
 
@@ -148,6 +151,7 @@ This ledger permanently records every verified upstream baseline, primary resear
 | **Wu, Wang, & Liu (2019, 2020)** | NeurIPS, `arXiv:1910.02366`; `2102.08574` (*Firefly*) | Second-order splitting matrix escapes saddles optimally | Symmetric $\mathfrak{su}(2)$ Cayley rotor split | `ADOPTED_CORE` |
 | **Evci et al. (2020, 2022)** | ICML `1911.11134` (*RigL*); ICLR `2201.05125` (*GradMax*) | Sparse regrowth & SVD gradient-maximizing birth | **Dual `GradMax`** (`W_out=0`, see Table 9 for Primal rejection) | `ADOPTED_CORE` |
 | **Lasby et al. (2024)** | ICLR, `arXiv:2307.02260` (*SRigL*) | Constant-fan-in structured dynamic sparse training | Fixed-envelope REM spine triage (`test_14`) | `ADOPTED_CORE` |
+| **Reimann, Hess, Markram, et al. (2017)** | *Front. Comput. Neurosci.* 11:48 (`10.3389/fncom.2017.00048`) | Directed flag complex: transitive $k$-simplices, homological cavities, & sink synchronization | `+0 B` directed-simplex `SRigL` bias, sink-spinor readout taps, & $\chi_3$ audit (`test_14`) | `ADOPTED_CORE` |
 | **Li, Ma, Yang, & Gan (2017)** | *Nat. Neurosci.* 20(3):427–437 | REM sleep selectively prunes & stabilizes new synapses | Bimodal `IMMATURE_NURSERY` REM triage | `ADOPTED_CORE` |
 | **Dohare et al. (2024); Kong & Sutton (Aug 2026)** | *Nature* 632:768–774; `arXiv:2608.01475` | Continual backprop / recycling dead units stops plasticity loss | Dead immature spinors recycle to `dormant` | `ADOPTED_CORE` |
 | **Pajevic et al. (2014, 2023); Fields (2015)** | *eLife* 12:e81982 (*OMP-1*); *Nat. Rev. Neurosci.* 16:756–767 | Activity-dependent myelin tunes oscillatory conduction delays | `< 256 B` (`72 B` 3-factor) wave-bus Cayley delay | `ADOPTED_CORE` |
@@ -200,3 +204,4 @@ This ledger permanently records every verified upstream baseline, primary resear
 | **Flat 4-node fruit-fly star (`FruitFlyNetwork`)** | Original Phase 0 draft | Lacks TRN/thalamus, biphasic hippocampus, 2-stage sleep, and inter-agent primate loop | `REJECTED` (upgraded to 4-layer Marmoset chassis) |
 | **Deep radial-isometric $\Phi_{\mathrm{iso}}$ as default bridge** | `v1.4` `h3 <-> SU(2)` analysis | Requires transcendental `cos`/`sin`/`artanh`/`sqrt` calls inside fast loops | `DEFERRED` (opt-in only for $\sqrt{c}\, d_{\mathbb{H}} \gg 3$) |
 | **Multi-step beam-search RSA ($k \ge 2$)** | `RSA` pragmatic modeling | Unnecessary compute for `1–5` word Micro-English; 1-step corollary `RSA` runs in `< 5 us` | `DEFERRED` |
+| **Hot-loop high-order persistent homology ($\beta_5 \dots \beta_{11}$)** | Topological analysis (`Reimann et al. 2017`) | $O(N^k)$ combinatorial explosion in fast forward loops | `REJECTED` (use `+0 B` directed-simplex `SRigL` prior + $O(N_c F^2)$ $\chi_3$ test/REM audit) |

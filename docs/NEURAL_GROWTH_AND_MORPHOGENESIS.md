@@ -1,6 +1,6 @@
 # Lifetime Neural Growth, Myelination & Bounded Morphogenesis Specification
 
-**Status:** Engineering Design Specification (`v1.2`, December 27, 2026)  
+**Status:** Engineering Design Specification (`v1.4.1`, December 27, 2026)  
 **Target Module:** `holofield/growth.py` (integrating with `holosphere.py`, `wave_bus.py`, `holon.py`, `sleep_controller.py`, and `connectome.py`)  
 **Parent Spec:** [`../BLUEPRINT.md`](../BLUEPRINT.md) §3.6 · **License:** Apache License, Version 2.0 (`Copyright 2026 Vibin6up`)
 
@@ -40,6 +40,12 @@ preserving exact output as $\epsilon \to 0^+$ while achieving optimal $O(\epsilo
 ### 2.4 Immature Hyper-Excitability & Constant-Fan-In `SRigL` REM Spine Pruning
 - Newly woken spinors (`age_i < tau_mat`) carry an excitability bonus $(1 + \kappa_{\text{exc}} e^{-\text{age}_i/\tau_{\text{mat}}})$ and elevated plasticity $\eta_i = \eta_0 e^{-\text{age}_i/\tau_{\text{mat}}}$ (Aimone, Deng, & Gage, *Neuron* 2011; `NICE`, CVPR 2024), preferentially capturing novel residuals while mature spinors stay frozen.
 - During REM sleep, constant-fan-in **`SRigL`** (Lasby et al., ICLR 2024) + **Li et al. (*Nat. Neurosci.* 2017)** bimodal spine triage prunes the bottom-$k$ unlocked weak edges (`|J_ij|`) and regrows $k$ inactive edges at top gradient directions initialized to `0.0` (exact Step-0 invariance). Dead immature spinors recycle back to `dormant` (Dohare et al., *Nature* 2024; Kong & Sutton, Aug 2026 `arXiv:2608.01475`), keeping `Holosphere` memory strictly constant.
+
+### 2.5 Directed Acyclic Simplex Motif Bias, Sink-Spinor Readout Taps & $\chi_3$ Telemetry (`+0 B`, Reimann et al., 2017)
+Grounded in **Reimann, Hess, Markram, et al. (*Front. Comput. Neurosci.* 2017)** (Blue Brain algebraic topology of neocortical microcircuits), bias constant-fan-in `SRigL` initialization and REM spine regrowth toward **transitive directed acyclic $k$-simplices** without increasing state bytes:
+- **Motif & cavity rule:** Prefer directed transitive closure ($a \to b,\; b \to c \implies a \to c$, ordered `N_content -> N_status` / `L2/3 -> L5/6`) while penalizing reciprocal 2-cycles ($a \leftrightarrow b$). This breaks Vainberg reciprocity ($J \neq J^\top$) directly in the sparse graph topology and maintains homological cavities ($\beta_1, \beta_2 > 0$) between cliques—supporting non-trivial phase-winding loops during Wake `K`-step deliberation before `GenericLyapunovHalter` settles.
+- **Sink-spinor readout placement:** Designate the highest-dimension directed-simplex **sink spinors ($v_k$)** as the anchor inputs ($\mathbf{a}_1, \mathbf{a}_2, \mathbf{a}_3$) for `EquivariantFrameReadout` and wave-bus taps, matching Reimann et al.'s finding that neural pair correlation rises monotonically with simplex dimension and proximity to the sink $v_k$.
+- **Compute guard (no hot-loop persistent homology):** Never compute high-order persistent homology ($\beta_5 \dots \beta_{11}$, which explodes combinatorially) inside forward loops. Instead, track lightweight $O(N_c F^2)$ directed triangle/tetrahedron counts via the truncated directed Euler characteristic $\chi_3 = |V| - |E| + |\Delta^2| - |\Delta^3|$ strictly inside offline tests (`test_14`) and REM `SRigL` audits.
 
 ---
 
@@ -94,6 +100,7 @@ Grounded in **Raghunathan et al. (Apr 2026, `NORACL`, `arXiv:2604.27031`)**, `Fe
 - Pajevic, S., Basser, P. J., & Fields, R. D. (2014). *Neuroscience*, 276, 135–147.
 - Pajevic, S., Plenz, D., Basser, P. J., & Fields, R. D. (2023). OMP-1 oligodendrocyte myelin plasticity. *eLife*, 12, e81982.
 - Raghunathan, K. C., Metzner, C., Kriener, L., & Payvand, M. (2026). NORACL. `arXiv:2604.27031`.
+- Reimann, M. W., Nolte, M., Scolamiero, M., Turner, K., Perin, R., Chindemi, G., Dłotko, P., Levi, R., Hess, K., & Markram, H. (2017). Cliques of Neurons Bound into Cavities Provide a Missing Link between Structure and Function. *Front. Comput. Neurosci.*, 11, 48. DOI: `10.3389/fncom.2017.00048`.
 - Sydnor, V. J., Larsen, B., Bassett, D. S., et al. (2021). *Neuron*, 109(18), 2820–2846.
 - Tononi, G., & Cirelli, C. (2014). *Neuron*, 81(1), 12–34.
 - Wu, L., Wang, D., & Liu, Q. (2019). Splitting Steepest Descent. *NeurIPS 2019*, `arXiv:1910.02366`.
