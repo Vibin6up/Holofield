@@ -248,11 +248,30 @@ _WEB_HTML = """<!doctype html>
   .stats-list { max-height:260px; overflow-y:auto; font-size:12px; line-height:1.5; }
   .stat-item { border-bottom:1px solid #182235; padding:6px 2px; }
   @media (min-width: 901px) {
-    .panel-brain-a { grid-column:1 / 3; grid-row:1; }
-    .panel-room    { grid-column:3 / 5; grid-row:1; }
-    .panel-brain-b { grid-column:5 / 7; grid-row:1; }
-    .panel-chat    { grid-column:1 / 5; grid-row:2; }
-    .panel-stats   { grid-column:5 / 7; grid-row:2; }
+    .dashboard {
+      grid-template-columns: minmax(340px, 32%) repeat(2, minmax(0, 1fr));
+      grid-template-rows: auto auto;
+      align-items: stretch;
+    }
+    .panel-chat {
+      grid-column: 1;
+      grid-row: 1 / 3;
+      position: sticky;
+      top: 74px;
+      height: calc(100vh - 88px);
+      display: flex;
+      flex-direction: column;
+    }
+    .panel-chat .chat-scroll {
+      flex: 1 1 auto;
+      height: auto;
+      min-height: 0;
+    }
+    .panel-room    { grid-column: 2; grid-row: 1; }
+    .panel-stats   { grid-column: 3; grid-row: 1; }
+    .panel-brain-a { grid-column: 2; grid-row: 2; }
+    .panel-brain-b { grid-column: 3; grid-row: 2; }
+    .stats-list    { max-height: 360px; }
   }
   @media (max-width: 900px) {
     header { padding:7px 10px; }

@@ -895,7 +895,7 @@ class DualMarmosetWorld:
                 "human_trust_a": round(self.agent_a.human_reliability.reliability, 3),
                 "human_trust_b": round(self.agent_b.human_reliability.reliability, 3),
             },
-            "milestones": list(self.milestones[-6:]),
+            "milestones": list(self.milestones[-16:]),
             "room": {
                 "width": self.width,
                 "height": self.height,
@@ -907,7 +907,7 @@ class DualMarmosetWorld:
             },
             "brain_a": self.brain_a.snapshot_telemetry(),
             "brain_b": self.brain_b.snapshot_telemetry(),
-            "dialogue": list(self.dialogue_log[-24:]),
+            "dialogue": list(self.dialogue_log[-60:]),
             "overlap_count": self.channel.turn_ctrl.overlap_count,
         }
         self.history.append(frame)
@@ -987,7 +987,7 @@ class DualMarmosetWorld:
             "control_mode": self.control_mode,
             "event": event,
             "learning": {"grounded_acc": 1.0, "total_acc": 1.0, "attempts": t, "barters": 0, "doors_opened": 0, "cb_err": 0.0},
-            "milestones": list(self.milestones[-6:]),
+            "milestones": list(self.milestones[-16:]),
             "room": {
                 "width": self.width,
                 "height": self.height,
@@ -996,7 +996,7 @@ class DualMarmosetWorld:
             },
             "brain_a": self.brain_a.snapshot_telemetry(),
             "brain_b": self.brain_b.snapshot_telemetry(),
-            "dialogue": list(self.dialogue_log[-24:]),
+            "dialogue": list(self.dialogue_log[-60:]),
             "overlap_count": self.channel.turn_ctrl.overlap_count,
         }
         self.history.append(frame)
