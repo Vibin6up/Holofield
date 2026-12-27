@@ -59,6 +59,7 @@ logs/
 
 # Lean build outputs
 lean/*/.lake/
+lean/*/lake-manifest.json
 
 # Editor / OS metadata
 .DS_Store

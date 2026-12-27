@@ -274,6 +274,9 @@ def _restore_brain(brain: MarmosetBrain, data: Dict[str, object]) -> None:
 
 def _serialize_agent(agent: AutonomousMarmosetAgent) -> Dict[str, object]:
     return {
+        "vocab": list(agent.vocab),
+        "custom_word_roles": dict(agent.custom_word_roles),
+        "custom_word_defs": {k: list(v) for k, v in agent.custom_word_defs.items()},
         "w_vocal": _tensor_to_json(agent.w_vocal),
         "w_cb": _tensor_to_json(agent.w_cb),
         "vocal_habituation": _tensor_to_json(agent.vocal_habituation),
@@ -295,9 +298,22 @@ def _serialize_agent(agent: AutonomousMarmosetAgent) -> Dict[str, object]:
 
 
 def _restore_agent(agent: AutonomousMarmosetAgent, data: Dict[str, object]) -> None:
+    from holofield.developmental_agent import FULL_VOCAB_34
+    from holofield.neuromodulation import YagishitaEligibilityTrace
+
+    vocab_list = [str(w) for w in data.get("vocab", FULL_VOCAB_34)]  # type: ignore[union-attr]
+    agent.vocab = vocab_list
+    agent.word_to_idx = {w: i for i, w in enumerate(agent.vocab)}
+    agent.custom_word_roles = {str(k): str(v) for k, v in data.get("custom_word_roles", {}).items()}  # type: ignore[union-attr]
+    agent.custom_word_defs = {
+        str(k): tuple(str(x) for x in v)
+        for k, v in data.get("custom_word_defs", {}).items()  # type: ignore[union-attr]
+    }
     agent.w_vocal = _tensor_from_json(data["w_vocal"])  # type: ignore[arg-type]
     agent.w_cb = _tensor_from_json(data["w_cb"])  # type: ignore[arg-type]
     agent.vocal_habituation = _tensor_from_json(data["vocal_habituation"])  # type: ignore[arg-type]
+    agent.vocal_trace = YagishitaEligibilityTrace(tuple(agent.w_vocal.shape), alpha_rise=0.25, alpha_slow=0.72)
+    agent.last_emitted_mask = torch.zeros((agent.w_vocal.shape[1],), dtype=torch.float32)
     agent.last_cb_err_norm = float(data["last_cb_err_norm"])  # type: ignore[arg-type]
     agent.danger_nogo = {(int(r[0]), int(r[1])): float(r[2]) for r in data.get("danger_nogo", [])}  # type: ignore[union-attr]
     rel = data["reliability"]  # type: ignore[assignment]
@@ -313,6 +329,9 @@ def _restore_agent(agent: AutonomousMarmosetAgent, data: Dict[str, object]) -> N
     agent.belief.partner_needs_food = bool(bl["partner_needs_food"])  # type: ignore[index]
     agent.belief.partner_needs_drink = bool(bl["partner_needs_drink"])  # type: ignore[index]
     agent.belief.patrol_idx = int(bl.get("patrol_idx", 0))  # type: ignore[attr-defined]
+    agent.belief.directive_target = None
+    agent.belief.directive_ttl = 0
+    agent.belief.human_attention_ttl = 0
     agent.last_cb_input = None
     agent.last_cb_pred = None
 
@@ -328,6 +347,8 @@ def save_world_checkpoint(world: DualMarmosetWorld, path: str | Path) -> Dict[st
         "mode": str(world.mode),
         "control_mode": str(world.control_mode),
         "taught_d6": bool(world.taught_d6),
+        "custom_aliases": dict(world.custom_aliases),
+        "custom_words_spoken": int(world.custom_words_spoken),
         "required_key_color": str(world.required_key_color),
         "lever_rule": str(world.lever_rule),
         "barter_count": int(world.barter_count),
@@ -437,6 +458,16 @@ def load_world_checkpoint(world: DualMarmosetWorld, path: str | Path) -> Dict[st
         world.lex_b.teach_d6_alias("hungry", "need", "food")
         world.lex_b.teach_d6_alias("thirsty", "need", "drink")
         world.taught_d6 = True
+
+    world.custom_aliases = {str(k): str(v) for k, v in payload.get("custom_aliases", {}).items()}
+    world.custom_words_spoken = int(payload.get("custom_words_spoken", 0))
+    for word, defn in world.custom_aliases.items():
+        parts = tuple(p for p in defn.split() if p in world.lex_a.word_keys)
+        if parts:
+            world.codec.register_alias(word, parts)
+            world.lex_a.teach_d6_alias(word, parts[0], parts[-1])
+            world.lex_b.teach_d6_alias(word, parts[0], parts[-1])
+        world.judge.allowed_vocab.add(word)
 
     return {"step_num": world.step_num, "stage": world.stage, "sha256": env["sha256"]}
 

@@ -561,7 +561,7 @@ async function poll() {
       }).join('');
       if (autoScroll) logEl.scrollTop = logEl.scrollHeight;
     }
-    document.getElementById('stats').innerHTML = `<div class="stat-item"><strong>Phase 2A State</strong> · Rule: ${escapeHtml(lrn.lever_rule || 'MATCH_COLOR')} · Revisions: ${lrn.rule_revisions || 0} · Sleeps: ${lrn.sleep_cycles || 0} · Checkpoints: ${lrn.checkpoints || 0}<br/><span style="color:#94a3b8;font-size:11px;">EvidenceLedger SHA-256: ${lrn.ledger_ok === false ? 'ERROR' : 'OK'} (A=${lrn.ledger_a || 0}, B=${lrn.ledger_b || 0}) · CB-Err ${(lrn.cb_err || 0).toFixed(3)}</span></div>` + [frame.brain_a, frame.brain_b].map(b => {
+    document.getElementById('stats').innerHTML = `<div class="stat-item"><strong>Phase 2/3 State</strong> · Rule: ${escapeHtml(lrn.lever_rule || 'MATCH_COLOR')} · Revisions: ${lrn.rule_revisions || 0} · Sleeps: ${lrn.sleep_cycles || 0} · Checkpoints: ${lrn.checkpoints || 0}<br/><span style="color:#94a3b8;font-size:11px;">Live Learning · Taught: ${lrn.custom_words_taught || 0} · Spoken: ${lrn.custom_words_spoken || 0} · EvidenceLedger SHA-256: ${lrn.ledger_ok === false ? 'ERROR' : 'OK'} (A=${lrn.ledger_a || 0}, B=${lrn.ledger_b || 0}) · CB-Err ${(lrn.cb_err || 0).toFixed(3)}</span></div>` + [frame.brain_a, frame.brain_b].map(b => {
       const hs = Object.entries(b.holons).map(([k,v]) => `${k}: ${v.channels}ch/${v.spawns}sp`).join(' · ');
       const meanM = (b.ganglia.reduce((acc, g) => acc + g.myelin, 0) / b.ganglia.length).toFixed(3);
       return `<div class="stat-item"><strong>${escapeHtml(b.name)}</strong> (${b.sleep_mode}) · rel=${b.partner_reliability} · mean myelin=${meanM}<br/><span style="color:#94a3b8;font-size:11px;">${escapeHtml(hs)}</span></div>`;

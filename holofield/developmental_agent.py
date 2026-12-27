@@ -128,6 +128,9 @@ class AgentBeliefState:
     known_door_color: str | None = None
     believed_lever_rule: str = "MATCH_COLOR"
     last_rule_obs_id: int | None = None
+    directive_target: str | None = None
+    directive_ttl: int = 0
+    human_attention_ttl: int = 0
     entities: Dict[str, EntityBelief] = field(default_factory=dict)
 
     @property
@@ -137,6 +140,10 @@ class AgentBeliefState:
     def decay_uncertainty(self, rate: float = 0.08) -> None:
         self.partner_uncertainty = min(4.0, self.partner_uncertainty + rate)
         self.partner_tired_ttl = max(0, self.partner_tired_ttl - 1)
+        self.directive_ttl = max(0, self.directive_ttl - 1)
+        if self.directive_ttl == 0:
+            self.directive_target = None
+        self.human_attention_ttl = max(0, self.human_attention_ttl - 1)
         for eb in self.entities.values():
             eb.uncertainty = min(4.0, eb.uncertainty + rate)
 
@@ -165,9 +172,15 @@ class AutonomousMarmosetAgent:
         self.belief = AgentBeliefState()
         self.reliability = SourceReliabilityTracker(alpha=4.0, beta=1.0)
 
+        # Dynamic expandable spoken vocabulary (32 seed + 2 D6 + live human-taught words)
+        self.vocab: List[str] = list(FULL_VOCAB_34)
+        self.word_to_idx: Dict[str, int] = dict(WORD_TO_IDX)
+        self.custom_word_roles: Dict[str, str] = {}
+        self.custom_word_defs: Dict[str, Tuple[str, ...]] = {}
+
         # Unscripted babble-to-grounded context->word policy weights (zero optimizer bloat)
-        self.w_vocal = torch.randn((CTX_DIM, len(FULL_VOCAB_34)), generator=self.rng, dtype=torch.float32) * 0.02
-        self.vocal_trace = YagishitaEligibilityTrace((CTX_DIM, len(FULL_VOCAB_34)), alpha_rise=0.25, alpha_slow=0.72)
+        self.w_vocal = torch.randn((CTX_DIM, len(self.vocab)), generator=self.rng, dtype=torch.float32) * 0.02
+        self.vocal_trace = YagishitaEligibilityTrace((CTX_DIM, len(self.vocab)), alpha_rise=0.25, alpha_slow=0.72)
 
         # Online cerebellar forward model: predicts next 12-D observation from [ctx(24), action_onehot(8)]
         self.w_cb = torch.zeros((OBS_DIM, CTX_DIM + N_ACTIONS), dtype=torch.float32)
@@ -178,9 +191,9 @@ class AutonomousMarmosetAgent:
         # Tile-indexed OpAL* danger memory: (x, y) -> avoidance score (D2 No-Go)
         self.danger_nogo: Dict[Tuple[int, int], float] = {}
         self.last_ctx: Tensor = torch.zeros((CTX_DIM,), dtype=torch.float32)
-        self.last_emitted_mask: Tensor = torch.zeros((len(FULL_VOCAB_34),), dtype=torch.float32)
+        self.last_emitted_mask: Tensor = torch.zeros((len(self.vocab),), dtype=torch.float32)
         self.last_emitted_words: List[str] = []
-        self.vocal_habituation: Tensor = torch.zeros((len(FULL_VOCAB_34),), dtype=torch.float32)
+        self.vocal_habituation: Tensor = torch.zeros((len(self.vocab),), dtype=torch.float32)
         self.recent_utterances: List[str] = []
         self.last_spoken_ctx: Tensor | None = None
         self.last_action: int = 6  # wait
@@ -189,6 +202,37 @@ class AutonomousMarmosetAgent:
         self.locked_vocab_words: set[str] = set()
         self.vocal_attempts: int = 0
         self.vocal_hits: int = 0
+
+    def teach_spoken_word(self, word: str, parts: Sequence[str]) -> int:
+        """Dynamically append a human-taught word column to w_vocal and eligibility state."""
+        w = word.strip().lower()
+        seed_parts = tuple(p.strip().lower() for p in parts if p.strip().lower() in self.word_to_idx)
+        if w in self.word_to_idx:
+            if w not in WORD_TO_IDX and seed_parts:
+                self.custom_word_defs[w] = seed_parts
+                self.custom_word_roles[w] = WORD_ROLE.get(seed_parts[-1], "OBJ")
+            return self.word_to_idx[w]
+
+        self.vocab.append(w)
+        idx = len(self.vocab) - 1
+        self.word_to_idx[w] = idx
+        self.custom_word_defs[w] = seed_parts
+        self.custom_word_roles[w] = WORD_ROLE.get(seed_parts[-1], "OBJ") if seed_parts else "OBJ"
+
+        if seed_parts:
+            seed_cols = torch.stack([self.w_vocal[:, self.word_to_idx[p]] for p in seed_parts], dim=0)
+            col = (seed_cols.mean(dim=0) * 1.08).unsqueeze(1)
+        else:
+            col = (torch.randn((CTX_DIM,), generator=self.rng, dtype=torch.float32) * 0.05).unsqueeze(1)
+
+        self.w_vocal = torch.cat((self.w_vocal, col), dim=1)
+        z_col = torch.zeros((CTX_DIM, 1), dtype=self.vocal_trace.e_rise.dtype)
+        self.vocal_trace.e_rise = torch.cat((self.vocal_trace.e_rise, z_col), dim=1)
+        self.vocal_trace.e_slow = torch.cat((self.vocal_trace.e_slow, z_col.clone()), dim=1)
+        z_one = torch.zeros((1,), dtype=torch.float32)
+        self.vocal_habituation = torch.cat((self.vocal_habituation, z_one), dim=0)
+        self.last_emitted_mask = torch.cat((self.last_emitted_mask, z_one.clone()), dim=0)
+        return idx
 
     def reset_episode_beliefs(self, start_pos: Tuple[float, float]) -> None:
         self.brain.position = [float(start_pos[0]), float(start_pos[1])]
@@ -209,10 +253,14 @@ class AutonomousMarmosetAgent:
     def reset_to_d0(self, seed: int | None = None) -> None:
         if seed is not None:
             self.rng.manual_seed(seed)
-        self.w_vocal = torch.randn((CTX_DIM, len(FULL_VOCAB_34)), generator=self.rng, dtype=torch.float32) * 0.02
+        self.vocab = list(FULL_VOCAB_34)
+        self.word_to_idx = dict(WORD_TO_IDX)
+        self.custom_word_roles.clear()
+        self.custom_word_defs.clear()
+        self.w_vocal = torch.randn((CTX_DIM, len(self.vocab)), generator=self.rng, dtype=torch.float32) * 0.02
         self.w_cb.zero_()
-        self.vocal_trace.reset()
-        self.vocal_habituation.zero_()
+        self.vocal_trace = YagishitaEligibilityTrace((CTX_DIM, len(self.vocab)), alpha_rise=0.25, alpha_slow=0.72)
+        self.vocal_habituation = torch.zeros((len(self.vocab),), dtype=torch.float32)
         self.recent_utterances.clear()
         self.last_spoken_ctx = None
         self.belief.partner_tired_ttl = 0
@@ -220,13 +268,16 @@ class AutonomousMarmosetAgent:
         self.belief.known_door_color = None
         self.belief.believed_lever_rule = "MATCH_COLOR"
         self.belief.last_rule_obs_id = None
+        self.belief.directive_target = None
+        self.belief.directive_ttl = 0
+        self.belief.human_attention_ttl = 0
         self.locked_vocab_words.clear()
         self.danger_nogo.clear()
         self.vocal_attempts = 0
         self.vocal_hits = 0
         self.last_cb_err_norm = 0.35
         self.last_emitted_words = []
-        self.last_emitted_mask.zero_()
+        self.last_emitted_mask = torch.zeros((len(self.vocab),), dtype=torch.float32)
         self.partner_utterance_pending = ""
 
     def update_perception(
@@ -366,6 +417,11 @@ class AutonomousMarmosetAgent:
         ) else 0.0
         no_flag = 1.0 if (near_danger < 0.5 and is_tired < 0.5 and yes_flag < 0.5) else 0.0
 
+        human_active = self.belief.human_attention_ttl > 0
+        see_val = 0.65 if len(seen_names) > 0 else 0.0
+        if human_active:
+            see_val = max(see_val, 0.85)
+
         # 24-D grounded context vector (phasic primary stimuli weighted above tonic 'see')
         ctx = torch.tensor(
             [
@@ -378,7 +434,7 @@ class AutonomousMarmosetAgent:
                 near_key,            # 6
                 near_door,           # 7
                 is_need,             # 8
-                0.65 if len(seen_names) > 0 else 0.0,  # 9: see
+                see_val,             # 9: see
                 is_red,              # 10
                 is_blue,             # 11
                 is_open,             # 12
@@ -493,6 +549,15 @@ class AutonomousMarmosetAgent:
             targets.append("hungry")
         if th >= 0.55:
             targets.append("thirsty")
+        if human_active:
+            if "see" not in targets:
+                targets.append("see")
+            if "you" not in targets:
+                targets.append("you")
+        for cw, cparts in self.custom_word_defs.items():
+            if cparts and (all(p in targets for p in cparts) or cparts[-1] in targets):
+                if cw not in targets:
+                    targets.append(cw)
 
         self.last_ctx = ctx
         self.last_intended_targets = targets
@@ -513,10 +578,13 @@ class AutonomousMarmosetAgent:
 
         self.vocal_habituation.mul_(0.55)
         self.vocal_habituation.clamp_(0.0, 1.4)
-        vocab = unlocked_words_for_stage(stage)
+        vocab = list(unlocked_words_for_stage(stage))
+        for cw in self.custom_word_defs:
+            if cw not in vocab:
+                vocab.append(cw)
         max_arity = STAGE_MAX_ARITY.get(stage, 1)
-        idx_list = [WORD_TO_IDX[w] for w in vocab]
-        logits_full = ctx @ self.w_vocal  # (34,)
+        idx_list = [self.word_to_idx[w] for w in vocab]
+        logits_full = ctx @ self.w_vocal  # (len(self.vocab),)
 
         # Disynaptic cerebello-striatal precision shifts smoothly from exploration to sharp recall
         beta_pi = cerebello_striatal_precision(self.beta_0, min(1.0, self.last_cb_err_norm))
@@ -535,7 +603,7 @@ class AutonomousMarmosetAgent:
             by_role: Dict[str, str] = {}
             for li in draw_idx:
                 w = vocab[int(li)]
-                role = WORD_ROLE.get(w, "EPIST")
+                role = self.custom_word_roles.get(w, WORD_ROLE.get(w, "EPIST"))
                 if role not in by_role:
                     by_role[role] = w
             return [by_role[r] for r in ROLE_ORDER if r in by_role][:max_arity]
@@ -561,7 +629,7 @@ class AutonomousMarmosetAgent:
                 chosen = [w for w in chosen if w != "blue"]
 
         # Pre-vocal corollary discharge check on single/multi-word frames
-        role_map = {WORD_ROLE.get(w, "EPIST"): w for w in chosen}
+        role_map = {self.custom_word_roles.get(w, WORD_ROLE.get(w, "EPIST")): w for w in chosen}
         ok_cor, _, _ = self.codec.corollary_self_check(role_map)
         if not ok_cor and len(chosen) > 1:
             chosen = chosen[:1]
@@ -581,9 +649,9 @@ class AutonomousMarmosetAgent:
             return "", []
 
         # Record strict causal Yagishita eligibility trace (exactly 1 step per tick; peak at Delta_t = 2)
-        mask = torch.zeros((len(FULL_VOCAB_34),), dtype=torch.float32)
+        mask = torch.zeros((len(self.vocab),), dtype=torch.float32)
         for w in chosen:
-            w_idx = WORD_TO_IDX[w]
+            w_idx = self.word_to_idx[w]
             mask[w_idx] = 1.0
             self.vocal_habituation[w_idx] += 1.0
         self.vocal_trace.step(torch.outer(ctx, mask))
@@ -660,6 +728,57 @@ class AutonomousMarmosetAgent:
             self.belief.partner_pos = speaker_pos
             self.belief.partner_uncertainty = max(0.15, self.belief.partner_uncertainty * (1.0 - 0.5 * vig))
         return vig
+
+    def receive_human_directive(self, raw_text: str, expanded_text: str) -> Dict[str, object]:
+        """Process live human coaching: attention cue, OpAL* D2 warning, EFE directive & feedback."""
+        vig = self.decode_partner_utterance(expanded_text, speaker_pos=None, is_self_echo=False)
+        self.belief.human_attention_ttl = 4
+
+        toks = [t.strip(".,!?").lower() for t in expanded_text.split() if t.strip(".,!?")]
+        raw_toks = [t.strip(".,!?").lower() for t in raw_text.split() if t.strip(".,!?")]
+
+        # Danger warning conditioning: strengthen OpAL* D2 avoidance without altering Holon recall
+        if "danger" in toks and "no" in toks:
+            self.brain.opal.update(3, -0.75, 1.0)
+            if "danger" in self.belief.entities:
+                eb = self.belief.entities["danger"]
+                tile = (int(eb.pos[0]), int(eb.pos[1]))
+                self.danger_nogo[tile] = max(self.danger_nogo.get(tile, 0.0), 1.5) + 0.6
+            return {"directive": "AVOID_DANGER", "opal_d2_boosted": True, "feedback": 0.0, "vigilance": vig}
+
+        negated = len(toks) > 0 and toks[0] == "no"
+        directive: str | None = None
+        if not negated:
+            if "wait" in toks:
+                directive = "wait"
+                self.belief.directive_target = "wait"
+                self.belief.directive_ttl = 3
+            elif ("press" in toks or "key" in toks) and "red" in toks:
+                directive = "red_key"
+                self.belief.directive_target = "red_key"
+                self.belief.directive_ttl = 10
+            elif ("press" in toks or "key" in toks) and "blue" in toks:
+                directive = "blue_key"
+                self.belief.directive_target = "blue_key"
+                self.belief.directive_ttl = 10
+            elif "food" in toks:
+                directive = "food"
+                self.belief.directive_target = "food"
+                self.belief.directive_ttl = 8
+            elif "drink" in toks:
+                directive = "drink"
+                self.belief.directive_target = "drink"
+                self.belief.directive_ttl = 8
+
+        feedback = 0.0
+        if raw_toks and raw_toks[-1] == "yes":
+            self.apply_delayed_vocal_feedback(0.45, grounded_hit=True, yoked=False, advance_trace=False)
+            feedback = 0.45
+        elif raw_toks and raw_toks[-1] == "no":
+            self.apply_delayed_vocal_feedback(-0.35, grounded_hit=False, yoked=False, advance_trace=False)
+            feedback = -0.35
+
+        return {"directive": directive, "opal_d2_boosted": False, "feedback": feedback, "vigilance": vig}
 
     def _finalize_action(self, action: int) -> int:
         """Record cerebellar forward-model input/prediction on every action path."""
@@ -844,9 +963,32 @@ class AutonomousMarmosetAgent:
         if self.belief.partner_tired:
             return self._finalize_action(6)
 
-        # 3. Reachable local drive satisfaction or spare ration pickup (never across a locked wall)
+        # 2b. Honor active grounded human directive (bounded TTL, wall-aware, OpAL* safe)
         raw_goal: Tuple[float, float] | None = None
-        if (
+        directive_active = False
+        if self.belief.directive_ttl > 0 and self.belief.directive_target is not None:
+            dtgt = self.belief.directive_target
+            if dtgt == "wait":
+                return self._finalize_action(6)
+            if dtgt in self.belief.entities:
+                dpos = self.belief.entities[dtgt].pos
+                if not (door_locked and _across_wall(dpos[1])):
+                    d_dist = math.hypot(dpos[0] - ax, dpos[1] - ay)
+                    if dtgt.endswith("_key") and d_dist < 1.25:
+                        self.belief.directive_ttl = 0
+                        self.belief.directive_target = None
+                        return self._finalize_action(5)
+                    if d_dist < 1.15:
+                        self.belief.directive_ttl = 0
+                        self.belief.directive_target = None
+                    else:
+                        raw_goal = dpos
+                        directive_active = True
+
+        # 3. Reachable local drive satisfaction or spare ration pickup (never across a locked wall)
+        if raw_goal is not None:
+            pass
+        elif (
             "food" in self.belief.entities
             and not (door_locked and _across_wall(self.belief.entities["food"].pos[1]))
             and (h > 0.38 or (self.belief.held_item is None and self.belief.partner_needs_food))
@@ -939,7 +1081,8 @@ class AutonomousMarmosetAgent:
                 wall_pen = 0.45
             dist_term = 0.0
             if goal_pos is not None:
-                dist_term = 0.42 * math.hypot(goal_pos[0] - nx, goal_pos[1] - ny)
+                dist_weight = 1.05 if directive_active else 0.42
+                dist_term = dist_weight * math.hypot(goal_pos[0] - nx, goal_pos[1] - ny)
             unc_info = 0.25 if (dx != 0.0 or dy != 0.0) else 0.02
             tile_nogo = self.danger_nogo.get((int(nx), int(ny)), 0.0)
             mu_m = torch.tensor([max(0.0, h + dist_term * 0.2), max(0.0, th + dist_term * 0.2), ad], dtype=torch.float64)
@@ -951,7 +1094,7 @@ class AutonomousMarmosetAgent:
                 sigma_meters_diag=torch.full((3,), 0.04, dtype=torch.float64),
                 sigma_state=sigma_s,
                 obs_info_matrix=obs_info,
-                action_cost=0.05 + wall_pen + 1.8 * tile_nogo + (0.25 if a == 6 else 0.0),
+                action_cost=0.05 + wall_pen + 1.8 * tile_nogo + (0.25 if a == 6 else 0.0) + (0.35 * dist_term if directive_active else 0.0),
             )
             noise = float(torch.randn((), generator=self.rng).item()) * min(0.28, 0.12 + 0.15 * self.last_cb_err_norm)
             if g_val + noise < best_g:

@@ -139,6 +139,8 @@ class DualMarmosetWorld:
         self._last_revision_entry_a: int | None = None
         self._last_revision_entry_b: int | None = None
         self.custom_aliases: Dict[str, str] = {}
+        self.custom_words_spoken: int = 0
+        self._announced_custom_words: set[Tuple[str, str]] = set()
         self.checkpoint_dir: Path | None = Path(checkpoint_dir) if checkpoint_dir is not None else None
 
         self.agent_a.init_hippocampal_anchors()
@@ -260,6 +262,8 @@ class DualMarmosetWorld:
         self.stage = "D0"
         self.taught_d6 = False
         self.custom_aliases.clear()
+        self.custom_words_spoken = 0
+        self._announced_custom_words.clear()
         self.dialogue_log.clear()
         self.milestones.clear()
         self._pending_feedback.clear()
@@ -325,6 +329,8 @@ class DualMarmosetWorld:
             ra = self.lex_a.teach_d6_alias(new_word, parts[0], parts[-1])
             rb = self.lex_b.teach_d6_alias(new_word, parts[0], parts[-1])
             self.judge.allowed_vocab.add(new_word)
+            self.agent_a.teach_spoken_word(new_word, parts)
+            self.agent_b.teach_spoken_word(new_word, parts)
             defn = " ".join(parts)
             self.custom_aliases[new_word] = defn
             self.channel.send(self.step_num, "Human", clean, provenance="Human", src_tag="HUMAN_TEACHER", vigilance=1.0)
@@ -356,6 +362,7 @@ class DualMarmosetWorld:
                 "mode": "TEACH",
                 "word": new_word,
                 "definition": defn,
+                "vocab_size": len(self.agent_a.vocab),
                 "agent_a": ra,
                 "agent_b": rb,
                 "base_drift": max(self.lex_a.max_base_drift(), self.lex_b.max_base_drift()),
@@ -385,25 +392,25 @@ class DualMarmosetWorld:
         if tgt in ("both", "B"):
             targets.append((self.agent_b, self.brain_b))
 
-        low = clean.lower()
+        directives: Dict[str, Dict[str, object]] = {}
         for ag, br in targets:
-            ag.decode_partner_utterance(expanded, speaker_pos=None, is_self_echo=False)
-            if low in ("yes", "no"):
-                ag.apply_delayed_vocal_feedback(
-                    0.45 if low == "yes" else -0.35,
-                    grounded_hit=(low == "yes"),
-                    yoked=False,
-                    advance_trace=False,
-                )
+            res = ag.receive_human_directive(clean, expanded)
+            directives[br.name] = res
             br.evidence_ledger.append_observation(
                 step=self.step_num,
-                payload={"kind": "HUMAN_CHAT", "text": clean, "target": tgt},
+                payload={
+                    "kind": "HUMAN_CHAT",
+                    "text": clean,
+                    "target": tgt,
+                    "directive": res["directive"],
+                    "opal_d2_boosted": res["opal_d2_boosted"],
+                },
                 source_tag="HUMAN_TEACHER",
                 event_boundary_id=br.last_boundary_stamp.boundary_id if br.last_boundary_stamp else None,
                 rns_residue=br.wave_bus.clock.residue_key,
                 wave_phase=br.last_phase,
             )
-        return {"ok": True, "mode": "CHAT", "text": clean, "target": tgt}
+        return {"ok": True, "mode": "CHAT", "text": clean, "target": tgt, "directives": directives}
 
     def _emit_turn(
         self,
@@ -558,6 +565,16 @@ class DualMarmosetWorld:
         # 3. Antiphase unscripted speaking (A speaks on odd ticks, B speaks on even ticks)
         text_a, words_a = self.agent_a.compose_utterance(self.stage, ctx_a, targets_a, allow_speak=a_speaks)
         text_b, words_b = self.agent_b.compose_utterance(self.stage, ctx_b, targets_b, allow_speak=b_speaks)
+        for spk_name, words in (("Marmoset-A", words_a), ("Marmoset-B", words_b)):
+            for w in words:
+                if w in self.custom_aliases:
+                    self.custom_words_spoken += 1
+                    key = (spk_name, w)
+                    if key not in self._announced_custom_words:
+                        self._announced_custom_words.add(key)
+                        self.milestones.append({"step": t, "text": f'{spk_name} SPOKE TAUGHT WORD: "{w}"'})
+                        if len(self.milestones) > 100:
+                            self.milestones = self.milestones[-100:]
 
         if text_a:
             self._emit_turn(self.brain_a, self.brain_b, text_a, self.agent_b.reliability)
@@ -741,6 +758,8 @@ class DualMarmosetWorld:
                 "ledger_a": len(self.brain_a.evidence_ledger),
                 "ledger_b": len(self.brain_b.evidence_ledger),
                 "ledger_ok": ledger_ok,
+                "custom_words_taught": len(self.custom_aliases),
+                "custom_words_spoken": self.custom_words_spoken,
             },
             "milestones": list(self.milestones[-6:]),
             "room": {
