@@ -38,6 +38,7 @@ from holofield.holosphere import (
     Holosphere,
     compute_sink_scores,
 )
+from holofield.neuromodulation import tashiro_rem_survival
 from holofield.spinor_math import cayley_su2, quat_mul
 
 
@@ -100,6 +101,51 @@ def su2_symmetric_split(q_parent: Tensor, eps_dir: Tensor, eps: float = 1e-3) ->
 def immature_excitability_bonus(age: Tensor, tau_mat: float = 12.0, kappa_exc: float = 0.6) -> Tensor:
     """Exponential hyper-excitability bonus for newborn immature spinors (Aimone et al., 2011)."""
     return 1.0 + kappa_exc * torch.exp(-age.to(dtype=torch.float32) / max(1e-3, tau_mat))
+
+
+def graduate_or_prune_immature_spinors(
+    sphere: Holosphere,
+    da_credit: float = 0.0,
+    min_mature_age: float = 3.0,
+    min_survival_credit: float = 0.40,
+    theta_surv: float = 0.35,
+    eps_idle: float = 0.05,
+) -> Dict[str, object]:
+    """Close neurogenesis lifecycle: graduate high-survival immature slots or recycle idle ones."""
+    if sphere.cp_state == "PNN_LOCKED":
+        return {"graduated": [], "pruned": [], "paused_idle": False, "skipped_locked": True}
+    imm_mask = sphere.slot_state == SLOT_IMMATURE
+    if not bool(imm_mask.any().item()):
+        return {"graduated": [], "pruned": [], "paused_idle": False, "skipped_locked": False}
+    graduated: List[int] = []
+    pruned: List[int] = []
+    with torch.no_grad():
+        sphere.slot_age[imm_mask] += 1.0
+        if da_credit > 0.0:
+            exc = immature_excitability_bonus(sphere.slot_age[imm_mask])
+            sinks = sphere.sink_scores[imm_mask].to(dtype=sphere.nmda_survival.dtype)
+            sphere.nmda_survival[imm_mask] += da_credit * 0.15 * exc.to(dtype=sphere.nmda_survival.dtype) * (0.5 + sinks)
+        res = tashiro_rem_survival(sphere.nmda_survival, imm_mask, theta_surv=theta_surv, eps_idle=eps_idle)
+        if not res["paused_idle"]:
+            for slot in res["survive"]:
+                if float(sphere.slot_age[slot].item()) >= min_mature_age and float(sphere.nmda_survival[slot].item()) >= min_survival_credit:
+                    sphere.slot_state[slot] = SLOT_MATURE
+                    if float(sphere.w_out[slot].abs().max().item()) < 1e-6:
+                        sphere.w_out[slot].fill_(0.08)
+                    graduated.append(slot)
+            for slot in res["prune"]:
+                if float(sphere.slot_age[slot].item()) >= min_mature_age:
+                    sphere.slot_state[slot] = SLOT_DORMANT
+                    sphere.slot_age[slot] = 0.0
+                    sphere.nmda_survival[slot] = 0.0
+                    sphere.w_out[slot].zero_()
+                    pruned.append(slot)
+    return {
+        "graduated": graduated,
+        "pruned": pruned,
+        "paused_idle": bool(res["paused_idle"]),
+        "skipped_locked": False,
+    }
 
 
 def directed_simplex_stats(src_idx: Tensor, n_nodes: int) -> Dict[str, int]:
@@ -252,6 +298,7 @@ __all__ = [
     "birth_dual_gradmax_spinor",
     "su2_symmetric_split",
     "immature_excitability_bonus",
+    "graduate_or_prune_immature_spinors",
     "directed_simplex_stats",
     "srigl_rem_triage",
     "CriticalPeriodController",

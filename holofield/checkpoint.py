@@ -278,11 +278,15 @@ def _serialize_agent(agent: AutonomousMarmosetAgent) -> Dict[str, object]:
         "custom_word_roles": dict(agent.custom_word_roles),
         "custom_word_defs": {k: list(v) for k, v in agent.custom_word_defs.items()},
         "w_vocal": _tensor_to_json(agent.w_vocal),
+        "w_neural_vocal": _tensor_to_json(agent.w_neural_vocal),
         "w_cb": _tensor_to_json(agent.w_cb),
         "vocal_habituation": _tensor_to_json(agent.vocal_habituation),
         "last_cb_err_norm": float(agent.last_cb_err_norm),
         "danger_nogo": [[int(k[0]), int(k[1]), float(v)] for k, v in agent.danger_nogo.items()],
+        "recorded_hazard_tiles": [[int(k[0]), int(k[1])] for k in sorted(agent._recorded_hazard_tiles)],
+        "recorded_lexical_words": sorted(agent._recorded_lexical_words),
         "reliability": {"alpha": float(agent.reliability.alpha), "beta": float(agent.reliability.beta)},
+        "human_reliability": {"alpha": float(agent.human_reliability.alpha), "beta": float(agent.human_reliability.beta)},
         "vocal_attempts": int(agent.vocal_attempts),
         "vocal_hits": int(agent.vocal_hits),
         "belief": {
@@ -298,7 +302,7 @@ def _serialize_agent(agent: AutonomousMarmosetAgent) -> Dict[str, object]:
 
 
 def _restore_agent(agent: AutonomousMarmosetAgent, data: Dict[str, object]) -> None:
-    from holofield.developmental_agent import FULL_VOCAB_34
+    from holofield.developmental_agent import FULL_VOCAB_34, NEURAL_VOCAL_DIM
     from holofield.neuromodulation import YagishitaEligibilityTrace
 
     vocab_list = [str(w) for w in data.get("vocab", FULL_VOCAB_34)]  # type: ignore[union-attr]
@@ -310,15 +314,29 @@ def _restore_agent(agent: AutonomousMarmosetAgent, data: Dict[str, object]) -> N
         for k, v in data.get("custom_word_defs", {}).items()  # type: ignore[union-attr]
     }
     agent.w_vocal = _tensor_from_json(data["w_vocal"])  # type: ignore[arg-type]
+    if "w_neural_vocal" in data:
+        agent.w_neural_vocal = _tensor_from_json(data["w_neural_vocal"])  # type: ignore[arg-type]
+    else:
+        agent.w_neural_vocal = torch.zeros((NEURAL_VOCAL_DIM, agent.w_vocal.shape[1]), dtype=torch.float32)
     agent.w_cb = _tensor_from_json(data["w_cb"])  # type: ignore[arg-type]
     agent.vocal_habituation = _tensor_from_json(data["vocal_habituation"])  # type: ignore[arg-type]
     agent.vocal_trace = YagishitaEligibilityTrace(tuple(agent.w_vocal.shape), alpha_rise=0.25, alpha_slow=0.72)
+    agent.neural_vocal_trace = YagishitaEligibilityTrace(tuple(agent.w_neural_vocal.shape), alpha_rise=0.25, alpha_slow=0.72)
+    agent.last_neural_feat = torch.zeros((NEURAL_VOCAL_DIM,), dtype=torch.float32)
     agent.last_emitted_mask = torch.zeros((agent.w_vocal.shape[1],), dtype=torch.float32)
     agent.last_cb_err_norm = float(data["last_cb_err_norm"])  # type: ignore[arg-type]
     agent.danger_nogo = {(int(r[0]), int(r[1])): float(r[2]) for r in data.get("danger_nogo", [])}  # type: ignore[union-attr]
+    agent._recorded_hazard_tiles = {(int(r[0]), int(r[1])) for r in data.get("recorded_hazard_tiles", [])}  # type: ignore[union-attr]
+    agent._recorded_lexical_words = {str(w) for w in data.get("recorded_lexical_words", [])}  # type: ignore[union-attr]
     rel = data["reliability"]  # type: ignore[assignment]
     agent.reliability.alpha = float(rel["alpha"])  # type: ignore[index]
     agent.reliability.beta = float(rel["beta"])  # type: ignore[index]
+    hrel = data.get("human_reliability")  # type: ignore[assignment]
+    if isinstance(hrel, dict):
+        agent.human_reliability.alpha = float(hrel["alpha"])
+        agent.human_reliability.beta = float(hrel["beta"])
+    agent.brain.human_reliability = agent.human_reliability.reliability
+    agent._episode_da_pos = 0.0
     agent.vocal_attempts = int(data["vocal_attempts"])  # type: ignore[arg-type]
     agent.vocal_hits = int(data["vocal_hits"])  # type: ignore[arg-type]
     bl = data["belief"]  # type: ignore[assignment]
@@ -349,6 +367,11 @@ def save_world_checkpoint(world: DualMarmosetWorld, path: str | Path) -> Dict[st
         "taught_d6": bool(world.taught_d6),
         "custom_aliases": dict(world.custom_aliases),
         "custom_words_spoken": int(world.custom_words_spoken),
+        "pragmatic_only": bool(world.pragmatic_only),
+        "pragmatic_rewards": int(world.pragmatic_rewards),
+        "neurogenesis_graduated": int(world.neurogenesis_graduated),
+        "neurogenesis_pruned": int(world.neurogenesis_pruned),
+        "contradictions_caught": int(world.contradictions_caught),
         "required_key_color": str(world.required_key_color),
         "lever_rule": str(world.lever_rule),
         "barter_count": int(world.barter_count),
@@ -461,12 +484,21 @@ def load_world_checkpoint(world: DualMarmosetWorld, path: str | Path) -> Dict[st
 
     world.custom_aliases = {str(k): str(v) for k, v in payload.get("custom_aliases", {}).items()}
     world.custom_words_spoken = int(payload.get("custom_words_spoken", 0))
+    world.pragmatic_only = bool(payload.get("pragmatic_only", world.pragmatic_only))
+    world.pragmatic_rewards = int(payload.get("pragmatic_rewards", 0))
+    world.neurogenesis_graduated = int(payload.get("neurogenesis_graduated", 0))
+    world.neurogenesis_pruned = int(payload.get("neurogenesis_pruned", 0))
+    world.contradictions_caught = int(payload.get("contradictions_caught", 0))
     for word, defn in world.custom_aliases.items():
         parts = tuple(p for p in defn.split() if p in world.lex_a.word_keys)
         if parts:
             world.codec.register_alias(word, parts)
             world.lex_a.teach_d6_alias(word, parts[0], parts[-1])
             world.lex_b.teach_d6_alias(word, parts[0], parts[-1])
+            if world.brain_a.holons["LexicalSemanticHolon"].protected_rank() == 0 or word not in world.agent_a._recorded_lexical_words:
+                world.agent_a.record_lexical_concept(word, parts, source_tag="HUMAN_TEACHER")
+            if world.brain_b.holons["LexicalSemanticHolon"].protected_rank() == 0 or word not in world.agent_b._recorded_lexical_words:
+                world.agent_b.record_lexical_concept(word, parts, source_tag="HUMAN_TEACHER")
         world.judge.allowed_vocab.add(word)
 
     return {"step_num": world.step_num, "stage": world.stage, "sha256": env["sha256"]}

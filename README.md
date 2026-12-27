@@ -3,15 +3,15 @@
 **Brain-inspired modular neural architecture uniting specialized [Helion](https://github.com/Vibin6up/Helion) S² / `SU(2)` / `S^(D-1)` spinor `Holospheres` with orthogonal [Solis](https://github.com/Vibin6up/Solis) memory `Holons` through a shared holographic wave field—enabling natural temporal ordering, zero-forgetting cross-modal binding, and self-paced Wake/NREM/REM consolidation on consumer GPUs.**
 
 > [!TIP]
-> **Project Status: PHASE 3A LIVE LEARNING (`47/47` Tests Passing, Dynamic Spoken Vocab, Grounded Human Directives, `139.5x` `SM_86` CUDA Speedup, `B=4,096` GPU Trainer, Lean `v4.14.0` Proofs) — `v2.1.1`.**
-> All clean-room modules in `holofield/` (`spinor_math`, `frame_readout`, `holosphere`, `wave_bus`, `holon`, `evidence_ledger`, `checkpoint`, `cuda_kernels`, `gpu_batched_world`, `growth`, `neuromodulation`, `verify`, `sleep_controller`, `connectome`, `grounded_language`, `developmental_agent`, `marmoset_world`, and `observatory`) pass **`47/47` deterministic proof & falsification tests** on both CPU-only and RTX 3090 CUDA, backed by **4 self-contained Lean `v4.14.0` formal proof modules** (`lean/HolofieldInvariants/`, zero Mathlib, zero `sorry`), plus an interactive mobile chat bar with **dynamic spoken vocabulary expansion** (`word := seed1 seed2` expands `w_vocal` live so both marmosets can speak taught words back) and **grounded human directives & caregiver conditioning** (`go food`, `press red key`, `no go danger`, trailing `yes`/`no`).
+> **Project Status: PHASE 3B DEEP GROUNDING (`53/53` Tests Passing on CPU & RTX 3090 CUDA, Full `Holosphere`/`Holon` Wiring, Neurogenesis Graduation, Human Epistemic Vigilance, `--pragmatic-only`, `139.5x` `SM_86` CUDA Speedup, Lean `v4.14.0` Proofs) — `v2.2.0`.**
+> All clean-room modules in `holofield/` (`spinor_math`, `frame_readout`, `holosphere`, `wave_bus`, `holon`, `evidence_ledger`, `checkpoint`, `cuda_kernels`, `gpu_batched_world`, `growth`, `neuromodulation`, `verify`, `sleep_controller`, `connectome`, `grounded_language`, `developmental_agent`, `marmoset_world`, and `observatory`) pass **`53/53` deterministic proof & falsification tests** on both CPU-only and RTX 3090 CUDA, backed by **4 self-contained Lean `v4.14.0` formal proof modules** (`lean/HolofieldInvariants/`, zero Mathlib, zero `sorry`), plus an interactive mobile chat bar with **dynamic spoken vocabulary expansion** (`word := seed1 seed2`), **grounded human directives & caregiver conditioning**, **human epistemic vigilance** (pushing back on contradictions against live `SELF_PERCEPT`), **neurogenesis graduation/pruning** during sleep, and **`--pragmatic-only` reward mode**.
 
 ---
 
 ## Watch Both Marmoset Brains Live (Observatory Quickstart)
 
 ```bash
-# 1. Run all 47 proof & falsification gates (Phase 0 + 1B + 1C + 2A + 2B CUDA/Lean + 3A Live Learning)
+# 1. Run all 53 proof & falsification gates (Phase 0 + 1B + 1C + 2A + 2B CUDA/Lean + 3A/3B Live Learning)
 python3 -m unittest discover -s tests -v
 
 # 2. Live multi-pane Terminal TUI (Rich): firing ganglia, myelin bars, 2D room & dialogue

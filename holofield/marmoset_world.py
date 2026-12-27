@@ -48,7 +48,12 @@ from holofield.grounded_language import (
     deictic_holonomy_swap,
     rsa_select_utterance,
 )
-from holofield.growth import CriticalPeriodController, birth_dual_gradmax_spinor, srigl_rem_triage
+from holofield.growth import (
+    CriticalPeriodController,
+    birth_dual_gradmax_spinor,
+    graduate_or_prune_immature_spinors,
+    srigl_rem_triage,
+)
 from holofield.neuromodulation import compute_vta_rpe, tashiro_rem_survival
 
 WorldMode = Literal["autonomous", "scripted"]
@@ -77,6 +82,7 @@ class DualMarmosetWorld:
         stage: str | None = None,
         checkpoint_dir: str | Path | None = None,
         enable_rule_flips: bool = False,
+        pragmatic_only: bool = False,
     ) -> None:
         self.width = width
         self.height = height
@@ -141,6 +147,11 @@ class DualMarmosetWorld:
         self.custom_aliases: Dict[str, str] = {}
         self.custom_words_spoken: int = 0
         self._announced_custom_words: set[Tuple[str, str]] = set()
+        self.pragmatic_only: bool = bool(pragmatic_only)
+        self.pragmatic_rewards: int = 0
+        self.neurogenesis_graduated: int = 0
+        self.neurogenesis_pruned: int = 0
+        self.contradictions_caught: int = 0
         self.checkpoint_dir: Path | None = Path(checkpoint_dir) if checkpoint_dir is not None else None
 
         self.agent_a.init_hippocampal_anchors()
@@ -188,12 +199,25 @@ class DualMarmosetWorld:
                 continue
             with torch.no_grad():
                 g.nmda_survival.add_(g.active_mask * 0.15)
-            imm_mask = g.slot_state == 1
-            if bool(imm_mask.any().item()):
-                tashiro_rem_survival(g.nmda_survival, imm_mask, theta_surv=0.35, eps_idle=0.05)
+            grad_res = graduate_or_prune_immature_spinors(
+                g,
+                da_credit=max(0.20, agent._episode_da_pos),
+                min_mature_age=3.0,
+                theta_surv=0.35,
+                eps_idle=0.05,
+            )
+            n_grad = len(grad_res["graduated"])  # type: ignore[arg-type]
+            n_prun = len(grad_res["pruned"])  # type: ignore[arg-type]
+            self.neurogenesis_graduated += n_grad
+            self.neurogenesis_pruned += n_prun
+            if n_grad > 0:
+                self.milestones.append({"step": self.step_num, "text": f"{brain.name} MATURED +{n_grad} SPINOR(S) in {g_name}"})
+                if len(self.milestones) > 100:
+                    self.milestones = self.milestones[-100:]
             srigl_rem_triage(g, n_rewire=1)
             if agent.last_cb_err_norm > 0.25 and bool((g.slot_state == 0).any().item()):
                 birth_dual_gradmax_spinor(g)
+        agent._episode_da_pos = 0.0
         brain.evidence_ledger.append_observation(
             step=self.step_num,
             payload={"kind": "NREM_SLEEP_CONSOLIDATION", "sleep_cycle": self.sleep_cycles},
@@ -264,6 +288,10 @@ class DualMarmosetWorld:
         self.custom_aliases.clear()
         self.custom_words_spoken = 0
         self._announced_custom_words.clear()
+        self.pragmatic_rewards = 0
+        self.neurogenesis_graduated = 0
+        self.neurogenesis_pruned = 0
+        self.contradictions_caught = 0
         self.dialogue_log.clear()
         self.milestones.clear()
         self._pending_feedback.clear()
@@ -306,6 +334,10 @@ class DualMarmosetWorld:
         ra2 = self.lex_a.teach_d6_alias("thirsty", "need", "drink")
         rb1 = self.lex_b.teach_d6_alias("hungry", "need", "food")
         rb2 = self.lex_b.teach_d6_alias("thirsty", "need", "drink")
+        self.agent_a.record_lexical_concept("hungry", ("need", "food"), source_tag="HUMAN_TEACHER")
+        self.agent_a.record_lexical_concept("thirsty", ("need", "drink"), source_tag="HUMAN_TEACHER")
+        self.agent_b.record_lexical_concept("hungry", ("need", "food"), source_tag="HUMAN_TEACHER")
+        self.agent_b.record_lexical_concept("thirsty", ("need", "drink"), source_tag="HUMAN_TEACHER")
         self.taught_d6 = True
         self.stage = "D6"
         self.milestones.append({"step": self.step_num, "text": "HUMAN TAUGHT D6: hungry := need food · thirsty := need drink"})
@@ -393,24 +425,83 @@ class DualMarmosetWorld:
             targets.append((self.agent_b, self.brain_b))
 
         directives: Dict[str, Dict[str, object]] = {}
+        contradictions: List[Dict[str, object]] = []
         for ag, br in targets:
             res = ag.receive_human_directive(clean, expanded)
             directives[br.name] = res
-            br.evidence_ledger.append_observation(
-                step=self.step_num,
-                payload={
-                    "kind": "HUMAN_CHAT",
-                    "text": clean,
-                    "target": tgt,
-                    "directive": res["directive"],
-                    "opal_d2_boosted": res["opal_d2_boosted"],
-                },
-                source_tag="HUMAN_TEACHER",
-                event_boundary_id=br.last_boundary_stamp.boundary_id if br.last_boundary_stamp else None,
-                rns_residue=br.wave_bus.clock.residue_key,
-                wave_phase=br.last_phase,
-            )
-        return {"ok": True, "mode": "CHAT", "text": clean, "target": tgt, "directives": directives}
+            if res.get("contradiction"):
+                self.contradictions_caught += 1
+                pushback = str(res.get("pushback") or "no")
+                contradictions.append(
+                    {
+                        "agent": br.name,
+                        "reason": res["contradiction"],
+                        "pushback": pushback,
+                        "human_reliability": res["human_reliability"],
+                    }
+                )
+                br.evidence_ledger.append_observation(
+                    step=self.step_num,
+                    payload={
+                        "kind": "HUMAN_CONTRADICTION",
+                        "text": clean,
+                        "reason": res["contradiction"],
+                        "pushback": pushback,
+                        "human_reliability": round(float(res["human_reliability"]), 4),
+                    },
+                    source_tag="SELF_PERCEPT",
+                    event_boundary_id=br.last_boundary_stamp.boundary_id if br.last_boundary_stamp else None,
+                    rns_residue=br.wave_bus.clock.residue_key,
+                    wave_phase=br.last_phase,
+                )
+                other_br = self.brain_b if br is self.brain_a else self.brain_a
+                other_rel = self.agent_b.reliability if br is self.brain_a else self.agent_a.reliability
+                self.channel.send(self.step_num, br.name, pushback, provenance=br.name, src_tag="SELF_PERCEPT", vigilance=1.0)
+                br.last_speech = pushback
+                other_br.last_src_tag = "SELF_PERCEPT"
+                other_br.partner_reliability = other_rel.reliability
+                self.dialogue_log.append(
+                    {
+                        "step": self.step_num,
+                        "stage": self.stage,
+                        "speaker": br.name,
+                        "text": pushback,
+                        "deictic_swap": deictic_holonomy_swap(pushback),
+                        "src_tag": "SELF_PERCEPT",
+                        "vigilance": 1.0,
+                    }
+                )
+                self.milestones.append(
+                    {
+                        "step": self.step_num,
+                        "text": f'{br.name} REJECTED FALSE CLAIM ({res["contradiction"]}, trust={float(res["human_reliability"]):.2f})',
+                    }
+                )
+                if len(self.milestones) > 100:
+                    self.milestones = self.milestones[-100:]
+            else:
+                br.evidence_ledger.append_observation(
+                    step=self.step_num,
+                    payload={
+                        "kind": "HUMAN_CHAT",
+                        "text": clean,
+                        "target": tgt,
+                        "directive": res["directive"],
+                        "opal_d2_boosted": res["opal_d2_boosted"],
+                    },
+                    source_tag="HUMAN_TEACHER",
+                    event_boundary_id=br.last_boundary_stamp.boundary_id if br.last_boundary_stamp else None,
+                    rns_residue=br.wave_bus.clock.residue_key,
+                    wave_phase=br.last_phase,
+                )
+        return {
+            "ok": True,
+            "mode": "CHAT",
+            "text": clean,
+            "target": tgt,
+            "directives": directives,
+            "contradictions": contradictions,
+        }
 
     def _emit_turn(
         self,
@@ -526,6 +617,11 @@ class DualMarmosetWorld:
             if self.control_mode == "yoked":
                 rpe = self._yoked_reward_ring[(t + len(item["words"])) % len(self._yoked_reward_ring)]  # type: ignore[arg-type]
                 spk_agent.apply_delayed_vocal_feedback(rpe, grounded_hit=False, yoked=True, advance_trace=not is_spk_now)
+            elif self.pragmatic_only:
+                # Pure pragmatic mode: zero perceptual-target grading; wait for physical/social outcome RPE below
+                rpe = -0.04
+                spk_agent.apply_delayed_vocal_feedback(rpe, grounded_hit=False, yoked=False, advance_trace=not is_spk_now)
+                event = "PRAGMATIC_ONLY"
             else:
                 frac = float(item.get("frac", 1.0 if hit else 0.0))
                 rpe = (0.38 + 0.62 * frac) if hit else (-0.62 + 0.35 * frac)
@@ -603,6 +699,8 @@ class DualMarmosetWorld:
             event = "SLEEP_NREM_B"
 
         # Execute movement + pick-up / barter / press / danger physics
+        prag_rpe_a = 0.0
+        prag_rpe_b = 0.0
         for ag, br, act in ((self.agent_a, self.brain_a, act_a), (self.agent_b, self.brain_b, act_b)):
             dx, dy = ACTION_DELTAS[act]
             nx = max(0.35, min(self.width - 0.35, br.position[0] + dx * 0.75))
@@ -618,11 +716,19 @@ class DualMarmosetWorld:
                 if o.kind == "food" and dist < 1.15:
                     if br.drives.hunger > 0.25:
                         br.drives.hunger = max(0.08, br.drives.hunger - 0.55)
+                        if ag is self.agent_a:
+                            prag_rpe_a += 0.45
+                        else:
+                            prag_rpe_b += 0.45
                     if ag.belief.held_item is None:
                         ag.belief.held_item = "food"
                 elif o.kind == "drink" and dist < 1.15:
                     if br.drives.thirst > 0.25:
                         br.drives.thirst = max(0.08, br.drives.thirst - 0.55)
+                        if ag is self.agent_a:
+                            prag_rpe_a += 0.45
+                        else:
+                            prag_rpe_b += 0.45
                     if ag.belief.held_item is None:
                         ag.belief.held_item = "drink"
                 elif o.kind == "key" and dist < 1.25 and door.locked and (act == 5 or o.color == ag.target_key_color()):
@@ -634,8 +740,10 @@ class DualMarmosetWorld:
                         ag.observe_door_unlock(t, door.color, o.color)
                         if ag is self.agent_a:
                             da_a += 0.90
+                            prag_rpe_a += 0.85
                         else:
                             da_b += 0.90
+                            prag_rpe_b += 0.85
                         if self.enable_rule_flips and self.doors_opened > 0 and self.doors_opened % 4 == 0:
                             self.flip_lever_rule()
                     else:
@@ -653,10 +761,13 @@ class DualMarmosetWorld:
                 elif o.kind == "danger" and dist < 0.85:
                     br.opal.update(3, -0.85, 1.0)
                     ag.danger_nogo[o.pos] = 1.5
+                    ag.record_subcortical_hazard(o.pos[0], o.pos[1], source_tag="SELF_PERCEPT")
                     if ag is self.agent_a:
                         da_a -= 0.75
+                        prag_rpe_a -= 0.65
                     else:
                         da_b -= 0.75
+                        prag_rpe_b -= 0.65
                     event = "DANGER_D2_AVOID"
 
         # Cooperative resource barter (allowed whenever no locked wall separates A and B)
@@ -673,6 +784,8 @@ class DualMarmosetWorld:
                     self.agent_a.belief.partner_needs_food = False
                     da_a += 0.55
                     da_b += 0.55
+                    prag_rpe_a += 0.70
+                    prag_rpe_b += 0.70
                     event = "COOP_BARTER"
                 elif partner_dist < 2.2:
                     self.agent_a.belief.partner_needs_food = False
@@ -685,9 +798,22 @@ class DualMarmosetWorld:
                     self.agent_b.belief.partner_needs_drink = False
                     da_a += 0.55
                     da_b += 0.55
+                    prag_rpe_a += 0.70
+                    prag_rpe_b += 0.70
                     event = "COOP_BARTER"
                 elif partner_dist < 2.2:
                     self.agent_b.belief.partner_needs_drink = False
+
+        # In pure pragmatic mode, reinforce speech strictly from physical/social consequences
+        if self.pragmatic_only:
+            if abs(prag_rpe_a) > 1e-6:
+                self.agent_a.apply_delayed_vocal_feedback(prag_rpe_a, grounded_hit=(prag_rpe_a > 0), yoked=False, advance_trace=False)
+                if prag_rpe_a > 0:
+                    self.pragmatic_rewards += 1
+            if abs(prag_rpe_b) > 1e-6:
+                self.agent_b.apply_delayed_vocal_feedback(prag_rpe_b, grounded_hit=(prag_rpe_b > 0), yoked=False, advance_trace=False)
+                if prag_rpe_b > 0:
+                    self.pragmatic_rewards += 1
 
         # Dynamic mini-episode respawn & door relock after open window
         if not door.locked:
@@ -761,6 +887,13 @@ class DualMarmosetWorld:
                 "ledger_ok": ledger_ok,
                 "custom_words_taught": len(self.custom_aliases),
                 "custom_words_spoken": self.custom_words_spoken,
+                "pragmatic_only": self.pragmatic_only,
+                "pragmatic_rewards": self.pragmatic_rewards,
+                "neurogenesis_graduated": self.neurogenesis_graduated,
+                "neurogenesis_pruned": self.neurogenesis_pruned,
+                "contradictions_caught": self.contradictions_caught,
+                "human_trust_a": round(self.agent_a.human_reliability.reliability, 3),
+                "human_trust_b": round(self.agent_b.human_reliability.reliability, 3),
             },
             "milestones": list(self.milestones[-6:]),
             "room": {

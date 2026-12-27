@@ -25,6 +25,7 @@ All learning is strictly local and zero-BPTT (zero AdamW/RMSprop optimizer bloat
 
 from __future__ import annotations
 
+import hashlib
 import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Sequence, Tuple
@@ -77,6 +78,7 @@ STAGE_CTX_LIMIT: Dict[str, int] = {
 
 # 24-D grounded perceptual, interoceptive, spatial, social & epistemic context features
 CTX_DIM = 24
+NEURAL_VOCAL_DIM = 16
 OBS_DIM = 12
 N_ACTIONS = 8  # 0:N, 1:S, 2:E, 3:W, 4:GIVE, 5:PRESS, 6:WAIT, 7:SLEEP
 
@@ -171,6 +173,8 @@ class AutonomousMarmosetAgent:
 
         self.belief = AgentBeliefState()
         self.reliability = SourceReliabilityTracker(alpha=4.0, beta=1.0)
+        self.human_reliability = SourceReliabilityTracker(alpha=4.0, beta=1.0)
+        self.brain.human_reliability = self.human_reliability.reliability
 
         # Dynamic expandable spoken vocabulary (32 seed + 2 D6 + live human-taught words)
         self.vocab: List[str] = list(FULL_VOCAB_34)
@@ -181,6 +185,14 @@ class AutonomousMarmosetAgent:
         # Unscripted babble-to-grounded context->word policy weights (zero optimizer bloat)
         self.w_vocal = torch.randn((CTX_DIM, len(self.vocab)), generator=self.rng, dtype=torch.float32) * 0.02
         self.vocal_trace = YagishitaEligibilityTrace((CTX_DIM, len(self.vocab)), alpha_rise=0.25, alpha_slow=0.72)
+
+        # Neural readout from Holospheres (SU(2), h3) + all 3 Holons into spoken utterances
+        self.w_neural_vocal = torch.zeros((NEURAL_VOCAL_DIM, len(self.vocab)), dtype=torch.float32)
+        self.neural_vocal_trace = YagishitaEligibilityTrace((NEURAL_VOCAL_DIM, len(self.vocab)), alpha_rise=0.25, alpha_slow=0.72)
+        self.last_neural_feat: Tensor = torch.zeros((NEURAL_VOCAL_DIM,), dtype=torch.float32)
+        self._recorded_hazard_tiles: set[Tuple[int, int]] = set()
+        self._recorded_lexical_words: set[str] = set()
+        self._episode_da_pos: float = 0.0
 
         # Online cerebellar forward model: predicts next 12-D observation from [ctx(24), action_onehot(8)]
         self.w_cb = torch.zeros((OBS_DIM, CTX_DIM + N_ACTIONS), dtype=torch.float32)
@@ -203,14 +215,155 @@ class AutonomousMarmosetAgent:
         self.vocal_attempts: int = 0
         self.vocal_hits: int = 0
 
+    def _tile_holon_key(self, gx: int, gy: int) -> Tensor:
+        """Deterministic unit-normalized 32-D Fourier key for tile (gx, gy) in SubcorticalHolon."""
+        d_k = self.brain.holons["SubcorticalHolon"].d_k
+        vals = []
+        for i in range(d_k):
+            f = float(i + 1) * 0.37
+            ang = f * (float(gx) + 0.5) + (f * 1.31) * (float(gy) + 0.5)
+            vals.append(math.cos(ang) if (i % 2 == 0) else math.sin(ang))
+        k = torch.tensor(vals, dtype=torch.float64)
+        return k / k.norm().clamp_min(1e-12)
+
+    def _word_holon_key(self, word: str) -> Tensor:
+        """Deterministic unit-normalized 32-D SHA-256 key for concept in LexicalSemanticHolon."""
+        d_k = self.brain.holons["LexicalSemanticHolon"].d_k
+        digest = hashlib.sha256(word.encode("utf-8")).digest()
+        vals = [((digest[i % len(digest)] / 127.5) - 1.0) + 0.15 * math.sin(float(i + 1) * digest[0]) for i in range(d_k)]
+        k = torch.tensor(vals, dtype=torch.float64)
+        return k / k.norm().clamp_min(1e-12)
+
+    def record_subcortical_hazard(
+        self,
+        gx: int,
+        gy: int,
+        source_tag: str = "SELF_PERCEPT",
+        step: int = 0,
+    ) -> None:
+        """Store a tile hazard in SubcorticalHolon (basal_action_gate tap) with AutoMitosis enabled."""
+        sub = self.brain.holons.get("SubcorticalHolon")
+        if sub is None:
+            return
+        tile = (int(gx), int(gy))
+        if tile in self._recorded_hazard_tiles:
+            return
+        k = self._tile_holon_key(tile[0], tile[1])
+        v = torch.zeros((sub.d_out,), dtype=torch.float64)
+        v[0] = 1.0
+        v[1] = 0.8
+        res = sub.write_episode(
+            "basal_action_gate",
+            k,
+            v,
+            source_tag=source_tag,  # type: ignore[arg-type]
+            gloss=f"hazard_{tile[0]}_{tile[1]}",
+            allow_mitosis=True,
+        )
+        if res["status"] == "WRITTEN":
+            self._recorded_hazard_tiles.add(tile)
+
+    def query_subcortical_hazard(self, gx: int, gy: int) -> float:
+        """Query SubcorticalHolon hazard score in [0.0, 1.5] for tile (gx, gy)."""
+        sub = self.brain.holons.get("SubcorticalHolon")
+        if sub is None or sub.protected_rank() == 0:
+            return 0.0
+        k = self._tile_holon_key(int(gx), int(gy))
+        best = 0.0
+        for cid in range(len(sub.channels)):
+            val = float(sub.read("basal_action_gate", k, channel_id=cid)[0].item())
+            if val > best:
+                best = val
+        return max(0.0, min(1.5, best))
+
+    def record_lexical_concept(
+        self,
+        word: str,
+        parts: Sequence[str],
+        source_tag: str = "HUMAN_TEACHER",
+    ) -> None:
+        """Store a taught lexical concept in LexicalSemanticHolon (vocal_text_production tap)."""
+        lex_h = self.brain.holons.get("LexicalSemanticHolon")
+        if lex_h is None:
+            return
+        w = word.strip().lower()
+        if not w or w in self._recorded_lexical_words:
+            return
+        k = self._word_holon_key(w)
+        if parts:
+            v = torch.stack([self._word_holon_key(p) for p in parts], dim=0).mean(dim=0)
+            v = v / v.norm().clamp_min(1e-12)
+        else:
+            v = k.clone()
+        res = lex_h.write_episode(
+            "vocal_text_production",
+            k,
+            v,
+            source_tag=source_tag,  # type: ignore[arg-type]
+            gloss=f"concept_{w}",
+            allow_mitosis=True,
+        )
+        if res["status"] == "WRITTEN":
+            self._recorded_lexical_words.add(w)
+
+    def extract_neural_vocal_features(self) -> Tensor:
+        """Build 16-D vocal readout directly from SU(2)/h3 Holospheres and all 3 Holons."""
+        feat = torch.zeros((NEURAL_VOCAL_DIM,), dtype=torch.float32)
+
+        vp = self.brain.ganglia.get("vocal_text_production")
+        if vp is not None:
+            mask = (vp.slot_state > 0).to(dtype=vp.state.dtype)
+            denom = mask.sum().clamp_min(1.0)
+            mean_q = (vp.state * mask.unsqueeze(-1)).sum(dim=0) / denom
+            feat[0:4] = mean_q.to(dtype=torch.float32)[:4]
+
+        pfc = self.brain.ganglia.get("granular_pfc_planner")
+        if pfc is not None:
+            mask = (pfc.slot_state > 0).to(dtype=pfc.state.dtype)
+            denom = mask.sum().clamp_min(1.0)
+            mean_h = (pfc.state * mask.unsqueeze(-1)).sum(dim=0) / denom
+            feat[4:7] = mean_h.to(dtype=torch.float32)[:3]
+            feat[7] = float(mean_h.norm().item())
+
+        hip = self.brain.holons.get("HippocampalHolon")
+        if hip is not None and hip.protected_rank() > 0:
+            k_rule, _, _ = self._rule_vectors()
+            r_vec = hip.read("dorsal_where", k_rule)
+            feat[8:11] = r_vec[:3].to(dtype=torch.float32)
+
+        sub = self.brain.holons.get("SubcorticalHolon")
+        ax, ay = self.brain.position[0], self.brain.position[1]
+        feat[11] = self.query_subcortical_hazard(int(ax), int(ay))
+        feat[12] = 1.0 if (sub is not None and sub.protected_rank() > 0) else 0.0
+
+        lex_h = self.brain.holons.get("LexicalSemanticHolon")
+        if lex_h is not None and lex_h.protected_rank() > 0:
+            cue_words = list(self.custom_word_defs.keys())
+            if self.brain.drives.hunger >= 0.55 and "hungry" in self._recorded_lexical_words:
+                cue_words.append("hungry")
+            if self.brain.drives.thirst >= 0.55 and "thirsty" in self._recorded_lexical_words:
+                cue_words.append("thirsty")
+            if cue_words:
+                cue = torch.stack([self._word_holon_key(cw) for cw in cue_words], dim=0).mean(dim=0)
+                cue = cue / cue.norm().clamp_min(1e-12)
+                l_vec = lex_h.read("vocal_text_production", cue)
+                feat[13:16] = l_vec[:3].to(dtype=torch.float32)
+
+        nrm = float(feat.norm().item())
+        if nrm > 1e-6:
+            feat = feat / nrm
+        self.last_neural_feat = feat
+        return feat
+
     def teach_spoken_word(self, word: str, parts: Sequence[str]) -> int:
-        """Dynamically append a human-taught word column to w_vocal and eligibility state."""
+        """Dynamically append a human-taught word column to w_vocal, w_neural_vocal and LexicalSemanticHolon."""
         w = word.strip().lower()
         seed_parts = tuple(p.strip().lower() for p in parts if p.strip().lower() in self.word_to_idx)
         if w in self.word_to_idx:
             if w not in WORD_TO_IDX and seed_parts:
                 self.custom_word_defs[w] = seed_parts
                 self.custom_word_roles[w] = WORD_ROLE.get(seed_parts[-1], "OBJ")
+            self.record_lexical_concept(w, seed_parts, source_tag="HUMAN_TEACHER")
             return self.word_to_idx[w]
 
         self.vocab.append(w)
@@ -222,16 +375,24 @@ class AutonomousMarmosetAgent:
         if seed_parts:
             seed_cols = torch.stack([self.w_vocal[:, self.word_to_idx[p]] for p in seed_parts], dim=0)
             col = (seed_cols.mean(dim=0) * 1.08).unsqueeze(1)
+            n_seed_cols = torch.stack([self.w_neural_vocal[:, self.word_to_idx[p]] for p in seed_parts], dim=0)
+            n_col = (n_seed_cols.mean(dim=0) * 1.05).unsqueeze(1)
         else:
             col = (torch.randn((CTX_DIM,), generator=self.rng, dtype=torch.float32) * 0.05).unsqueeze(1)
+            n_col = torch.zeros((NEURAL_VOCAL_DIM, 1), dtype=torch.float32)
 
         self.w_vocal = torch.cat((self.w_vocal, col), dim=1)
+        self.w_neural_vocal = torch.cat((self.w_neural_vocal, n_col), dim=1)
         z_col = torch.zeros((CTX_DIM, 1), dtype=self.vocal_trace.e_rise.dtype)
         self.vocal_trace.e_rise = torch.cat((self.vocal_trace.e_rise, z_col), dim=1)
         self.vocal_trace.e_slow = torch.cat((self.vocal_trace.e_slow, z_col.clone()), dim=1)
+        nz_col = torch.zeros((NEURAL_VOCAL_DIM, 1), dtype=self.neural_vocal_trace.e_rise.dtype)
+        self.neural_vocal_trace.e_rise = torch.cat((self.neural_vocal_trace.e_rise, nz_col), dim=1)
+        self.neural_vocal_trace.e_slow = torch.cat((self.neural_vocal_trace.e_slow, nz_col.clone()), dim=1)
         z_one = torch.zeros((1,), dtype=torch.float32)
         self.vocal_habituation = torch.cat((self.vocal_habituation, z_one), dim=0)
         self.last_emitted_mask = torch.cat((self.last_emitted_mask, z_one.clone()), dim=0)
+        self.record_lexical_concept(w, seed_parts, source_tag="HUMAN_TEACHER")
         return idx
 
     def reset_episode_beliefs(self, start_pos: Tuple[float, float]) -> None:
@@ -244,6 +405,7 @@ class AutonomousMarmosetAgent:
         self.last_cb_input = None
         self.last_cb_pred = None
         self.vocal_trace.reset()
+        self.neural_vocal_trace.reset()
         self.vocal_habituation.zero_()
         self.recent_utterances.clear()
         self.last_spoken_ctx = None
@@ -258,8 +420,16 @@ class AutonomousMarmosetAgent:
         self.custom_word_roles.clear()
         self.custom_word_defs.clear()
         self.w_vocal = torch.randn((CTX_DIM, len(self.vocab)), generator=self.rng, dtype=torch.float32) * 0.02
+        self.w_neural_vocal = torch.zeros((NEURAL_VOCAL_DIM, len(self.vocab)), dtype=torch.float32)
         self.w_cb.zero_()
         self.vocal_trace = YagishitaEligibilityTrace((CTX_DIM, len(self.vocab)), alpha_rise=0.25, alpha_slow=0.72)
+        self.neural_vocal_trace = YagishitaEligibilityTrace((NEURAL_VOCAL_DIM, len(self.vocab)), alpha_rise=0.25, alpha_slow=0.72)
+        self.last_neural_feat = torch.zeros((NEURAL_VOCAL_DIM,), dtype=torch.float32)
+        self.human_reliability = SourceReliabilityTracker(alpha=4.0, beta=1.0)
+        self.brain.human_reliability = self.human_reliability.reliability
+        self._recorded_hazard_tiles.clear()
+        self._recorded_lexical_words.clear()
+        self._episode_da_pos = 0.0
         self.vocal_habituation = torch.zeros((len(self.vocab),), dtype=torch.float32)
         self.recent_utterances.clear()
         self.last_spoken_ctx = None
@@ -328,6 +498,7 @@ class AutonomousMarmosetAgent:
                 self.danger_nogo[(int(o["pos"][0]), int(o["pos"][1]))] = max(
                     self.danger_nogo.get((int(o["pos"][0]), int(o["pos"][1])), 0.0), 0.7
                 )
+                self.record_subcortical_hazard(int(o["pos"][0]), int(o["pos"][1]), source_tag="SELF_PERCEPT")
             elif kind == "food" and dist <= 2.5:
                 near_food = 1.0
                 if color == "red":
@@ -566,6 +737,15 @@ class AutonomousMarmosetAgent:
 
         self.last_ctx = ctx
         self.last_intended_targets = targets
+        vp = self.brain.ganglia.get("vocal_text_production")
+        if vp is not None:
+            with torch.no_grad():
+                n_drive = min(6, vp.cfg.n_content)
+                for si in range(n_drive):
+                    q = ctx[si * 4 : si * 4 + 4].to(dtype=vp.last_anchor.dtype)
+                    qn = q.norm().clamp_min(1e-6)
+                    vp.last_anchor[si].copy_(q / qn)
+        self.extract_neural_vocal_features()
         return ctx, obs, targets
 
     def compose_utterance(
@@ -589,7 +769,7 @@ class AutonomousMarmosetAgent:
                 vocab.append(cw)
         max_arity = STAGE_MAX_ARITY.get(stage, 1)
         idx_list = [self.word_to_idx[w] for w in vocab]
-        logits_full = ctx @ self.w_vocal  # (len(self.vocab),)
+        logits_full = (ctx @ self.w_vocal) + 0.65 * (self.last_neural_feat @ self.w_neural_vocal)
 
         # Disynaptic cerebello-striatal precision shifts smoothly from exploration to sharp recall
         beta_pi = cerebello_striatal_precision(self.beta_0, min(1.0, self.last_cb_err_norm))
@@ -649,6 +829,7 @@ class AutonomousMarmosetAgent:
             and float((ctx - self.last_spoken_ctx).norm().item()) < 0.08
         ):
             self.vocal_trace.step(torch.zeros_like(self.w_vocal))
+            self.neural_vocal_trace.step(torch.zeros_like(self.w_neural_vocal))
             self.last_emitted_mask.zero_()
             self.last_emitted_words = []
             return "", []
@@ -666,6 +847,7 @@ class AutonomousMarmosetAgent:
             )
             self.vocal_habituation[w_idx] += 1.7 if is_social_alias else 1.0
         self.vocal_trace.step(torch.outer(ctx, mask))
+        self.neural_vocal_trace.step(torch.outer(self.last_neural_feat, mask))
         self.last_emitted_mask = mask
         self.last_emitted_words = list(chosen)
         self.recent_utterances.append(text)
@@ -682,13 +864,15 @@ class AutonomousMarmosetAgent:
         yoked: bool = False,
         advance_trace: bool = True,
     ) -> float:
-        """Apply Yagishita-delayed (Delta_t = 2) dopamine update to w_vocal and OpAL* gate."""
+        """Apply Yagishita-delayed (Delta_t = 2) dopamine update to w_vocal, w_neural_vocal and OpAL* gate."""
         if not advance_trace:
             # Peek current delayed eligibility without double-stepping when agent speaks this tick
             elig = torch.clamp(self.vocal_trace.e_slow - self.vocal_trace.e_rise, min=0.0)
+            n_elig = torch.clamp(self.neural_vocal_trace.e_slow - self.neural_vocal_trace.e_rise, min=0.0)
         else:
             elig = self.vocal_trace.step(torch.zeros_like(self.w_vocal))
-        elig_norm = float(elig.abs().sum().item())
+            n_elig = self.neural_vocal_trace.step(torch.zeros_like(self.w_neural_vocal))
+        elig_norm = float(elig.abs().sum().item()) + float(n_elig.abs().sum().item())
         if elig_norm <= 1e-8 or da_rpe == 0.0:
             return 0.0
         # Update vocal weights purely through delayed eligibility * signed RPE
@@ -697,12 +881,24 @@ class AutonomousMarmosetAgent:
         self.w_vocal.clamp_(-3.5, 3.5)
         col_norms = self.w_vocal.norm(dim=0, keepdim=True).clamp_min(2.6)
         self.w_vocal.mul_(2.6 / col_norms)
+        self.w_neural_vocal = self.w_neural_vocal + (0.45 * self.eta_vocal * eff_rpe) * n_elig
+        self.w_neural_vocal.clamp_(-2.5, 2.5)
+        n_col_norms = self.w_neural_vocal.norm(dim=0, keepdim=True).clamp_min(2.2)
+        self.w_neural_vocal.mul_(2.2 / n_col_norms)
         self.brain.opal.update(action_idx=0, da_rpe=eff_rpe, eligibility=min(1.0, elig_norm))
-        # Update 3-factor OMP-1 myelin on rewarded vocal/social tracts only
+        # Update 3-factor OMP-1 myelin & immature nursery NMDA survival on rewarded turns
         if not yoked and eff_rpe > 0.05:
+            self._episode_da_pos += eff_rpe
             for gn in ("vocal_text_production", "auditory_text_comprehension", "social_other_tracker"):
                 idx = self.brain.ganglion_index[gn]
                 self.brain.wave_bus.update_omp1_myelin(idx, phase_lag_sin=-0.85, da_rpe=eff_rpe, in_coalition=True)
+            for gn in ("vocal_text_production", "granular_pfc_planner"):
+                g = self.brain.ganglia.get(gn)
+                if g is not None:
+                    imm = g.slot_state == 1
+                    if bool(imm.any().item()):
+                        with torch.no_grad():
+                            g.nmda_survival[imm] += 0.06 * eff_rpe
         return elig_norm
 
     def decode_partner_utterance(
@@ -741,25 +937,99 @@ class AutonomousMarmosetAgent:
         return vig
 
     def receive_human_directive(self, raw_text: str, expanded_text: str) -> Dict[str, object]:
-        """Process live human coaching: attention cue, OpAL* D2 warning, EFE directive & feedback."""
-        vig = self.decode_partner_utterance(expanded_text, speaker_pos=None, is_self_echo=False)
-        self.belief.human_attention_ttl = 4
-
+        """Process live human coaching with Sperber epistemic vigilance against SELF_PERCEPT."""
         toks = [t.strip(".,!?").lower() for t in expanded_text.split() if t.strip(".,!?")]
         raw_toks = [t.strip(".,!?").lower() for t in raw_text.split() if t.strip(".,!?")]
 
-        # Danger warning conditioning: strengthen OpAL* D2 avoidance without altering Holon recall
+        def _fresh(name: str) -> EntityBelief | None:
+            eb = self.belief.entities.get(name)
+            if eb is not None and eb.last_src == "SELF_PERCEPT" and eb.uncertainty <= 0.45:
+                return eb
+            return None
+
+        # Check direct contradictions against live SELF_PERCEPT BEFORE updating beliefs
+        contradiction: str | None = None
+        pushback: str = ""
+        if "danger" in toks and "no" not in toks and ("go" in toks or len(toks) == 1):
+            contradiction = "DANGER_LURE"
+            pushback = "no danger"
+        else:
+            door_eb = _fresh("door")
+            if door_eb is not None and any(w in toks for w in ("door", "locked", "open")):
+                if "red" in toks and door_eb.color == "blue":
+                    contradiction = "DOOR_COLOR_IS_BLUE"
+                    pushback = "no blue door"
+                elif "blue" in toks and door_eb.color == "red":
+                    contradiction = "DOOR_COLOR_IS_RED"
+                    pushback = "no red door"
+                elif "door" in toks:
+                    if "open" in toks and door_eb.locked:
+                        contradiction = "DOOR_STATE_MISMATCH"
+                        pushback = "no locked door"
+                    elif "locked" in toks and not door_eb.locked:
+                        contradiction = "DOOR_STATE_MISMATCH"
+                        pushback = "no open door"
+            if contradiction is None:
+                food_eb = _fresh("food")
+                drink_eb = _fresh("drink")
+                if food_eb is not None and "food" in toks and "blue" in toks and food_eb.color == "red":
+                    contradiction = "OBJECT_COLOR_MISMATCH"
+                    pushback = "no"
+                elif drink_eb is not None and "drink" in toks and "red" in toks and drink_eb.color == "blue":
+                    contradiction = "OBJECT_COLOR_MISMATCH"
+                    pushback = "no"
+
+        if contradiction is not None:
+            self.human_reliability.observe_outcome(False)
+            self.brain.human_reliability = self.human_reliability.reliability
+            self.belief.human_attention_ttl = 4
+            return {
+                "directive": "REJECTED_CONTRADICTION",
+                "contradiction": contradiction,
+                "pushback": pushback,
+                "human_reliability": self.human_reliability.reliability,
+                "opal_d2_boosted": False,
+                "feedback": 0.0,
+                "vigilance": 0.0,
+            }
+
+        # Check corroboration against fresh SELF_PERCEPT to let trust recover truthfully
+        door_eb = _fresh("door")
+        if door_eb is not None and "door" in toks:
+            color_ok = (door_eb.color in toks)
+            lock_ok = (("locked" in toks and door_eb.locked) or ("open" in toks and not door_eb.locked))
+            if color_ok or lock_ok:
+                self.human_reliability.observe_outcome(True)
+        elif "danger" in toks and "no" in toks:
+            self.human_reliability.observe_outcome(True)
+        self.brain.human_reliability = self.human_reliability.reliability
+
+        vig = self.decode_partner_utterance(expanded_text, speaker_pos=None, is_self_echo=False)
+        self.belief.human_attention_ttl = 4
+
+        # Danger warning conditioning: strengthen OpAL* D2 & SubcorticalHolon without altering HippocampalHolon
         if "danger" in toks and "no" in toks:
             self.brain.opal.update(3, -0.75, 1.0)
             if "danger" in self.belief.entities:
                 eb = self.belief.entities["danger"]
                 tile = (int(eb.pos[0]), int(eb.pos[1]))
                 self.danger_nogo[tile] = max(self.danger_nogo.get(tile, 0.0), 1.5) + 0.6
-            return {"directive": "AVOID_DANGER", "opal_d2_boosted": True, "feedback": 0.0, "vigilance": vig}
+                self.record_subcortical_hazard(tile[0], tile[1], source_tag="HUMAN_TEACHER")
+            return {
+                "directive": "AVOID_DANGER",
+                "contradiction": None,
+                "pushback": "",
+                "human_reliability": self.human_reliability.reliability,
+                "opal_d2_boosted": True,
+                "feedback": 0.0,
+                "vigilance": vig,
+            }
 
+        # Skeptical gate: ignore motor directives when human trust falls below 0.45
+        skeptical = self.human_reliability.reliability < 0.45
         negated = len(toks) > 0 and toks[0] == "no"
-        directive: str | None = None
-        if not negated:
+        directive: str | None = "SKEPTICAL_IGNORED" if skeptical else None
+        if not skeptical and not negated:
             if "wait" in toks:
                 directive = "wait"
                 self.belief.directive_target = "wait"
@@ -789,7 +1059,15 @@ class AutonomousMarmosetAgent:
             self.apply_delayed_vocal_feedback(-0.35, grounded_hit=False, yoked=False, advance_trace=False)
             feedback = -0.35
 
-        return {"directive": directive, "opal_d2_boosted": False, "feedback": feedback, "vigilance": vig}
+        return {
+            "directive": directive,
+            "contradiction": None,
+            "pushback": "",
+            "human_reliability": self.human_reliability.reliability,
+            "opal_d2_boosted": False,
+            "feedback": feedback,
+            "vigilance": vig,
+        }
 
     def _finalize_action(self, action: int) -> int:
         """Record cerebellar forward-model input/prediction on every action path."""
@@ -1106,7 +1384,7 @@ class AutonomousMarmosetAgent:
                 dist_weight = 1.05 if directive_active else 0.42
                 dist_term = dist_weight * math.hypot(goal_pos[0] - nx, goal_pos[1] - ny)
             unc_info = 0.25 if (dx != 0.0 or dy != 0.0) else 0.02
-            tile_nogo = self.danger_nogo.get((int(nx), int(ny)), 0.0)
+            tile_nogo = self.danger_nogo.get((int(nx), int(ny)), 0.0) + 0.8 * self.query_subcortical_hazard(int(nx), int(ny))
             mu_m = torch.tensor([max(0.0, h + dist_term * 0.2), max(0.0, th + dist_term * 0.2), ad], dtype=torch.float64)
             sigma_s = torch.eye(2, dtype=torch.float64) * max(0.1, self.belief.partner_uncertainty)
             obs_info = torch.eye(2, dtype=torch.float64) * unc_info

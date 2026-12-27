@@ -245,6 +245,7 @@ class MarmosetBrain:
         self.last_vigilance: float = 1.0
         self.last_src_tag: str = "SELF_PERCEPT"
         self.partner_reliability: float = 0.85
+        self.human_reliability: float = 0.80
 
         # Layer-0 verification convenience
         self.position: List[float] = [0.0] * spatial_dim
@@ -388,6 +389,7 @@ class MarmosetBrain:
             "last_src_tag": self.last_src_tag,
             "last_vigilance": round(self.last_vigilance, 3),
             "partner_reliability": round(self.partner_reliability, 3),
+            "human_reliability": round(self.human_reliability, 3),
             "active_bytes": self.active_core_bytes,
             "ganglia": ganglia_out,
             "holons": holon_out,
