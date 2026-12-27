@@ -172,6 +172,8 @@ def _serialize_brain(brain: MarmosetBrain) -> Dict[str, object]:
         "last_vigilance": float(brain.last_vigilance),
         "last_src_tag": brain.last_src_tag,
         "partner_reliability": float(brain.partner_reliability),
+        "human_reliability": float(brain.human_reliability),
+        "hemispheres": brain.hemispheres.snapshot(),
         "ganglia": ganglia_json,
         "holons": holons_json,
     }
@@ -213,6 +215,15 @@ def _restore_brain(brain: MarmosetBrain, data: Dict[str, object]) -> None:
     brain.last_vigilance = float(data.get("last_vigilance", 1.0))  # type: ignore[arg-type]
     brain.last_src_tag = str(data.get("last_src_tag", "SELF_PERCEPT"))
     brain.partner_reliability = float(data.get("partner_reliability", 0.85))  # type: ignore[arg-type]
+    brain.human_reliability = float(data.get("human_reliability", 0.80))  # type: ignore[arg-type]
+    hd_hemi = data.get("hemispheres")
+    if isinstance(hd_hemi, dict):
+        brain.hemispheres.alpha_logic = float(hd_hemi.get("alpha_logic", 0.65))
+        brain.hemispheres.alpha_bias = float(hd_hemi.get("alpha_bias", 0.0))
+        brain.hemispheres.callosal_coherence = float(hd_hemi.get("callosal_coherence", 0.70))
+        brain.hemispheres.creative_breakthroughs = int(hd_hemi.get("creative_breakthroughs", 0))
+        brain.hemispheres.logic_verifications = int(hd_hemi.get("logic_verifications", 0))
+        brain.hemispheres._update_mode()
 
     for g_name, gd in data["ganglia"].items():  # type: ignore[union-attr]
         if g_name not in brain.ganglia:
@@ -372,6 +383,9 @@ def save_world_checkpoint(world: DualMarmosetWorld, path: str | Path) -> Dict[st
         "neurogenesis_graduated": int(world.neurogenesis_graduated),
         "neurogenesis_pruned": int(world.neurogenesis_pruned),
         "contradictions_caught": int(world.contradictions_caught),
+        "layout": str(world.layout),
+        "gates_locked": bool(world.gates_locked),
+        "switches_activated": int(world.switches_activated),
         "required_key_color": str(world.required_key_color),
         "lever_rule": str(world.lever_rule),
         "barter_count": int(world.barter_count),
@@ -489,6 +503,27 @@ def load_world_checkpoint(world: DualMarmosetWorld, path: str | Path) -> Dict[st
     world.neurogenesis_graduated = int(payload.get("neurogenesis_graduated", 0))
     world.neurogenesis_pruned = int(payload.get("neurogenesis_pruned", 0))
     world.contradictions_caught = int(payload.get("contradictions_caught", 0))
+    saved_layout = str(payload.get("layout", "2room"))
+    if saved_layout == "4room":
+        world.layout = "4room"
+        world.width = 16
+        world.height = 12
+        world.wall_y = 6.0
+        world.wall_x = 8.0
+        world.h_gaps = ((3.8, 5.2), (11.8, 13.2))
+        world.v_gaps = ((2.8, 4.2), (8.8, 10.2))
+        world.door_pos = (4, 6)
+    else:
+        world.layout = "2room"
+        world.width = 8
+        world.height = 6
+        world.wall_y = 2.0
+        world.wall_x = None
+        world.h_gaps = ((3.8, 5.2),)
+        world.v_gaps = ()
+        world.door_pos = (4, 2)
+    world.gates_locked = bool(payload.get("gates_locked", saved_layout == "4room"))
+    world.switches_activated = int(payload.get("switches_activated", 0))
     for word, defn in world.custom_aliases.items():
         parts = tuple(p for p in defn.split() if p in world.lex_a.word_keys)
         if parts:

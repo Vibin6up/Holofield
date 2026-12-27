@@ -193,6 +193,14 @@ class AutonomousMarmosetAgent:
         self._recorded_hazard_tiles: set[Tuple[int, int]] = set()
         self._recorded_lexical_words: set[str] = set()
         self._episode_da_pos: float = 0.0
+        self.last_hemi_mod: Dict[str, float] = {
+            "alpha_logic": 0.65,
+            "callosal_coherence": 0.70,
+            "beta_mult": 1.13,
+            "epistemic_mult": 1.16,
+            "noise_mult": 0.90,
+            "vocal_temp_mult": 1.01,
+        }
 
         # Online cerebellar forward model: predicts next 12-D observation from [ctx(24), action_onehot(8)]
         self.w_cb = torch.zeros((OBS_DIM, CTX_DIM + N_ACTIONS), dtype=torch.float32)
@@ -216,13 +224,10 @@ class AutonomousMarmosetAgent:
         self.vocal_hits: int = 0
 
     def _tile_holon_key(self, gx: int, gy: int) -> Tensor:
-        """Deterministic unit-normalized 32-D Fourier key for tile (gx, gy) in SubcorticalHolon."""
+        """Deterministic SHA-256-seeded unit 32-D key for tile (gx, gy) in SubcorticalHolon."""
         d_k = self.brain.holons["SubcorticalHolon"].d_k
-        vals = []
-        for i in range(d_k):
-            f = float(i + 1) * 0.37
-            ang = f * (float(gx) + 0.5) + (f * 1.31) * (float(gy) + 0.5)
-            vals.append(math.cos(ang) if (i % 2 == 0) else math.sin(ang))
+        digest = hashlib.sha256(f"tile_{int(gx)}_{int(gy)}".encode("utf-8")).digest()
+        vals = [((digest[i % len(digest)] / 127.5) - 1.0) + 0.15 * math.sin(float(i + 1) * digest[0]) for i in range(d_k)]
         k = torch.tensor(vals, dtype=torch.float64)
         return k / k.norm().clamp_min(1e-12)
 
@@ -518,6 +523,11 @@ class AutonomousMarmosetAgent:
                 if self.belief.known_door_color == color and dist < 1.8:
                     want_press = 1.0
                 dx_ref, dy_ref = ox - ax, oy - ay
+            elif kind == "switch":
+                if locked and dist <= 2.5:
+                    near_key = 1.0
+                    want_press = 1.0
+                    dx_ref, dy_ref = ox - ax, oy - ay
             elif kind == "door":
                 if dist <= 2.8:
                     if locked:
@@ -745,6 +755,16 @@ class AutonomousMarmosetAgent:
                     q = ctx[si * 4 : si * 4 + 4].to(dtype=vp.last_anchor.dtype)
                     qn = q.norm().clamp_min(1e-6)
                     vp.last_anchor[si].copy_(q / qn)
+        pfc_g = self.brain.ganglia.get("granular_pfc_planner")
+        soc_g = self.brain.ganglia.get("social_other_tracker")
+        if pfc_g is not None and soc_g is not None:
+            self.last_hemi_mod = self.brain.hemispheres.step_callosal_bridge(
+                pfc_g.state,
+                soc_g.state,
+                cb_err=self.last_cb_err_norm,
+                mean_uncertainty=mean_unc,
+                surprise_spike=(self.last_cb_err_norm > 0.55),
+            )
         self.extract_neural_vocal_features()
         return ctx, obs, targets
 
@@ -774,7 +794,7 @@ class AutonomousMarmosetAgent:
         # Disynaptic cerebello-striatal precision shifts smoothly from exploration to sharp recall
         beta_pi = cerebello_striatal_precision(self.beta_0, min(1.0, self.last_cb_err_norm))
         # Keep minimum exploration temperature so softmax never collapses into a deterministic loop
-        temp = max(0.34, 1.15 / max(0.8, beta_pi))
+        temp = max(0.34, min(1.4, (1.15 / max(0.8, beta_pi)) * self.last_hemi_mod.get("vocal_temp_mult", 1.0)))
         hab_scale = 0.0 if stage in ("D0", "D1") else (0.15 if stage in ("D2", "D3") else 0.42)
 
         def _sample_words(adj_logits: Tensor) -> List[str]:
@@ -1245,16 +1265,48 @@ class AutonomousMarmosetAgent:
         room_h: int,
         door_pos: Tuple[int, int],
         door_locked: bool,
+        wall_y: float = 2.0,
+        wall_x: float | None = None,
+        h_gaps: Tuple[Tuple[float, float], ...] = ((3.8, 5.2),),
+        v_gaps: Tuple[Tuple[float, float], ...] = (),
+        gates_locked: bool = False,
     ) -> int:
-        """Select motor/social action via wall-aware routing + closed-form EFE + OpAL* avoidance."""
+        """Select motor/social action via wall-aware 2- or 4-room routing + closed-form EFE + OpAL*."""
         ax, ay = self.brain.position[0], self.brain.position[1]
         h = self.brain.drives.hunger
         th = self.brain.drives.thirst
         ad = self.brain.sleep.astro.mean_adenosine
         door_cx = float(door_pos[0]) + 0.5
+        four_room = wall_x is not None
+
+        def _across_h(ty: float) -> bool:
+            return (ay < wall_y < ty) or (ty < wall_y < ay)
+
+        def _across_v(tx: float) -> bool:
+            return (wall_x is not None) and ((ax < wall_x < tx) or (tx < wall_x < ax))
 
         def _across_wall(ty: float) -> bool:
-            return (ay < 2.0 < ty) or (ty < 2.0 < ay)
+            return _across_h(ty)
+
+        def _blocked_for_entity(tx: float, ty: float) -> bool:
+            if door_locked and _across_h(ty):
+                return True
+            if gates_locked and _across_v(tx):
+                return True
+            return False
+
+        def _crossing_blocked(x0: float, y0: float, x1: float, y1: float) -> Tuple[bool, bool]:
+            h_blk = False
+            v_blk = False
+            if (y0 < wall_y <= y1) or (y1 <= wall_y < y0):
+                in_h = any(g0 <= x1 <= g1 for g0, g1 in h_gaps)
+                if door_locked or not in_h:
+                    h_blk = True
+            if wall_x is not None and ((x0 < wall_x <= x1) or (x1 <= wall_x < x0)):
+                in_v = any(g0 <= y1 <= g1 for g0, g1 in v_gaps)
+                if gates_locked or not in_v:
+                    v_blk = True
+            return h_blk, v_blk
 
         # 1. Sleep automatically when adenosine saturates near NREM threshold
         if ad >= 0.65:
@@ -1272,7 +1324,7 @@ class AutonomousMarmosetAgent:
                 return self._finalize_action(6)
             if dtgt in self.belief.entities:
                 dpos = self.belief.entities[dtgt].pos
-                if not (door_locked and _across_wall(dpos[1])):
+                if not _blocked_for_entity(dpos[0], dpos[1]):
                     d_dist = math.hypot(dpos[0] - ax, dpos[1] - ay)
                     if dtgt.endswith("_key") and d_dist < 1.25:
                         self.belief.directive_ttl = 0
@@ -1290,29 +1342,28 @@ class AutonomousMarmosetAgent:
             pass
         elif (
             "food" in self.belief.entities
-            and not (door_locked and _across_wall(self.belief.entities["food"].pos[1]))
+            and not _blocked_for_entity(self.belief.entities["food"].pos[0], self.belief.entities["food"].pos[1])
             and (h > 0.38 or (self.belief.held_item is None and self.belief.partner_needs_food))
         ):
             raw_goal = self.belief.entities["food"].pos
         elif (
             "drink" in self.belief.entities
-            and not (door_locked and _across_wall(self.belief.entities["drink"].pos[1]))
+            and not _blocked_for_entity(self.belief.entities["drink"].pos[0], self.belief.entities["drink"].pos[1])
             and (th > 0.38 or (self.belief.held_item is None and self.belief.partner_needs_drink))
         ):
             raw_goal = self.belief.entities["drink"].pos
-        # 4. Cooperative barter delivery when door is OPEN or partner is on the same side
+        # 4. Cooperative barter delivery when door is OPEN or partner is reachable
         elif (
             (
                 (self.belief.held_item == "drink" and self.belief.partner_needs_drink)
                 or (self.belief.held_item == "food" and self.belief.partner_needs_food)
             )
             and self.belief.partner_pos is not None
-            and not (door_locked and _across_wall(self.belief.partner_pos[1]))
+            and not _blocked_for_entity(self.belief.partner_pos[0], self.belief.partner_pos[1])
         ):
             p_goal = self.belief.partner_pos
             if math.hypot(p_goal[0] - ax, p_goal[1] - ay) < 2.0:
                 if self.last_action == 4:
-                    # Already attempted GIVE last tick and still adjacent: clear stale need & resume foraging
                     if self.belief.held_item == "food":
                         self.belief.partner_needs_food = False
                     elif self.belief.held_item == "drink":
@@ -1322,50 +1373,90 @@ class AutonomousMarmosetAgent:
             else:
                 raw_goal = p_goal
 
+        # 4b. 4-room cooperative switch priority when gates are locked
+        if raw_goal is None and four_room and gates_locked and "switch" in self.belief.entities:
+            sw = self.belief.entities["switch"]
+            if sw.locked and not _blocked_for_entity(sw.pos[0], sw.pos[1]):
+                if math.hypot(sw.pos[0] - ax, sw.pos[1] - ay) < 1.35:
+                    return self._finalize_action(5)
+                raw_goal = sw.pos
+
         # 5. Locked-door inspection & key-unlock priority
         if raw_goal is None and door_locked:
             target_col = self.target_key_color()
-            if target_col is None:
-                raw_goal = (door_cx, 1.35 if ay < 2.0 else 2.65)
-            else:
+            if target_col is None and not four_room:
+                raw_goal = (door_cx, wall_y - 0.65 if ay < wall_y else wall_y + 0.65)
+            elif target_col is not None:
                 k_name = f"{target_col}_key"
-                if k_name in self.belief.entities and not _across_wall(self.belief.entities[k_name].pos[1]):
+                if k_name in self.belief.entities and not _blocked_for_entity(
+                    self.belief.entities[k_name].pos[0], self.belief.entities[k_name].pos[1]
+                ):
                     k_pos = self.belief.entities[k_name].pos
                     if math.hypot(k_pos[0] - ax, k_pos[1] - ay) < 1.25:
                         return self._finalize_action(5)
                     raw_goal = k_pos
+
+            if raw_goal is None:
+                if four_room and wall_x is not None:
+                    if gates_locked:
+                        qx0, qx1 = (1.5, wall_x - 1.5) if ax < wall_x else (wall_x + 1.5, room_w - 1.5)
+                        qy0, qy1 = (1.5, wall_y - 1.2) if ay < wall_y else (wall_y + 1.2, room_h - 1.5)
+                        wps: Tuple[Tuple[float, float], ...] = ((qx0, qy0), (qx1, qy0), (qx1, qy1), (qx0, qy1))
+                    else:
+                        if ay < wall_y:
+                            wps = ((2.0, 2.0), (6.5, 2.5), (10.5, 2.5), (14.0, 2.5), (12.5, wall_y - 1.0), (4.5, wall_y - 1.0))
+                        else:
+                            wps = ((2.0, 9.5), (6.5, 9.0), (10.5, 9.0), (14.0, 9.5), (12.5, wall_y + 1.0), (4.5, wall_y + 1.0))
                 else:
                     wps = (
                         ((1.5, 1.0), (4.5, 1.35), (6.5, 1.0))
-                        if ay < 2.0
+                        if ay < wall_y
                         else ((2.0, 4.3), (4.5, 2.65), (6.2, 4.3))
                     )
+                wp = wps[self.belief.patrol_idx % len(wps)]
+                if math.hypot(wp[0] - ax, wp[1] - ay) < 1.0:
+                    self.belief.patrol_idx = (self.belief.patrol_idx + 1) % len(wps)
                     wp = wps[self.belief.patrol_idx % len(wps)]
-                    if math.hypot(wp[0] - ax, wp[1] - ay) < 0.9:
-                        self.belief.patrol_idx = (self.belief.patrol_idx + 1) % len(wps)
-                        wp = wps[self.belief.patrol_idx % len(wps)]
-                    raw_goal = wp
+                raw_goal = wp
 
-        # 6. Cross-room foraging or full-room exploration when door is OPEN
+        # 6. Cross-room foraging or full-room exploration when doors are OPEN
         if raw_goal is None:
-            if th >= h and "drink" in self.belief.entities:
+            if th >= h and "drink" in self.belief.entities and not _blocked_for_entity(
+                self.belief.entities["drink"].pos[0], self.belief.entities["drink"].pos[1]
+            ):
                 raw_goal = self.belief.entities["drink"].pos
-            elif "food" in self.belief.entities:
+            elif "food" in self.belief.entities and not _blocked_for_entity(
+                self.belief.entities["food"].pos[0], self.belief.entities["food"].pos[1]
+            ):
                 raw_goal = self.belief.entities["food"].pos
             else:
-                full_wps = ((1.5, 1.0), (6.5, 1.0), (4.5, 2.0), (2.0, 4.4), (6.2, 4.4))
+                full_wps: Tuple[Tuple[float, float], ...] = (
+                    ((2.5, 2.5), (13.0, 2.5), (13.0, 9.5), (2.5, 9.5), (8.0, 3.5), (8.0, 9.5))
+                    if four_room
+                    else ((1.5, 1.0), (6.5, 1.0), (4.5, 2.0), (2.0, 4.4), (6.2, 4.4))
+                )
                 wp = full_wps[self.belief.patrol_idx % len(full_wps)]
-                if math.hypot(wp[0] - ax, wp[1] - ay) < 0.9:
+                if math.hypot(wp[0] - ax, wp[1] - ay) < 1.0:
                     self.belief.patrol_idx = (self.belief.patrol_idx + 1) % len(full_wps)
                     wp = full_wps[self.belief.patrol_idx % len(full_wps)]
                 raw_goal = wp
 
-        # 7. Doorway waypoint routing across y = 2.0
+        # 7. Doorway waypoint routing across horizontal wall_y and vertical wall_x
         goal_pos: Tuple[float, float] | None = raw_goal
-        if raw_goal is not None and _across_wall(raw_goal[1]):
-            if not door_locked and abs(ax - door_cx) > 0.65:
-                goal_pos = (door_cx, 2.0)
+        if raw_goal is not None:
+            if _across_v(raw_goal[0]) and not gates_locked and wall_x is not None and v_gaps:
+                best_vg = min(v_gaps, key=lambda gp: abs(ay - 0.5 * (gp[0] + gp[1])))
+                mid_y = 0.5 * (best_vg[0] + best_vg[1])
+                if abs(ay - mid_y) > 0.65:
+                    goal_pos = (wall_x, mid_y)
+            elif _across_h(raw_goal[1]) and not door_locked and h_gaps:
+                best_hg = min(h_gaps, key=lambda gp: abs(ax - 0.5 * (gp[0] + gp[1])))
+                mid_x = 0.5 * (best_hg[0] + best_hg[1])
+                if abs(ax - mid_x) > 0.65:
+                    goal_pos = (mid_x, wall_y)
 
+        epi_mult = self.last_hemi_mod.get("epistemic_mult", 1.0)
+        noise_mult = self.last_hemi_mod.get("noise_mult", 1.0)
         best_a = 6
         best_g = 1e9
         pi_c = torch.tensor([1.0 + 2.0 * h, 1.0 + 2.0 * th, 0.8 + ad], dtype=torch.float64)
@@ -1373,18 +1464,22 @@ class AutonomousMarmosetAgent:
             dx, dy = ACTION_DELTAS[a]
             nx = max(0.4, min(room_w - 0.4, ax + dx * 0.85))
             ny = max(0.4, min(room_h - 0.4, ay + dy * 0.85))
-            crossing = (ay < 2.0 <= ny) or (ny <= 2.0 < ay)
-            blocked = crossing and (door_locked or abs(nx - door_cx) > 0.75)
+            h_blk, v_blk = _crossing_blocked(ax, ay, nx, ny)
             wall_pen = 0.0
-            if blocked:
+            if h_blk:
                 ny = ay
-                wall_pen = 0.45
+                wall_pen += 0.45
+            if v_blk:
+                nx = ax
+                wall_pen += 0.45
             dist_term = 0.0
             if goal_pos is not None:
                 dist_weight = 1.05 if directive_active else 0.42
                 dist_term = dist_weight * math.hypot(goal_pos[0] - nx, goal_pos[1] - ny)
-            unc_info = 0.25 if (dx != 0.0 or dy != 0.0) else 0.02
-            tile_nogo = self.danger_nogo.get((int(nx), int(ny)), 0.0) + 0.8 * self.query_subcortical_hazard(int(nx), int(ny))
+            unc_info = (0.25 if (dx != 0.0 or dy != 0.0) else 0.02) * epi_mult
+            tile_key = (int(nx), int(ny))
+            sub_haz = self.query_subcortical_hazard(tile_key[0], tile_key[1]) if tile_key in self.danger_nogo else 0.0
+            tile_nogo = self.danger_nogo.get(tile_key, 0.0) + 0.5 * sub_haz
             mu_m = torch.tensor([max(0.0, h + dist_term * 0.2), max(0.0, th + dist_term * 0.2), ad], dtype=torch.float64)
             sigma_s = torch.eye(2, dtype=torch.float64) * max(0.1, self.belief.partner_uncertainty)
             obs_info = torch.eye(2, dtype=torch.float64) * unc_info
@@ -1396,7 +1491,7 @@ class AutonomousMarmosetAgent:
                 obs_info_matrix=obs_info,
                 action_cost=0.05 + wall_pen + 1.8 * tile_nogo + (0.25 if a == 6 else 0.0) + (0.35 * dist_term if directive_active else 0.0),
             )
-            noise = float(torch.randn((), generator=self.rng).item()) * min(0.28, 0.12 + 0.15 * self.last_cb_err_norm)
+            noise = float(torch.randn((), generator=self.rng).item()) * min(0.32, (0.12 + 0.15 * self.last_cb_err_norm) * noise_mult)
             if g_val + noise < best_g:
                 best_g = g_val + noise
                 best_a = a

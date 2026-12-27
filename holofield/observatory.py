@@ -328,6 +328,7 @@ _WEB_HTML = """<!doctype html>
       <button onclick="act('teach')">Teach D6</button>
       <button onclick="act('flip_rule')">Flip Rule</button>
       <button onclick="act('pragmatic')" id="btnPragmatic">Pragmatic</button>
+      <button onclick="act('layout')" id="btnLayout">4-Room</button>
       <button onclick="act('save')">Save</button>
       <button onclick="act('reset')">Reset D0</button>
     </div>
@@ -603,22 +604,58 @@ function drawRoom(frame) {
   }
   ctx.strokeStyle = '#334155'; ctx.lineWidth = 1.5;
   ctx.strokeRect(ox0, oy0, mapW, mapH);
-  if (typeof frame.room.wall_y === 'number') {
+  if (Array.isArray(frame.room.walls) && frame.room.walls.length) {
+    ctx.strokeStyle = '#475569'; ctx.lineWidth = Math.max(2.5, cell * 0.10);
+    frame.room.walls.forEach(wl => {
+      if (wl.axis === 'h') {
+        const wy = oy0 + wl.pos * cell;
+        let cur = 0;
+        (wl.gaps || []).slice().sort((a, b) => a[0] - b[0]).forEach(([g0, g1]) => {
+          if (g0 > cur) { ctx.beginPath(); ctx.moveTo(ox0 + cur * cell, wy); ctx.lineTo(ox0 + g0 * cell, wy); ctx.stroke(); }
+          cur = Math.max(cur, g1);
+        });
+        if (cur < rw) { ctx.beginPath(); ctx.moveTo(ox0 + cur * cell, wy); ctx.lineTo(ox0 + mapW, wy); ctx.stroke(); }
+      } else if (wl.axis === 'v') {
+        const wx = ox0 + wl.pos * cell;
+        let cur = 0;
+        (wl.gaps || []).slice().sort((a, b) => a[0] - b[0]).forEach(([g0, g1]) => {
+          if (g0 > cur) { ctx.beginPath(); ctx.moveTo(wx, oy0 + cur * cell); ctx.lineTo(wx, oy0 + g0 * cell); ctx.stroke(); }
+          cur = Math.max(cur, g1);
+        });
+        if (cur < rh) { ctx.beginPath(); ctx.moveTo(wx, oy0 + cur * cell); ctx.lineTo(wx, oy0 + mapH); ctx.stroke(); }
+      }
+    });
+  } else if (typeof frame.room.wall_y === 'number') {
     const wy = oy0 + frame.room.wall_y * cell;
     ctx.strokeStyle = '#475569'; ctx.lineWidth = Math.max(2.5, cell * 0.10);
     ctx.beginPath(); ctx.moveTo(ox0, wy); ctx.lineTo(ox0 + 3.8 * cell, wy); ctx.stroke();
     ctx.beginPath(); ctx.moveTo(ox0 + 5.2 * cell, wy); ctx.lineTo(ox0 + mapW, wy); ctx.stroke();
   }
-  const objR = Math.max(6, cell * 0.24);
-  const lblPx = Math.max(8, Math.round(cell * 0.26));
+  const objR = Math.max(5.5, cell * 0.24);
+  const lblPx = Math.max(7.5, Math.round(cell * 0.26));
   const col = {food:'#22c55e', drink:'#38bdf8', danger:'#ef4444'};
   frame.room.objects.forEach(o => {
     const x = ox0 + (o.pos[0] + 0.5) * cell, y = oy0 + (o.pos[1] + 0.5) * cell;
-    let fill = col[o.kind] || '#eab308';
-    if (o.kind === 'door') fill = o.locked ? (o.color === 'red' ? '#f87171' : '#60a5fa') : '#4ade80';
-    else if (o.kind === 'key') fill = o.color === 'red' ? '#f87171' : '#60a5fa';
-    ctx.fillStyle = fill;
-    ctx.beginPath(); ctx.arc(x, y, objR, 0, Math.PI * 2); ctx.fill();
+    if (o.kind === 'switch') {
+      ctx.fillStyle = o.locked ? '#f59e0b' : '#4ade80';
+      ctx.beginPath();
+      ctx.moveTo(x, y - objR * 1.15);
+      ctx.lineTo(x + objR * 1.15, y);
+      ctx.lineTo(x, y + objR * 1.15);
+      ctx.lineTo(x - objR * 1.15, y);
+      ctx.closePath();
+      ctx.fill();
+    } else if (o.kind === 'gate') {
+      ctx.fillStyle = o.locked ? '#fbbf24' : '#4ade80';
+      ctx.beginPath(); ctx.arc(x, y, objR * 0.9, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = '#0f172a'; ctx.lineWidth = 1.2; ctx.stroke();
+    } else {
+      let fill = col[o.kind] || '#eab308';
+      if (o.kind === 'door') fill = o.locked ? (o.color === 'red' ? '#f87171' : '#60a5fa') : '#4ade80';
+      else if (o.kind === 'key') fill = o.color === 'red' ? '#f87171' : '#60a5fa';
+      ctx.fillStyle = fill;
+      ctx.beginPath(); ctx.arc(x, y, objR, 0, Math.PI * 2); ctx.fill();
+    }
     ctx.fillStyle = '#e5e7eb'; ctx.font = `bold ${lblPx}px monospace`; ctx.textAlign = 'center';
     ctx.fillText(o.name, x, y + objR + lblPx);
   });
@@ -712,7 +749,9 @@ async function poll() {
       if (autoScroll) logEl.scrollTop = logEl.scrollHeight;
     }
     document.getElementById('btnPragmatic').classList.toggle('active', Boolean(lrn.pragmatic_only));
-    document.getElementById('stats').innerHTML = `<div class="stat-item"><strong>Phase 3B State</strong> · Rule: ${escapeHtml(lrn.lever_rule || 'MATCH_COLOR')} · Revisions: ${lrn.rule_revisions || 0} · Sleeps: ${lrn.sleep_cycles || 0} · Checkpoints: ${lrn.checkpoints || 0}<br/><span style="color:#94a3b8;font-size:11px;">Live Learning · Taught: ${lrn.custom_words_taught || 0} · Spoken: ${lrn.custom_words_spoken || 0} · Mode: ${lrn.pragmatic_only ? 'PRAGMATIC' : 'GROUNDED'} (R=${lrn.pragmatic_rewards || 0})<br/>Trust(Human): A=${(lrn.human_trust_a ?? 0.8).toFixed(2)} B=${(lrn.human_trust_b ?? 0.8).toFixed(2)} · Lies Caught: ${lrn.contradictions_caught || 0} · Graduated: ${lrn.neurogenesis_graduated || 0} · Pruned: ${lrn.neurogenesis_pruned || 0}<br/>EvidenceLedger SHA-256: ${lrn.ledger_ok === false ? 'ERROR' : 'OK'} (A=${lrn.ledger_a || 0}, B=${lrn.ledger_b || 0}) · CB-Err ${(lrn.cb_err || 0).toFixed(3)}</span></div>` + [frame.brain_a, frame.brain_b].map(b => {
+    const btnLay = document.getElementById('btnLayout');
+    if (btnLay) { btnLay.textContent = (lrn.layout === '4room') ? '2-Room' : '4-Room'; btnLay.classList.toggle('active', lrn.layout === '4room'); }
+    document.getElementById('stats').innerHTML = `<div class="stat-item"><strong>Phase 3C State</strong> · Map: ${escapeHtml((lrn.layout || '2room').toUpperCase())} · Rule: ${escapeHtml(lrn.lever_rule || 'MATCH_COLOR')} · Rev: ${lrn.rule_revisions || 0} · Switches: ${lrn.switches_activated || 0}<br/><span style="color:#94a3b8;font-size:11px;">Hemi A: ${escapeHtml(lrn.dominant_a || 'LOGIC')} (${(lrn.alpha_logic_a ?? 0.65).toFixed(2)}) · B: ${escapeHtml(lrn.dominant_b || 'LOGIC')} (${(lrn.alpha_logic_b ?? 0.65).toFixed(2)}) · Coh: ${(lrn.callosal_coh_a ?? 0.7).toFixed(2)}/${(lrn.callosal_coh_b ?? 0.7).toFixed(2)} · Creative Wins: ${lrn.creative_breakthroughs || 0}<br/>Taught: ${lrn.custom_words_taught || 0} · Spoken: ${lrn.custom_words_spoken || 0} · Mode: ${lrn.pragmatic_only ? 'PRAGMATIC' : 'GROUNDED'} (R=${lrn.pragmatic_rewards || 0})<br/>Trust(Human): A=${(lrn.human_trust_a ?? 0.8).toFixed(2)} B=${(lrn.human_trust_b ?? 0.8).toFixed(2)} · Lies: ${lrn.contradictions_caught || 0} · Grad: ${lrn.neurogenesis_graduated || 0} · Sleeps: ${lrn.sleep_cycles || 0}<br/>EvidenceLedger SHA-256: ${lrn.ledger_ok === false ? 'ERROR' : 'OK'} (A=${lrn.ledger_a || 0}, B=${lrn.ledger_b || 0}) · CB-Err ${(lrn.cb_err || 0).toFixed(3)}</span></div>` + [frame.brain_a, frame.brain_b].map(b => {
       const hs = Object.entries(b.holons).map(([k,v]) => `${k}: ${v.channels}ch/${v.spawns}sp`).join(' · ');
       const meanM = (b.ganglia.reduce((acc, g) => acc + g.myelin, 0) / b.ganglia.length).toFixed(3);
       return `<div class="stat-item"><strong>${escapeHtml(b.name)}</strong> (${b.sleep_mode}) · rel=${b.partner_reliability} · mean myelin=${meanM}<br/><span style="color:#94a3b8;font-size:11px;">${escapeHtml(hs)}</span></div>`;
@@ -737,6 +776,7 @@ def create_web_server(
     checkpoint_dir: str | Path | None = None,
     enable_rule_flips: bool = False,
     pragmatic_only: bool = False,
+    layout: str | None = None,
 ):
     """Create a zero-dependency web Observatory HTTP server with private-LAN guard."""
     world = DualMarmosetWorld(
@@ -744,6 +784,7 @@ def create_web_server(
         checkpoint_dir=checkpoint_dir,
         enable_rule_flips=enable_rule_flips,
         pragmatic_only=pragmatic_only,
+        layout=layout,  # type: ignore[arg-type]
     )
     bus = TelemetryBus(jsonl_path=jsonl_path)
     state_flag = {"paused": False, "interval": float(step_interval)}
@@ -860,6 +901,10 @@ def create_web_server(
                 bus.publish(world.step())
             elif "cmd=pragmatic" in self.path:
                 world.pragmatic_only = not world.pragmatic_only
+                bus.publish(world.step())
+            elif "cmd=layout" in self.path:
+                nxt = "2room" if world.layout == "4room" else "4room"
+                world.switch_layout(nxt)  # type: ignore[arg-type]
                 bus.publish(world.step())
             elif "cmd=save" in self.path:
                 world.save_checkpoint()
@@ -1081,6 +1126,7 @@ def main(argv: List[str] | None = None) -> None:
     parser.add_argument("--checkpoint-dir", type=str, default="", help="Optional 0o600 NVMe checkpoint & EvidenceLedger dir")
     parser.add_argument("--rule-flips", action="store_true", help="Enable periodic MATCH_COLOR <-> INVERT_COLOR rule reversals")
     parser.add_argument("--pragmatic-only", action="store_true", help="Pure pragmatic language rewards (zero perceptual-target grading)")
+    parser.add_argument("--world", type=str, choices=("2room", "4room"), default="", help="Optional room layout override (2room or 4room)")
     parser.add_argument("--jsonl", type=str, default="", help="Optional 0o600 JSONL telemetry output path")
     parser.add_argument("--seed", type=int, default=20261227, help="Base deterministic seed")
     args = parser.parse_args(argv)
@@ -1102,6 +1148,7 @@ def main(argv: List[str] | None = None) -> None:
             checkpoint_dir=ckpt_dir,
             enable_rule_flips=args.rule_flips,
             pragmatic_only=args.pragmatic_only,
+            layout=(args.world or None),
         )
         display_ip = detect_lan_ip() if bind_host == "0.0.0.0" else bind_host
         print(f"Holofield Observatory live at http://{display_ip}:{args.port}/ (private LAN/loopback only, Ctrl+C to stop)")

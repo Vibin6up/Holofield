@@ -58,6 +58,7 @@ from holofield.neuromodulation import compute_vta_rpe, tashiro_rem_survival
 
 WorldMode = Literal["autonomous", "scripted"]
 ControlMode = Literal["contingent", "yoked", "mute"]
+WorldLayout = Literal["2room", "4room"]
 
 
 @dataclass
@@ -65,7 +66,7 @@ class WorldObject:
     name: str
     color: str
     pos: Tuple[int, int]
-    kind: str  # "food", "drink", "key", "door", "danger"
+    kind: str  # "food", "drink", "key", "door", "gate", "switch", "danger"
     locked: bool = False
 
 
@@ -83,9 +84,26 @@ class DualMarmosetWorld:
         checkpoint_dir: str | Path | None = None,
         enable_rule_flips: bool = False,
         pragmatic_only: bool = False,
+        layout: WorldLayout | None = None,
     ) -> None:
-        self.width = width
-        self.height = height
+        self._explicit_layout: WorldLayout | None = layout
+        self.layout: WorldLayout = layout if layout in ("2room", "4room") else "2room"
+        if self.layout == "4room":
+            self.width = 16
+            self.height = 12
+            self.wall_y = 6.0
+            self.wall_x: float | None = 8.0
+            self.h_gaps: Tuple[Tuple[float, float], ...] = ((3.8, 5.2), (11.8, 13.2))
+            self.v_gaps: Tuple[Tuple[float, float], ...] = ((2.8, 4.2), (8.8, 10.2))
+            self.gates_locked: bool = True
+        else:
+            self.width = width
+            self.height = height
+            self.wall_y = 2.0
+            self.wall_x = None
+            self.h_gaps = ((3.8, 5.2),)
+            self.v_gaps = ()
+            self.gates_locked = False
         self.seed = seed
         self.mode: WorldMode = mode
         self.control_mode: ControlMode = control_mode
@@ -94,8 +112,8 @@ class DualMarmosetWorld:
 
         self.brain_a = MarmosetBrain(name="Marmoset-A", layer=2, seed=self.rng.subseed("agent_a"))
         self.brain_b = MarmosetBrain(name="Marmoset-B", layer=2, seed=self.rng.subseed("agent_b"))
-        self.brain_a.position = [1.5, 1.0]
-        self.brain_b.position = [6.0, 4.0]
+        self.brain_a.position = [2.5, 2.5] if self.layout == "4room" else [1.5, 1.0]
+        self.brain_b.position = [12.5, 9.5] if self.layout == "4room" else [6.0, 4.0]
         self.brain_a.drives.hunger = 0.25
         self.brain_a.drives.thirst = 0.68
         self.brain_b.drives.hunger = 0.68
@@ -119,7 +137,7 @@ class DualMarmosetWorld:
 
         # Randomized door key color (red or blue)
         self.required_key_color = "blue" if (self.rng.py("env").random() < 0.5) else "red"
-        self.door_pos: Tuple[int, int] = (4, 2)
+        self.door_pos: Tuple[int, int] = (4, 6) if self.layout == "4room" else (4, 2)
         self.objects: List[WorldObject] = self._build_objects()
 
         self.step_num: int = 0
@@ -152,6 +170,7 @@ class DualMarmosetWorld:
         self.neurogenesis_graduated: int = 0
         self.neurogenesis_pruned: int = 0
         self.contradictions_caught: int = 0
+        self.switches_activated: int = 0
         self.checkpoint_dir: Path | None = Path(checkpoint_dir) if checkpoint_dir is not None else None
 
         self.agent_a.init_hippocampal_anchors()
@@ -164,6 +183,8 @@ class DualMarmosetWorld:
             ckpt_file = self.checkpoint_dir / "checkpoint.json"
             if ckpt_file.exists():
                 load_world_checkpoint(self, ckpt_file)
+                if self._explicit_layout is not None and self.layout != self._explicit_layout:
+                    self.switch_layout(self._explicit_layout)
 
     @property
     def effective_required_key_color(self) -> str:
@@ -230,6 +251,22 @@ class DualMarmosetWorld:
             self.save_checkpoint()
 
     def _build_objects(self) -> List[WorldObject]:
+        if self.layout == "4room":
+            return [
+                WorldObject("food", "red", (2, 1), "food"),
+                WorldObject("cache_food", "red", (13, 1), "food"),
+                WorldObject("drink", "blue", (2, 10), "drink"),
+                WorldObject("cache_drink", "blue", (13, 10), "drink"),
+                WorldObject("switch", "amber", (6, 2), "switch", locked=True),
+                WorldObject("red_key", "red", (14, 4), "key"),
+                WorldObject("blue_key", "blue", (1, 7), "key"),
+                WorldObject("west_door", self.required_key_color, (4, 6), "door", locked=True),
+                WorldObject("east_door", self.required_key_color, (12, 6), "door", locked=True),
+                WorldObject("north_gate", "amber", (8, 3), "gate", locked=True),
+                WorldObject("south_gate", "amber", (8, 9), "gate", locked=True),
+                WorldObject("danger_1", "red", (11, 4), "danger"),
+                WorldObject("danger_2", "red", (5, 8), "danger"),
+            ]
         return [
             WorldObject("food", "red", (1, 0), "food"),
             WorldObject("drink", "blue", (6, 5), "drink"),
@@ -239,9 +276,91 @@ class DualMarmosetWorld:
             WorldObject("danger", "red", (3, 3), "danger"),
         ]
 
+    def switch_layout(self, new_layout: WorldLayout) -> Dict[str, object]:
+        """Switch room topology between 2room and 4room while preserving all brains, Holons & vocab."""
+        target: WorldLayout = "4room" if new_layout == "4room" else "2room"
+        self.layout = target
+        if target == "4room":
+            self.width = 16
+            self.height = 12
+            self.wall_y = 6.0
+            self.wall_x = 8.0
+            self.h_gaps = ((3.8, 5.2), (11.8, 13.2))
+            self.v_gaps = ((2.8, 4.2), (8.8, 10.2))
+            self.door_pos = (4, 6)
+            self.gates_locked = True
+            self.brain_a.position = [2.5, 2.5]
+            self.brain_b.position = [12.5, 9.5]
+        else:
+            self.width = 8
+            self.height = 6
+            self.wall_y = 2.0
+            self.wall_x = None
+            self.h_gaps = ((3.8, 5.2),)
+            self.v_gaps = ()
+            self.door_pos = (4, 2)
+            self.gates_locked = False
+            self.brain_a.position = [1.5, 1.0]
+            self.brain_b.position = [6.0, 4.0]
+        self.objects = self._build_objects()
+        self._ticks_open = 0
+        for ag in (self.agent_a, self.agent_b):
+            ag.belief.entities.clear()
+            ag.belief.known_door_color = None
+            ag.belief.directive_target = None
+            ag.belief.directive_ttl = 0
+            ag.danger_nogo.clear()
+            ag.last_cb_input = None
+            ag.last_cb_pred = None
+        self.milestones.append({"step": self.step_num, "text": f"WORLD LAYOUT -> {target.upper()}"})
+        if len(self.milestones) > 100:
+            self.milestones = self.milestones[-100:]
+        return {"layout": self.layout, "width": self.width, "height": self.height}
+
     def _respawn_episode_objects(self) -> None:
-        """Relocate resources, keys, and danger across north/south rooms and re-lock door."""
+        """Relocate resources, keys, switch and danger across rooms and re-lock doors/gates."""
         erng = self.rng.py("env")
+        if self.layout == "4room":
+            nw_tiles = [(x, y) for y in (1, 2, 3, 4) for x in (1, 2, 3, 5, 6)]
+            ne_tiles = [(x, y) for y in (1, 2, 3, 4) for x in (9, 10, 11, 13, 14)]
+            sw_tiles = [(x, y) for y in (7, 8, 9, 10) for x in (1, 2, 3, 5, 6)]
+            se_tiles = [(x, y) for y in (7, 8, 9, 10) for x in (9, 10, 11, 13, 14)]
+            nw_p = erng.sample(nw_tiles, 2)
+            ne_p = erng.sample(ne_tiles, 3)
+            sw_p = erng.sample(sw_tiles, 3)
+            se_p = erng.sample(se_tiles, 1)
+            sw_pos = nw_p[1] if erng.random() < 0.5 else (se_p[0])
+            self.required_key_color = "red" if self.effective_required_key_color == "blue" else "blue"
+            self.gates_locked = True
+            self.objects = [
+                WorldObject("food", "red", nw_p[0], "food"),
+                WorldObject("cache_food", "red", ne_p[0], "food"),
+                WorldObject("drink", "blue", sw_p[0], "drink"),
+                WorldObject("cache_drink", "blue", se_p[0] if sw_pos != se_p[0] else (13, 10), "drink"),
+                WorldObject("switch", "amber", sw_pos, "switch", locked=True),
+                WorldObject("red_key", "red", ne_p[1], "key"),
+                WorldObject("blue_key", "blue", sw_p[1], "key"),
+                WorldObject("west_door", self.required_key_color, (4, 6), "door", locked=True),
+                WorldObject("east_door", self.required_key_color, (12, 6), "door", locked=True),
+                WorldObject("north_gate", "amber", (8, 3), "gate", locked=True),
+                WorldObject("south_gate", "amber", (8, 9), "gate", locked=True),
+                WorldObject("danger_1", "red", ne_p[2], "danger"),
+                WorldObject("danger_2", "red", sw_p[2], "danger"),
+            ]
+            self._ticks_open = 0
+            for br in (self.brain_a, self.brain_b):
+                if abs(br.position[1] - self.wall_y) < 0.45:
+                    br.position[1] = self.wall_y - 0.65 if br.position[1] < self.wall_y else self.wall_y + 0.65
+                if self.wall_x is not None and abs(br.position[0] - self.wall_x) < 0.45:
+                    br.position[0] = self.wall_x - 0.65 if br.position[0] < self.wall_x else self.wall_x + 0.65
+            for ag in (self.agent_a, self.agent_b):
+                ag.belief.entities.clear()
+                ag.belief.known_door_color = None
+                ag.danger_nogo.clear()
+                ag.belief.decay_uncertainty(rate=1.2)
+                ag.last_cb_input = None
+                ag.last_cb_pred = None
+            return
         north_tiles = [(x, y) for y in (0, 1) for x in (0, 1, 2, 5, 6, 7)]
         south_tiles = [(x, y) for y in (3, 4, 5) for x in (0, 1, 2, 3, 5, 6, 7) if (x, y) != (4, 3)]
         n_pick = erng.sample(north_tiles, 2)
@@ -274,6 +393,7 @@ class DualMarmosetWorld:
             if 1.80 <= br.position[1] <= 2.20:
                 br.position[1] = 1.65 if br.position[1] < 2.0 else 2.35
         for ag in (self.agent_a, self.agent_b):
+            ag.belief.entities.clear()
             ag.belief.known_door_color = None
             ag.danger_nogo.clear()
             ag.belief.decay_uncertainty(rate=1.2)
@@ -540,7 +660,8 @@ class DualMarmosetWorld:
         )
         return vig
 
-    def _visible_objects_for(self, brain: MarmosetBrain, sight_radius: float = 2.8) -> List[Dict[str, object]]:
+    def _visible_objects_for(self, brain: MarmosetBrain, sight_radius: float | None = None) -> List[Dict[str, object]]:
+        sr = sight_radius if sight_radius is not None else (4.2 if self.layout == "4room" else 2.8)
         ax, ay = brain.position[0], brain.position[1]
         door = next((o for o in self.objects if o.kind == "door"), None)
         door_locked = bool(door.locked) if door else False
@@ -548,14 +669,14 @@ class DualMarmosetWorld:
         for o in self.objects:
             ox, oy = o.pos[0] + 0.5, o.pos[1] + 0.5
             dist = math.hypot(ox - ax, oy - ay)
-            # Occlude objects across dividing wall y=2 when door is locked (except door itself)
-            across_wall = (ay < 2.0 < oy) or (oy < 2.0 < ay)
-            if o.kind == "door":
-                if dist <= sight_radius + 0.5:
+            across_h = (ay < self.wall_y < oy) or (oy < self.wall_y < ay)
+            across_v = (self.wall_x is not None) and ((ax < self.wall_x < ox) or (ox < self.wall_x < ax))
+            if o.kind in ("door", "gate"):
+                if dist <= sr + 0.6:
                     out.append(
                         {"name": o.name, "kind": o.kind, "color": o.color, "pos": list(o.pos), "locked": o.locked}
                     )
-            elif not (door_locked and across_wall) and dist <= sight_radius:
+            elif not ((door_locked and across_h) or (self.gates_locked and across_v)) and dist <= sr:
                 out.append(
                     {"name": o.name, "kind": o.kind, "color": o.color, "pos": list(o.pos), "locked": o.locked}
                 )
@@ -687,8 +808,28 @@ class DualMarmosetWorld:
             self._pending_feedback.append({"deliver_step": t + 2, "speaker_agent": self.agent_b, "words": words_b, "hit": hit_b, "frac": frac_b})
 
         # 4. Closed-form EFE + OpAL* autonomous motor actions
-        act_a = self.agent_a.select_action(self.width, self.height, self.door_pos, door.locked)
-        act_b = self.agent_b.select_action(self.width, self.height, self.door_pos, door.locked)
+        act_a = self.agent_a.select_action(
+            self.width,
+            self.height,
+            self.door_pos,
+            door.locked,
+            wall_y=self.wall_y,
+            wall_x=self.wall_x,
+            h_gaps=self.h_gaps,
+            v_gaps=self.v_gaps,
+            gates_locked=self.gates_locked,
+        )
+        act_b = self.agent_b.select_action(
+            self.width,
+            self.height,
+            self.door_pos,
+            door.locked,
+            wall_y=self.wall_y,
+            wall_x=self.wall_x,
+            h_gaps=self.h_gaps,
+            v_gaps=self.v_gaps,
+            gates_locked=self.gates_locked,
+        )
         va = list(ACTION_DELTAS[act_a])
         vb = list(ACTION_DELTAS[act_b])
         if act_a == 7:
@@ -699,21 +840,54 @@ class DualMarmosetWorld:
             event = "SLEEP_NREM_B"
 
         # Execute movement + pick-up / barter / press / danger physics
+        prev_pos_a = list(self.brain_a.position)
+        prev_pos_b = list(self.brain_b.position)
         prag_rpe_a = 0.0
         prag_rpe_b = 0.0
         for ag, br, act in ((self.agent_a, self.brain_a, act_a), (self.agent_b, self.brain_b, act_b)):
             dx, dy = ACTION_DELTAS[act]
-            nx = max(0.35, min(self.width - 0.35, br.position[0] + dx * 0.75))
-            ny = max(0.35, min(self.height - 0.35, br.position[1] + dy * 0.75))
-            # Solid wall divider across y = 2.0; doorway gap around x = door_pos + 0.5
-            crossing = (br.position[1] < 2.0 <= ny) or (ny <= 2.0 < br.position[1])
-            in_doorway = abs(nx - (self.door_pos[0] + 0.5)) <= 0.75
-            if crossing and (door.locked or not in_doorway):
-                ny = 1.82 if br.position[1] < 2.0 else 2.18
+            nx = max(0.35, min(self.width - 0.35, br.position[0] + dx * 1.0))
+            ny = max(0.35, min(self.height - 0.35, br.position[1] + dy * 1.0))
+            # Solid horizontal wall across wall_y + optional vertical wall across wall_x
+            crossing_h = (br.position[1] < self.wall_y <= ny) or (ny <= self.wall_y < br.position[1])
+            in_h_gap = any(g0 <= nx <= g1 for g0, g1 in self.h_gaps)
+            if crossing_h and (door.locked or not in_h_gap):
+                ny = self.wall_y - 0.18 if br.position[1] < self.wall_y else self.wall_y + 0.18
+            if self.wall_x is not None:
+                crossing_v = (br.position[0] < self.wall_x <= nx) or (nx <= self.wall_x < br.position[0])
+                in_v_gap = any(g0 <= ny <= g1 for g0, g1 in self.v_gaps)
+                if crossing_v and (self.gates_locked or not in_v_gap):
+                    nx = self.wall_x - 0.18 if br.position[0] < self.wall_x else self.wall_x + 0.18
             br.position[0], br.position[1] = nx, ny
             for o in self.objects:
                 dist = math.hypot((o.pos[0] + 0.5) - nx, (o.pos[1] + 0.5) - ny)
-                if o.kind == "food" and dist < 1.15:
+                if o.kind == "switch" and o.locked and dist < 1.35:
+                    o.locked = False
+                    self.gates_locked = False
+                    for g_obj in self.objects:
+                        if g_obj.kind == "gate":
+                            g_obj.locked = False
+                    self.switches_activated += 1
+                    br.hemispheres.record_breakthrough()
+                    event = "COOP_SWITCH_OPEN"
+                    br.evidence_ledger.append_observation(
+                        step=t,
+                        payload={"kind": "SWITCH_ACTIVATED", "switch": o.name},
+                        source_tag="SELF_PERCEPT",
+                        event_boundary_id=br.last_boundary_stamp.boundary_id if br.last_boundary_stamp else None,
+                        rns_residue=br.wave_bus.clock.residue_key,
+                        wave_phase=br.last_phase,
+                    )
+                    if ag is self.agent_a:
+                        da_a += 0.75
+                        prag_rpe_a += 0.75
+                    else:
+                        da_b += 0.75
+                        prag_rpe_b += 0.75
+                    self.milestones.append({"step": t, "text": f"{br.name} ACTIVATED COOP SWITCH -> GATES OPEN"})
+                    if len(self.milestones) > 100:
+                        self.milestones = self.milestones[-100:]
+                elif o.kind == "food" and dist < 1.15:
                     if br.drives.hunger > 0.25:
                         br.drives.hunger = max(0.08, br.drives.hunger - 0.55)
                         if ag is self.agent_a:
@@ -733,9 +907,12 @@ class DualMarmosetWorld:
                         ag.belief.held_item = "drink"
                 elif o.kind == "key" and dist < 1.25 and door.locked and (act == 5 or o.color == ag.target_key_color()):
                     if o.color == self.effective_required_key_color:
-                        door.locked = False
+                        for d_obj in self.objects:
+                            if d_obj.kind == "door":
+                                d_obj.locked = False
                         self._ticks_open = 0
                         self.doors_opened += 1
+                        br.hemispheres.record_breakthrough()
                         event = "DOOR_UNLOCKED_COOP"
                         ag.observe_door_unlock(t, door.color, o.color)
                         if ag is self.agent_a:
@@ -856,8 +1033,12 @@ class DualMarmosetWorld:
             -3.5 if event == "DOOR_UNLOCKED_COOP"
             else (3.5 if (door.locked and self.agent_b.belief.known_door_color is not None) else None)
         )
-        self.brain_a.step_brain(saliences=sal_a, velocity=va, wm_hold=wm_hold_a)
-        self.brain_b.step_brain(saliences=sal_b, velocity=vb, wm_hold=wm_hold_b)
+        actual_va = [self.brain_a.position[0] - prev_pos_a[0], self.brain_a.position[1] - prev_pos_a[1]]
+        actual_vb = [self.brain_b.position[0] - prev_pos_b[0], self.brain_b.position[1] - prev_pos_b[1]]
+        self.brain_a.torus.step_velocity(actual_va)
+        self.brain_b.torus.step_velocity(actual_vb)
+        self.brain_a.step_brain(saliences=sal_a, velocity=None, wm_hold=wm_hold_a)
+        self.brain_b.step_brain(saliences=sal_b, velocity=None, wm_hold=wm_hold_b)
         self.brain_a.last_da_rpe = da_a
         self.brain_b.last_da_rpe = da_b
 
@@ -894,12 +1075,34 @@ class DualMarmosetWorld:
                 "contradictions_caught": self.contradictions_caught,
                 "human_trust_a": round(self.agent_a.human_reliability.reliability, 3),
                 "human_trust_b": round(self.agent_b.human_reliability.reliability, 3),
+                "layout": self.layout,
+                "switches_activated": self.switches_activated,
+                "alpha_logic_a": round(self.brain_a.hemispheres.alpha_logic, 3),
+                "alpha_logic_b": round(self.brain_b.hemispheres.alpha_logic, 3),
+                "dominant_a": self.brain_a.hemispheres.dominant,
+                "dominant_b": self.brain_b.hemispheres.dominant,
+                "callosal_coh_a": round(self.brain_a.hemispheres.callosal_coherence, 3),
+                "callosal_coh_b": round(self.brain_b.hemispheres.callosal_coherence, 3),
+                "creative_breakthroughs": (
+                    self.brain_a.hemispheres.creative_breakthroughs
+                    + self.brain_b.hemispheres.creative_breakthroughs
+                ),
             },
             "milestones": list(self.milestones[-16:]),
             "room": {
+                "layout": self.layout,
                 "width": self.width,
                 "height": self.height,
-                "wall_y": 2,
+                "wall_y": self.wall_y,
+                "wall_x": self.wall_x,
+                "walls": (
+                    [
+                        {"axis": "h", "pos": self.wall_y, "gaps": [list(gp) for gp in self.h_gaps]},
+                        {"axis": "v", "pos": self.wall_x, "gaps": [list(gp) for gp in self.v_gaps]},
+                    ]
+                    if self.wall_x is not None
+                    else [{"axis": "h", "pos": self.wall_y, "gaps": [list(gp) for gp in self.h_gaps]}]
+                ),
                 "objects": [
                     {"name": o.name, "color": o.color, "pos": list(o.pos), "kind": o.kind, "locked": o.locked}
                     for o in self.objects

@@ -3,15 +3,15 @@
 **Brain-inspired modular neural architecture uniting specialized [Helion](https://github.com/Vibin6up/Helion) S² / `SU(2)` / `S^(D-1)` spinor `Holospheres` with orthogonal [Solis](https://github.com/Vibin6up/Solis) memory `Holons` through a shared holographic wave field—enabling natural temporal ordering, zero-forgetting cross-modal binding, and self-paced Wake/NREM/REM consolidation on consumer GPUs.**
 
 > [!TIP]
-> **Project Status: PHASE 3B DEEP GROUNDING (`53/53` Tests Passing on CPU & RTX 3090 CUDA, Full `Holosphere`/`Holon` Wiring, Neurogenesis Graduation, Human Epistemic Vigilance, `--pragmatic-only`, `139.5x` `SM_86` CUDA Speedup, Lean `v4.14.0` Proofs) — `v2.2.0`.**
-> All clean-room modules in `holofield/` (`spinor_math`, `frame_readout`, `holosphere`, `wave_bus`, `holon`, `evidence_ledger`, `checkpoint`, `cuda_kernels`, `gpu_batched_world`, `growth`, `neuromodulation`, `verify`, `sleep_controller`, `connectome`, `grounded_language`, `developmental_agent`, `marmoset_world`, and `observatory`) pass **`53/53` deterministic proof & falsification tests** on both CPU-only and RTX 3090 CUDA, backed by **4 self-contained Lean `v4.14.0` formal proof modules** (`lean/HolofieldInvariants/`, zero Mathlib, zero `sorry`), plus an interactive mobile chat bar with **dynamic spoken vocabulary expansion** (`word := seed1 seed2`), **grounded human directives & caregiver conditioning**, **human epistemic vigilance** (pushing back on contradictions against live `SELF_PERCEPT`), **neurogenesis graduation/pruning** during sleep, and **`--pragmatic-only` reward mode**.
+> **Project Status: PHASE 3C 4-ROOM & DUAL-HEMISPHERE (`59/59` Tests Passing on CPU & RTX 3090 CUDA, 4-Room Cooperative World, `Logic h3 <-> Creative SU(2)` Callosal Bridge, `B=4,096` Multi-Gen GPU Evolution, `139.5x` `SM_86` CUDA Speedup, Lean `v4.14.0` Proofs) — `v2.3.0`.**
+> All clean-room modules in `holofield/` (`spinor_math`, `frame_readout`, `holosphere`, `wave_bus`, `holon`, `evidence_ledger`, `checkpoint`, `cuda_kernels`, `gpu_batched_world`, `hemispheres`, `growth`, `neuromodulation`, `verify`, `sleep_controller`, `connectome`, `grounded_language`, `developmental_agent`, `marmoset_world`, and `observatory`) pass **`59/59` deterministic proof & falsification tests** on both CPU-only and RTX 3090 CUDA, backed by **4 self-contained Lean `v4.14.0` formal proof modules** (`lean/HolofieldInvariants/`, zero Mathlib, zero `sorry`), plus an interactive zoom/pan desktop & mobile Observatory with **4-room cooperative puzzles**, **dual-hemisphere `Logic`/`Creative` callosal control**, **dynamic spoken vocabulary**, **human epistemic vigilance**, **neurogenesis graduation**, and **`--pragmatic-only` mode**.
 
 ---
 
 ## Watch Both Marmoset Brains Live (Observatory Quickstart)
 
 ```bash
-# 1. Run all 53 proof & falsification gates (Phase 0 + 1B + 1C + 2A + 2B CUDA/Lean + 3A/3B Live Learning)
+# 1. Run all 59 proof & falsification gates (Phase 0 + 1B + 1C + 2A + 2B CUDA/Lean + 3A/3B/3C)
 python3 -m unittest discover -s tests -v
 
 # 2. Live multi-pane Terminal TUI (Rich): firing ganglia, myelin bars, 2D room & dialogue
@@ -43,6 +43,7 @@ PYTHONPATH=. python3 benchmarks/bench_phase2b_gpu_and_lean.py
 - `Dual-Marmoset World` (`48` ticks): `4.13 ms/tick`, `32` turns, `judge_ok=True`, `0` overlaps, `0.0e+00` base drift, `0.0e+00` 4D torus origin err
 - **Phase 2B Fused `SM_86` `SU(2)` CUDA (`4,096 × 32 × 32` loops, RTX 3090):** **`0.113 ms`** vs `15.781 ms` PyTorch (**`139.46x` speedup**, **`37.1B` spin-steps/sec**, `57` regs, `1,280 B` SMEM, **`0 B` spills**, `max_parity_diff=1.01e-06`)
 - **Phase 2B `B = 4,096` GPU Batched Marmoset World (`120` ticks, `210.44 MiB` peak VRAM):** **`919,315` room-steps/sec**, contingent **`78.69%`** mean (**`97.46%`** best room, `24,641` doors opened) vs yoked **`25.46%`** (`+53.2 pp` causal gap)
+- **Phase 3C `B = 4,096` 4-Room Multi-Gen GPU Evolution (`3` gens × `40` ticks, `217.41 MiB` peak VRAM, RTX 3090):** **`757,525` room-steps/sec**, contingent **`56.07% → 74.99% → 97.55%`** mean (`7,093` doors, `3,119` switches in Gen 3) vs yoked **`44.29%`** (**`+53.26 pp` causal gap**), safe champion import (`100%` best acc, preserves custom taught word columns)
 - **Lean `v4.14.0` (`lean/HolofieldInvariants/`):** `4/4` modules compiled offline (zero Mathlib, zero `sorry`, `SPEC_LOCK.json` verified)
 
 ---
