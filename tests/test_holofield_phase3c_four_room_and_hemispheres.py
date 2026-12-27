@@ -220,6 +220,50 @@ class TestPhase3CFourRoomAndHemispheres(unittest.TestCase):
             self.assertEqual(w2.agent_a.w_vocal.shape, (24, 35))
             self.assertIn("room1", w2.judge.allowed_vocab)
 
+    def test_p3c_08_prereserved_hungry_thirsty_inherit_seed_weights_and_quadrant_grounding(self) -> None:
+        w = DualMarmosetWorld(seed=3308, stage="D5", layout="4room")
+        with torch.no_grad():
+            w.agent_a.w_vocal[:, w.agent_a.word_to_idx["need"]] = 1.2
+            w.agent_a.w_vocal[:, w.agent_a.word_to_idx["food"]] = 0.8
+            w.agent_a.w_vocal[:, w.agent_a.word_to_idx["hungry"]].zero_()
+        w.human_say("hungry := need food", target="both")
+        self.assertGreater(float(w.agent_a.w_vocal[:, w.agent_a.word_to_idx["hungry"]].norm().item()), 0.5)
+
+        w.human_say("room1 := you go north west", target="both")
+        w.human_say("room2 := you go south east", target="both")
+
+        # In NW quadrant: room1 grounded, room2 NOT grounded
+        w.brain_a.position = [2.5, 2.5]
+        _, _, targets_nw = w.agent_a.update_perception([], None, w.width, w.height, stage="D6")
+        self.assertIn("room1", targets_nw)
+        self.assertNotIn("room2", targets_nw)
+
+        # In SE quadrant: room2 grounded, room1 NOT grounded
+        w.brain_a.position = [13.0, 10.0]
+        _, _, targets_se = w.agent_a.update_perception([], None, w.width, w.height, stage="D6")
+        self.assertIn("room2", targets_se)
+        self.assertNotIn("room1", targets_se)
+
+    def test_p3c_09_four_room_respawn_always_places_switch_in_occupied_quadrant(self) -> None:
+        w = DualMarmosetWorld(seed=3309, stage="D5", layout="4room")
+        placements = [
+            ([2.5, 2.5], [2.5, 9.5]),
+            ([13.0, 2.5], [13.0, 9.5]),
+            ([2.5, 2.5], [13.0, 2.5]),
+            ([2.5, 9.5], [13.0, 9.5]),
+        ]
+        for i in range(12):
+            pa, pb = placements[i % len(placements)]
+            w.brain_a.position = list(pa)
+            w.brain_b.position = list(pb)
+            w._respawn_episode_objects()
+            sw = next(o for o in w.objects if o.kind == "switch")
+            occ = {
+                w._quadrant_of(w.brain_a.position[0], w.brain_a.position[1]),
+                w._quadrant_of(w.brain_b.position[0], w.brain_b.position[1]),
+            }
+            self.assertIn(w._quadrant_of(sw.pos[0] + 0.5, sw.pos[1] + 0.5), occ)
+
 
 if __name__ == "__main__":
     unittest.main()

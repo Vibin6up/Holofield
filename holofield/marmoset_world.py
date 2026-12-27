@@ -318,6 +318,13 @@ class DualMarmosetWorld:
             self.milestones = self.milestones[-100:]
         return {"layout": self.layout, "width": self.width, "height": self.height}
 
+    def _quadrant_of(self, x: float, y: float) -> str:
+        wx = self.wall_x if self.wall_x is not None else self.width * 0.5
+        wy = self.wall_y
+        if y < wy:
+            return "NW" if x < wx else "NE"
+        return "SW" if x < wx else "SE"
+
     def _respawn_episode_objects(self) -> None:
         """Relocate resources, keys, switch and danger across rooms and re-lock doors/gates."""
         erng = self.rng.py("env")
@@ -329,15 +336,20 @@ class DualMarmosetWorld:
             nw_p = erng.sample(nw_tiles, 2)
             ne_p = erng.sample(ne_tiles, 3)
             sw_p = erng.sample(sw_tiles, 3)
-            se_p = erng.sample(se_tiles, 1)
-            sw_pos = nw_p[1] if erng.random() < 0.5 else (se_p[0])
+            se_p = erng.sample(se_tiles, 2)
+            used = {nw_p[0], ne_p[0], sw_p[0], se_p[0], ne_p[1], sw_p[1], ne_p[2], sw_p[2]}
+            quad_tiles = {"NW": nw_tiles, "NE": ne_tiles, "SW": sw_tiles, "SE": se_tiles}
+            occ = list({self._quadrant_of(self.brain_a.position[0], self.brain_a.position[1]), self._quadrant_of(self.brain_b.position[0], self.brain_b.position[1])})
+            sw_quad = erng.choice(occ)
+            sw_cands = [t for t in quad_tiles[sw_quad] if t not in used]
+            sw_pos = erng.choice(sw_cands) if sw_cands else quad_tiles[sw_quad][0]
             self.required_key_color = "red" if self.effective_required_key_color == "blue" else "blue"
             self.gates_locked = True
             self.objects = [
                 WorldObject("food", "red", nw_p[0], "food"),
                 WorldObject("cache_food", "red", ne_p[0], "food"),
                 WorldObject("drink", "blue", sw_p[0], "drink"),
-                WorldObject("cache_drink", "blue", se_p[0] if sw_pos != se_p[0] else (13, 10), "drink"),
+                WorldObject("cache_drink", "blue", se_p[0], "drink"),
                 WorldObject("switch", "amber", sw_pos, "switch", locked=True),
                 WorldObject("red_key", "red", ne_p[1], "key"),
                 WorldObject("blue_key", "blue", sw_p[1], "key"),

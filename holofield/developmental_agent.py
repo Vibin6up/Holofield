@@ -365,9 +365,15 @@ class AutonomousMarmosetAgent:
         w = word.strip().lower()
         seed_parts = tuple(p.strip().lower() for p in parts if p.strip().lower() in self.word_to_idx)
         if w in self.word_to_idx:
-            if w not in WORD_TO_IDX and seed_parts:
+            if w not in SEED_LEXICON_32 and seed_parts:
+                idx = self.word_to_idx[w]
                 self.custom_word_defs[w] = seed_parts
-                self.custom_word_roles[w] = WORD_ROLE.get(seed_parts[-1], "OBJ")
+                self.custom_word_roles[w] = WORD_ROLE.get(w, WORD_ROLE.get(seed_parts[-1], "OBJ"))
+                if float(self.w_vocal[:, idx].norm().item()) < 0.35 or w not in FULL_VOCAB_34:
+                    seed_cols = torch.stack([self.w_vocal[:, self.word_to_idx[p]] for p in seed_parts], dim=0)
+                    self.w_vocal[:, idx] = (seed_cols.mean(dim=0) * 1.08).clamp(-3.5, 3.5)
+                    n_seed_cols = torch.stack([self.w_neural_vocal[:, self.word_to_idx[p]] for p in seed_parts], dim=0)
+                    self.w_neural_vocal[:, idx] = (n_seed_cols.mean(dim=0) * 1.05).clamp(-2.5, 2.5)
             self.record_lexical_concept(w, seed_parts, source_tag="HUMAN_TEACHER")
             return self.word_to_idx[w]
 
@@ -567,6 +573,17 @@ class AutonomousMarmosetAgent:
                 dir_n = 1.0
             want_go = 1.0
 
+        # Explicit quadrant grounding in 4-room worlds so room1..room4 stay distinct
+        if room_w >= 12 and room_h >= 10:
+            if ay < room_h * 0.5:
+                dir_n = max(dir_n, 0.65)
+            else:
+                dir_s = max(dir_s, 0.65)
+            if ax < room_w * 0.5:
+                dir_w = max(dir_w, 0.65)
+            else:
+                dir_e = max(dir_e, 0.65)
+
         # Active quest / inventory grounding so color/door queries and offers stay grounded
         if self.belief.known_door_color == "red":
             is_red = max(is_red, 0.55)
@@ -738,7 +755,10 @@ class AutonomousMarmosetAgent:
         for cw, cparts in self.custom_word_defs.items():
             if not cparts:
                 continue
-            if WORD_ROLE.get(cparts[-1]) == "OBJ":
+            dir_parts = [p for p in cparts if p in ("north", "south", "east", "west")]
+            if len(dir_parts) >= 2:
+                matched = all(p in targets for p in dir_parts)
+            elif WORD_ROLE.get(cparts[-1]) == "OBJ":
                 matched = all(p in targets for p in cparts) or (cparts[-1] in targets)
             else:
                 matched = all(p in targets for p in cparts)

@@ -534,7 +534,34 @@ def load_world_checkpoint(world: DualMarmosetWorld, path: str | Path) -> Dict[st
                 world.agent_a.record_lexical_concept(word, parts, source_tag="HUMAN_TEACHER")
             if world.brain_b.holons["LexicalSemanticHolon"].protected_rank() == 0 or word not in world.agent_b._recorded_lexical_words:
                 world.agent_b.record_lexical_concept(word, parts, source_tag="HUMAN_TEACHER")
+            if word in ("hungry", "thirsty"):
+                for ag in (world.agent_a, world.agent_b):
+                    idx = ag.word_to_idx.get(word)
+                    if idx is not None and float(ag.w_vocal[:, idx].norm().item()) < 0.35:
+                        ag.teach_spoken_word(word, parts)
         world.judge.allowed_vocab.add(word)
+
+    # Ensure 4-room cooperative switch is reachable when gates and doors are locked on resume
+    if world.layout == "4room" and world.gates_locked and all(o.locked for o in world.objects if o.kind == "door"):
+        sw = next((o for o in world.objects if o.kind == "switch"), None)
+        if sw is not None and sw.locked:
+            occ = {
+                world._quadrant_of(world.brain_a.position[0], world.brain_a.position[1]),
+                world._quadrant_of(world.brain_b.position[0], world.brain_b.position[1]),
+            }
+            if world._quadrant_of(sw.pos[0] + 0.5, sw.pos[1] + 0.5) not in occ:
+                q_a = world._quadrant_of(world.brain_a.position[0], world.brain_a.position[1])
+                base_x = 1 if "W" in q_a else 9
+                base_y = 1 if "N" in q_a else 7
+                used_pos = {o.pos for o in world.objects if o is not sw}
+                for cy in range(base_y, base_y + 4):
+                    for cx in range(base_x, base_x + 6):
+                        if (cx, cy) not in used_pos:
+                            sw.pos = (cx, cy)
+                            break
+                    else:
+                        continue
+                    break
 
     return {"step_num": world.step_num, "stage": world.stage, "sha256": env["sha256"]}
 
