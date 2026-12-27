@@ -1,0 +1,64 @@
+# Local pre-review draft notes (kept intact locally)
+holofield_phase0_build_paper.md
+holofield_phase0_addendum_open_spinor.md
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+build/
+dist/
+develop-eggs/
+*.egg
+
+# Virtual environments & secrets
+.venv*/
+venv/
+.env*
+!.env.example
+
+# Testing, typing & linting caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# CUDA / C++ build artifacts
+*.o
+*.obj
+*.a
+*.lib
+*.cubin
+*.ptx
+*.fatbin
+_build/
+*.ncu-rep
+
+# PyTorch / model weights / binary blobs
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.gguf
+*.ckpt
+*.npz
+
+# Local state, logs & scratch benchmark receipts
+.holofield_state/
+results/repro/
+logs/
+*.log
+*.jsonl
+*.tmp
+
+# Lean build outputs
+lean/*/.lake/
+
+# Editor / OS metadata
+.DS_Store
+.vscode/
+.idea/

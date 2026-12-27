@@ -1,7 +1,116 @@
 # Holofield
 
-Brain-inspired modular neural architecture uniting specialized Helion S² spinor Holospheres with orthogonal Solis memory Holons through a shared two-band holographic wave field—enabling natural temporal ordering, zero-forgetting cross-modal binding, and self-paced Wake/NREM/REM consolidation on consumer GPUs.
+**Brain-inspired modular neural architecture uniting specialized [Helion](https://github.com/Vibin6up/Helion) S² / `SU(2)` / `S^(D-1)` spinor `Holospheres` with orthogonal [Solis](https://github.com/Vibin6up/Solis) memory `Holons` through a shared holographic wave field—enabling natural temporal ordering, zero-forgetting cross-modal binding, and self-paced Wake/NREM/REM consolidation on consumer GPUs.**
+
+> [!IMPORTANT]
+> **Project Status: Architectural Blueprint & Pre-Implementation Specification (`v1.0`).**
+> This repository currently holds the Apache-2.0 foundation, founding mission, and peer-reviewed engineering blueprint ([`BLUEPRINT.md`](BLUEPRINT.md)). **No `Holofield` runtime modules or empirical benchmark results exist yet.** All cited quantitative results below belong strictly to the pinned upstream foundations (`Vibin6up/Solis` and `Vibin6up/Helion`); all `Holofield` Phase 0–3 gates are pre-registered falsification targets.
+
+---
+
+## Why Holofield
+
+Monolithic Transformers pack perception, symbolic reasoning, and episodic memory into one shared parameter matrix—causing catastrophic forgetting, `O(N^2)` attention bottlenecks, and brittle length generalization. `Holofield` follows a modular three-layer architecture inspired by biological microcircuits, thalamocortical routing, and the physical cache hierarchy of consumer GPUs (primary research target: single RTX 3090 `24 GiB` @ `275 W`; replication target: `6–8 GB` household GPUs and edge CPUs):
+
+```mermaid
+flowchart LR
+    subgraph L1["Layer 1: Specialized Ganglia (SM Registers / L1 / SMEM)"]
+        V["Holosphere: vision_2d"]
+        L["Holosphere: language_seq"]
+        M["Holosphere: compute_math"]
+        E["Holosphere: executive_route (MD / TRN Gate)"]
+    end
+
+    subgraph L3["Layer 3: Bounded Wave Bus (L2 Cache, ~8 KiB)"]
+        W["HolographicWaveBus (RNS-FHRR Clock + SU2 GHRR Field)"]
+    end
+
+    subgraph L2["Layer 2: Associative Hubs (L2 Hot-Set <= 4.14 MiB)"]
+        H["Holon Hub (Procrustes + Rank2Cayley + Joint-Nullspace MoRAM)"]
+        S["HomeostaticSleepController (Wake / NREM-SHY / Shadow-REM)"]
+    end
+
+    V -->|"Equivariant Packet"| W
+    L -->|"Equivariant Packet"| W
+    M -->|"Equivariant Packet"| W
+    E -->|"Top-K Inhibitory Gate"| W
+    W <-->|"Biphasic Encode / Retrieve"| H
+    H <-->|"0600 Audit + Rollback"| S
+```
+
+| Layer | Component | Mathematical / Computational Role | Upstream Foundation | Target GPU Cache Tier (RTX 3090) |
+| :--- | :--- | :--- | :--- | :--- |
+| **1. Specialized Ganglia** | **`Holosphere`** | Coupled true `SU(2)` (`S^3`) quaternionic Cayley spinor microcircuits (with opt-in `s2` and `h3` Poincaré-ball manifolds), `O(1)` anchor-decay residuals, content/status partition, and `O(N_c)` equivariant frame readouts. | [`Vibin6up/Helion`](https://github.com/Vibin6up/Helion) | **SM Registers & L1/SMEM** (`32–48 KiB`/core) |
+| **2. Associative Hubs** | **`Holon`** | Multi-tap orthogonal nullspace memory hub (`Plato's Key` Procrustes charts + `Rank2CayleyContextSpinor` + GDN-2/WY delta rule + joint-nullspace `AlphaEdit` + `AutoMitosis` + `0.85` rank-guarded oblique `forget_episode()`). | [`Vibin6up/Solis`](https://github.com/Vibin6up/Solis) | **L2 Hot-Set Cache** (`128 KiB` centroids + `<= 4.0 MiB` active bank) + cold VRAM/disk |
+| **3. Wave Bus & Consolidation** | **`HolographicWaveBus` + `HomeostaticSleepController`** | Co-prime residue phase clock (`RNS-FHRR`), non-commutative `SU(2)^(M/2)` GHRR wave surface (`M = 1024`), biphasic encode/retrieve split, TRN top-`K` gating, SHY-compacted NREM, and Resonator/mutation-gated shadow REM. | New (`Holofield`) | **Shared L2 Wave Bus** (`~8 KiB` FP32) + CPU/disk `0600` receipts |
+
+---
+
+## Physical Motivation: Wiener Broadcast & The Three `S^(D-1)^L` Obstructions
+
+Pairing local `Holospheres` with a global `HolographicWaveBus` reflects Norbert Wiener's broadcast principle (*"to whom it may concern"*): modules broadcast into a bounded shared medium read selectively by resonant receivers rather than relying on dense `O(L^2)` point-to-point wiring. Three mathematical obstructions on `(S^(D-1))^L` make this hybrid design necessary:
+
+1. **Spatial locality:** Local-only coupling delays cross-modal binding by `O(diam)`, whereas dense graphs scale as `O(L^2)`; the `M`-mode wave bus couples ganglia in `O(G * M)`.
+2. **Closed-system Liouville volume lock (`gamma = 0`):** Pure unitary precession preserves phase-space measure and cannot damp noise onto attractors. Explicit open relaxation (`gamma > 0`) breaks the lock, while an input-injection anchor (`lambda_anc >= 0`) prevents deep damped loops from collapsing distinct inputs to a trivial pole.
+3. **Single-potential Vainberg reciprocity:** Gradient flows of a single scalar potential have symmetric Jacobians (`DF = DF^T`) and cannot encode directed causal order (`A -> B`) or asymmetric encode/retrieve cycles without skew-symmetric precession and non-commutative binding.
+
+---
+
+## Key Architectural Upgrades in Blueprint v1.0
+
+Before writing code, the original Phase 0 draft and Open-Spinor Addendum underwent a multi-disciplinary audit across differential geometry / spinor algebra, systems neuroscience / VSA capacity theory, and late-2026 neural architecture literature. Full derivations and failure-mode analyses live in [`BLUEPRINT.md`](BLUEPRINT.md):
+
+1. **True `SU(2) ~= S^3` Open Spinors & Zero-Root `O(D)` Möbius Retraction (+ `h3` Poincaré Option):** Replaces the `S^2` Bloch-vector misnomer (which discards the Hopf `U(1)` fiber phase needed for coherent interference and Lie-group binding) with `float4`-aligned `SU(2)` Cayley rotors, exposes explicit open-spinor controls (`omega` coherent precession, `gamma > 0` open relaxation breaking Liouville lock, and `lambda_anc >= 0` anti-collapse input anchor), and unifies `D = 3` (`S^2` fast path), `D = 4` (`S^3 ~= SU(2)` rotor path), and `D = 8` (`S^7` capacity ablation) under a zero-root `O(D)` conformal Möbius retraction—while keeping `Helion`'s verified `h3` core selectable per Holosphere.
+2. **Separating Precession from Contraction + `O(N_c)` Equivariant Frame Canonicalization:** Fixes the symmetry-breaking raw-coordinate bug and Weyl pooling bottlenecks of pooled `SO(3)` scalars. Canonicalizes indexed channels via a local equivariant rotor `Q_A in SU(2)` while exporting `(Q_A, {q_tilde_i})` so inter-module transport retains relative holonomy `Q_AB = Q_A* Q_B`.
+3. **Co-Prime Residue Clock (`RNS-FHRR`), `SU(2)^(M/2)` GHRR Wave Bus & Haar Routing:** Replaces the harmonically locked `1:6` integer clock (zero Vernier drift, 6-slot cap) with `L = 8` co-prime modular frequencies (`> 2.23e8` collision-free steps, zero phase diffusion), `M = 1024` non-commutative unitary modes (`8 KiB` FP32), DIWD unitary/dissipative decoupling, biphasic encode/retrieve separation (mitigating CA1-style echo loops), a TRN top-`K_active` inhibitory gate enforcing `SNR > 15`, and **Haar-calibrated hyperspherical routing temperature** `beta_h = D / sqrt(d_h)` (`haar_calibrate: bool = True` toggle for direct A/B ablation against `1 / sqrt(d_h)`).
+4. **Joint-Nullspace `Holon` Hubs & Zero Shared Post-Tap Norms:** Enforces isolated per-tap projections with zero shared post-edit LayerNorm/RMSNorm (preventing `arXiv:2606.26783` variance leakage), projects multi-tap consolidations onto the joint intersection nullspace (preventing `FedAlphaEdit` `arXiv:2610.11033` double collapse), and integrates `Solis` `Rank2CayleyContextSpinor`, `Plato's Key` Procrustes charts, and `Helion` `MoRAMBank` LRU tiers.
+5. **SHY-Compacted NREM & Resonator-Driven Shadow REM:** Adds spindle write-masking and Synaptic Homeostasis (SHY) SVD compaction before checking the `50%` `AutoMitosis` split threshold, and replaces blind low-damping REM drift with PGO-seeded Resonator factorization + theta-trough oblique pruning behind a 4-stage deterministic commit gate (`10/10` negative-oracle mutation kill rate, `0.0` drift on rejected proposals).
+6. **Pre-Registered Disjoint Falsification Gates:** Separates blind-router recall from oracle-tap tests, enforces zero train/eval template overlap (`assert_disjoint_splits()`), uses parameter- and FLOP-matched baselines, and specifies **`12` pre-registered deterministic Phase 0/1 proof gates (`test_01`–`test_12`)** before scaling.
+
+---
+
+## Upstream Pinned Foundations (Read-Only)
+
+`Holofield` does **not** modify its upstream siblings; both are pinned Apache-2.0 foundations:
+
+- **[`Vibin6up/LocalRSI`](https://github.com/Vibin6up/LocalRSI)** — Founding mission, benchmark contract, and scientific self-improvement principles (*RSI in every home*).
+- **[`Vibin6up/Solis`](https://github.com/Vibin6up/Solis)** (`v1.0.1`, Apache-2.0) — Verified upstream metrics: `0.3808 MiB` base core, `100%` anchor retention via `AutoMitosis` up to `N = 256`, `+39.0 pp` mean-turn gain from `Rank2CayleyContextSpinor` (`18 us/turn`), and Lean `v4.14.0` formal invariants (`SPEC_LOCK.json`).
+- **[`Vibin6up/Helion`](https://github.com/Vibin6up/Helion)** (`SM_86`, Apache-2.0) — Verified upstream metrics: `12/12` zero-spill CUDA kernels, `s2` `4.23M/s` (`-22.3%` uJ/ev) and `h3` `94.54%` graph reachability, `MoRAMBank` L2 hot-set routing (`+0.44%` overhead at `256` channels), `MetricPolarOptimizer`, and `OpenStriker`-inspired adversarial verification/mutation gates.
+
+---
+
+## Scientific Framing, Citations & Non-Claims
+
+All future `Holofield` code is committed to be **100% clean-room original Python/NumPy/PyTorch/CUDA** under the Apache License, Version 2.0, with zero external source code, kernels, or weights copied. Key conceptual inspirations include:
+
+- **Geometric / Spinor Dynamics:** Lohe (2009), Miyato et al. (`AKOrN`, ICLR 2025, `arXiv:2410.13821`), Pasqualetti & Guo (`arXiv:2606.12059`), Yu (`DIWD`, `arXiv:2612.40287`), Boyer et al. (`D-LinOSS`, `arXiv:2505.12171`), Ruhe et al. (`CGENN`, NeurIPS 2023), Sheng et al. (`eSpinor`, `arXiv:2610.29111`), Villar et al. (NeurIPS 2021), Puny et al. (ICLR 2022).
+- **Looped & Multi-Cell Reasoning:** Hamdi & Sasano (`NNT`, `alphaxiv.org/abs/2612.nnt`), Zhu et al. (`arXiv:2612.25599`), Li et al. (`InfiLoop`, `arXiv:2610.11570`), Liang et al. (`arXiv:2609.33144`), Movahedi et al. (`FPRM`, `arXiv:2606.18206`).
+- **Systems Neuroscience & Holographic VSA:** Miller, Brincat, & Roy (*J. Neurosci.* 2026), Kozachkov et al. (*PNAS* 2023), Keller et al. (ICLR 2024), Schneider & Vinck (*Neuron* 2021), Colgin et al. (*Nature* 2009), Halassa & Kastner (*Nat. Neurosci.* 2017), Latchoumane et al. (*Neuron* 2017), Tononi & Cirelli (*Neuron* 2014), Poe (*J. Neurosci.* 2017), Plate (1995), Frady et al. (2020), Yeung et al. (`GHRR`, `arXiv:2405.09689`), Kymn et al. (`RNS-FHRR`, `arXiv:2406.18808`).
+- **Continual Learning, Alignment & Verification:** Cheng et al. (*Plato's Key*, `arXiv:2612.33762`), Fang et al. (`AlphaEdit`, `arXiv:2410.02355`), Suresh & Hariharan (`arXiv:2606.26783`), Sugawara & Okada (`FedAlphaEdit`, `arXiv:2610.11033`), Behrouz et al. (`Titans`/`ATLAS`/`Nested Learning`/`Sleep`, `arXiv:2606.03979`), Dey et al. (`SHARP`, `arXiv:2606.00732`), `@tomdcore` (`Toolbloxindex/OpenStriker`, MIT), and Jordan / Anthropic (*Tools for a Golden Library*, Dec 2026).
+
+See [`NOTICE`](NOTICE) and [`BLUEPRINT.md`](BLUEPRINT.md) Part II for complete citations and links.
+
+**Explicit Non-Claims:** Spinor/quaternion precession, Cayley-LLG relaxation, holographic wave interference, thalamocortical gating, and Wake/NREM/REM scheduling are **testable computational priors**, not claims of consciousness, subjective experience, or literal biological magnetism.
+
+---
+
+## Repository Documents
+
+| File | Description |
+| :--- | :--- |
+| [`MISSION.md`](MISSION.md) | Founding mission, household commitments, scientific self-improvement principles, and non-claims (aligned with `LocalRSI`). |
+| [`BLUEPRINT.md`](BLUEPRINT.md) | Full multi-disciplinary review of the starting design, verified 2025–Dec 2026 research synthesis, upgraded `v1.0` math/architecture spec, RTX 3090 vs. `6–8 GB` memory budget, and Phase 0–3 falsification gates. |
+| [`NOTICE`](NOTICE) | Apache-2.0 attribution and clean-room conceptual citations. |
+| [`LICENSE`](LICENSE) | Apache License, Version 2.0 (`Copyright 2026 Vibin6up`). |
+
+---
 
 ## Special Thanks
 
 Special thanks to [@cirnosad](https://x.com/cirnosad) on X for dropping a few breadcrumbs along the way.
+
+---
+
+## License
+
+Licensed under the **Apache License, Version 2.0** (`Copyright 2026 Vibin6up`). See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) for full terms and attribution.

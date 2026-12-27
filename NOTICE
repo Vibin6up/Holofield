@@ -1,0 +1,93 @@
+Holofield
+Copyright 2026 Vibin6up
+
+This product is developed as part of the LocalRSI ecosystem
+(https://github.com/Vibin6up/LocalRSI; see MISSION.md for founding principles
+and household commitments) and builds conceptually and architecturally upon:
+
+  - Vibin6up/Solis (https://github.com/Vibin6up/Solis, Apache-2.0)
+    Orthogonal nullspace memory engine (SolisCore, AutoMitosisConsolidator,
+    AlphaEdit + Woodbury projection, oblique-nullspace forget_episode(),
+    Rank2CayleyContextSpinor, and Lean v4.14 formal invariants).
+
+  - Vibin6up/Helion (https://github.com/Vibin6up/Helion, Apache-2.0)
+    Fused SMEM-resident zero-SFU Cayley-LLG (S^2) and Poincare-ball (H^3)
+    looped kernels (SM_86), MoRAMBank L2 hot-set routing, MetricPolarOptimizer,
+    GenericLyapunovHalter, and adversarial verification/mutation gates.
+
+Clean-Room Implementation Notice:
+All Holofield source code is intended to be 100% clean-room original
+Python/NumPy/PyTorch/CUDA licensed under the Apache License, Version 2.0,
+with zero external third-party source code, kernels, or weights copied.
+
+Conceptual & Scientific Attribution:
+  - Cheng, V., Liu, J., Sul, S. H., Baig, Y., Yau, M., & Re, C. (2026).
+    "Plato's Key: The Shared Geometry of Language Models." arXiv:2612.33762.
+  - Miyato, T., Lowe, S., Geiger, A., & Welling, M. (2025).
+    "Artificial Kuramoto Oscillatory Neurons (AKOrN)." ICLR 2025 Oral,
+    arXiv:2410.13821. (With Lohe, M. A., 2009, non-Abelian Kuramoto models
+    on S^2 and SU(2), J. Phys. A 42(39):395101.)
+  - Miller, E. K., Brincat, S. L., & Roy, J. E. (2026).
+    "Analog Cognition and Consciousness." The Journal of Neuroscience,
+    46(33), e0711262026. (With Kozachkov, L., Kastanenka, K. V., & Krotov, D.,
+    2023, "Building transformers from neurons and astrocytes," PNAS.)
+  - Hamdi, A., & Sasano, R. (2026).
+    "Neural Network of Transformers." https://www.alphaxiv.org/abs/2612.nnt
+  - Zhu, S., Jin, Z., Huang, S., & You, J. (2026).
+    "Do Loops Count as Reasoning Steps? On the Nature of Recurrence in
+    Pretrained Looped Language Models." arXiv:2612.25599.
+  - Li, P., Muhtar, D., He, D., Su, G., Yin, L., & Liu, S. (2026).
+    "Scaling to Tens of Thousands of Test-Time Iterations with Loop-Native
+    Attention Residuals (InfiLoop)." arXiv:2610.11570.
+  - Liang, J., Jin, X., & Pan, L. (2026).
+    "Beyond the Training Horizon: Mechanisms and Limits of Length
+    Generalization in Looped Transformers." arXiv:2609.33144.
+  - Pasqualetti, F., & Guo, T. (2026).
+    "Attention by Synchronization in Coupled Oscillator Networks."
+    arXiv:2606.12059.
+  - Yu, B. (2026).
+    "Dual-Interaction Wave Dynamics: Phase-Coherent Interference and
+    Dissipative Integration in Computational Wave Systems." arXiv:2612.40287.
+  - Boyer, J., Rusch, T. K., & Rus, D. (2025).
+    "Learning to Dissipate Energy in Oscillatory State-Space Models (D-LinOSS)."
+    arXiv:2505.12171.
+  - Plate, T. A. (1995). "Holographic reduced representations." IEEE Trans.
+    Neural Networks, 6(3), 623-641.
+  - Frady, E. P., Kent, S. J., Olshausen, B. A., & Sommer, F. T. (2020).
+    "Resonator Networks, 1 & 2." Neural Computation, 32(12), 2311-2388.
+  - Yeung, C., Zou, Z., Jeong, S., Huang, W., Bastian, N. D., & Imani, M.
+    (2024/2026). "Generalized Holographic Reduced Representations (GHRR)."
+    arXiv:2405.09689.
+  - Kymn, C. J., Mazelet, S., Thomas, A., Kleyko, D., Frady, E. P.,
+    Sommer, F. T., & Olshausen, B. A. (2024). "Binding in hippocampal-entorhinal
+    circuits enables compositionality in cognitive maps." NeurIPS 2024,
+    arXiv:2406.18808 (and Residue HDC theory, arXiv:2311.04872).
+  - Fang, J., Jiang, H., Wang, K., Ma, Y., Shi, J., Wang, X., He, X., &
+    Chua, T.-S. (2025). "AlphaEdit: Null-Space Constrained Knowledge Editing
+    for Language Models." ICLR 2025, arXiv:2410.02355.
+  - Suresh, A. K., & Hariharan, A. (2026).
+    "Reproducibility Study of AlphaEdit." arXiv:2606.26783.
+  - Sugawara, S., & Okada, Y. (2026).
+    "FedAlphaEdit: Null-Space-Aligned Collaborative Knowledge Editing."
+    arXiv:2610.11033.
+  - Behrouz, A., Hashemi, F., Javanmard, A., & Mirrokni, V. (2025-2026).
+    "Titans" (arXiv:2501.00663), "ATLAS" (arXiv:2505.23735), "Nested Learning"
+    (arXiv:2512.24695), and "Language Models Need Sleep: Learning to Self-Modify
+    and Consolidate Memories" (arXiv:2606.03979).
+  - Dey, J., Srivastava, S., Lerner, I., Kanan, C., & Kudithipudi, D. (2026).
+    "SHARP: Sleep-based Hierarchical Accelerated Replay for Long Range
+    Non-Stationary Temporal Pattern Recognition." arXiv:2606.00732.
+  - @tomdcore (Tomas Correia), Toolbloxindex/OpenStriker (MIT License) —
+    conceptual inspiration for negative oracle mutation self-testing, dual-mode
+    sandbox isolation, and bounded trust-boundary supervisor patterns.
+  - Jordan, D. / Anthropic (2026). "Tools for a Golden Library." —
+    conceptual inspiration for formal verification anti-vacuity protocols.
+  - Wiener, N. (1948). "Cybernetics: Or Control and Communication in the
+    Animal and the Machine." — conceptual framing for the global broadcast
+    principle ("to whom it may concern") motivating the shared wave bus.
+  - Lipton, M., Mirollo, R., & Strogatz, S. H. (2021). "The Kuramoto model
+    on a sphere: Explaining its low-dimensional dynamics with group theory
+    and hyperbolic geometry." Chaos, 31(9), 093113 — conformal Mobius group
+    dynamics on S^(D-1).
+  - Vainberg, M. M. (1964). "Variational Methods for the Study of Nonlinear
+    Operators." — reciprocity obstruction for single-potential gradient flows.
