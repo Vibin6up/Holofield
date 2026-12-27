@@ -15,15 +15,18 @@
 
 Launch modes:
   Terminal TUI:     python3 -m holofield.observatory --tui --steps 60 --delay 0.25
-  Browser Web UI:   python3 -m holofield.observatory --web --port 8765
+  Local Browser UI: python3 -m holofield.observatory --web --port 8765
+  Phone / WiFi LAN: python3 -m holofield.observatory --web --lan --port 8765
   PNG Snapshot:     python3 -m holofield.observatory --snapshot out.png --steps 48
 """
 
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -31,6 +34,30 @@ from pathlib import Path
 from typing import Dict, List
 
 from holofield.marmoset_world import DualMarmosetWorld
+
+
+def detect_lan_ip() -> str:
+    """Detect primary LAN IPv4 address dynamically without sending network packets."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("10.255.255.255", 1))
+        return str(sock.getsockname()[0])
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        sock.close()
+
+
+def is_private_client(ip_str: str) -> bool:
+    """Allow only loopback or RFC-1918 / private-network clients (blocks public internet)."""
+    raw = ip_str.strip()
+    if raw.startswith("::ffff:"):
+        raw = raw[7:]
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return False
+    return bool(addr.is_loopback or addr.is_private)
 
 
 class TelemetryBus:
@@ -174,82 +201,177 @@ _WEB_HTML = """<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
+<meta name="theme-color" content="#090d16"/>
 <title>Holofield Neural & Dialogue Observatory</title>
 <style>
-  :root { --bg:#090d16; --panel:#111827; --border:#1f2937; --text:#e5e7eb; --a:#34d399; --b:#e879f9; --bus:#38bdf8; --warn:#fbbf24; }
-  * { box-sizing:border-box; }
-  body { margin:0; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; background:var(--bg); color:var(--text); }
-  header { display:flex; align-items:center; justify-content:space-between; padding:10px 18px; background:#0d1322; border-bottom:1px solid var(--border); }
-  h1 { margin:0; font-size:15px; letter-spacing:0.06em; color:var(--bus); }
-  .controls button { margin-left:6px; padding:5px 11px; border-radius:6px; border:1px solid #334155; background:#1e293b; color:var(--text); cursor:pointer; font-family:inherit; font-size:12px; }
-  .controls button:hover { background:#334155; }
-  main { display:grid; grid-template-columns:1.2fr 0.9fr 1.2fr; gap:12px; padding:12px; }
-  .card { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:10px; }
-  .card h2 { margin:0 0 8px 0; font-size:12px; text-transform:uppercase; letter-spacing:0.08em; color:#94a3b8; display:flex; justify-content:space-between; }
-  canvas { width:100%; display:block; border-radius:8px; background:#070b13; }
+  :root { --bg:#090d16; --panel:#111827; --border:#1f2937; --text:#e5e7eb; --muted:#94a3b8; --a:#34d399; --b:#e879f9; --bus:#38bdf8; --warn:#fbbf24; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  body { margin:0; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; background:var(--bg); color:var(--text); padding-bottom:env(safe-area-inset-bottom); }
+  header { position:sticky; top:0; z-index:20; padding:10px 12px; background:rgba(13,19,34,0.96); backdrop-filter:blur(8px); border-bottom:1px solid var(--border); }
+  .hdr-top { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; }
+  h1 { margin:0; font-size:14px; letter-spacing:0.04em; color:var(--bus); line-height:1.3; }
+  .controls { display:flex; flex-wrap:wrap; gap:6px; }
+  .controls button { min-height:40px; padding:6px 12px; border-radius:999px; border:1px solid #334155; background:#1e293b; color:var(--text); cursor:pointer; font-family:inherit; font-size:12px; font-weight:600; }
+  .controls button:active { background:#334155; transform:scale(0.98); }
+  .controls button.active { border-color:var(--bus); color:var(--bus); background:#0c1d31; }
+  .tabs { display:none; gap:6px; margin-top:8px; }
+  .tabs button { flex:1; min-height:38px; border-radius:8px; border:1px solid #263248; background:#0f172a; color:var(--muted); font-family:inherit; font-size:12px; font-weight:600; cursor:pointer; }
+  .tabs button.active { background:#1e293b; color:#f8fafc; border-color:var(--bus); }
+  .grid { display:grid; grid-template-columns:1.15fr 0.95fr 1.15fr; gap:12px; padding:12px; }
+  .card { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:10px; min-width:0; }
+  .card h2 { margin:0 0 8px 0; font-size:11px; text-transform:uppercase; letter-spacing:0.07em; color:var(--muted); display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+  canvas { width:100%; height:auto; display:block; border-radius:8px; background:#070b13; }
   .bars { display:grid; grid-template-columns:repeat(3,1fr); gap:6px; margin-top:8px; font-size:11px; }
   .bar { background:#0b1220; border-radius:6px; padding:5px 7px; }
   .track { height:5px; background:#1f2937; border-radius:4px; margin-top:3px; overflow:hidden; }
   .fill { height:100%; border-radius:4px; transition:width 0.2s; }
-  .bottom { display:grid; grid-template-columns:1.6fr 1fr; gap:12px; padding:0 12px 12px 12px; }
-  .log { height:190px; overflow-y:auto; font-size:12px; line-height:1.55; padding:4px 6px; }
-  .msg { border-bottom:1px solid #182235; padding:2px 0; }
-  .tag { color:#64748b; font-size:10px; margin-left:6px; }
+  .bottom { display:grid; grid-template-columns:1.6fr 1fr; gap:12px; padding:0 12px 14px 12px; }
+  .chat-scroll { height:320px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; padding:4px 2px; -webkit-overflow-scrolling:touch; }
+  .bubble-row { display:flex; flex-direction:column; max-width:86%; }
+  .bubble-row.a { align-self:flex-start; }
+  .bubble-row.b { align-self:flex-end; }
+  .bubble { padding:8px 12px; border-radius:14px; font-size:14px; line-height:1.35; border:1px solid #263248; word-break:break-word; }
+  .bubble-row.a .bubble { background:rgba(52,211,153,0.12); border-color:rgba(52,211,153,0.45); border-bottom-left-radius:4px; }
+  .bubble-row.b .bubble { background:rgba(232,121,249,0.12); border-color:rgba(232,121,249,0.45); border-bottom-right-radius:4px; }
+  .bubble-meta { font-size:10px; color:var(--muted); margin-top:2px; padding:0 4px; }
+  .bubble-row.b .bubble-meta { text-align:right; }
+  .mini-btn { min-height:28px; padding:2px 9px; border-radius:999px; border:1px solid #334155; background:#0f172a; color:var(--muted); font-family:inherit; font-size:10px; cursor:pointer; }
+  .mini-btn.on { color:var(--a); border-color:rgba(52,211,153,0.5); }
+  .stats-list { max-height:280px; overflow-y:auto; font-size:12px; line-height:1.5; }
+  .stat-item { border-bottom:1px solid #182235; padding:6px 2px; }
+  @media (max-width: 900px) {
+    .tabs { display:flex; }
+    .grid, .bottom { grid-template-columns:1fr; padding:10px; gap:10px; }
+    .bottom { padding-top:0; }
+    .bubble { font-size:15px; }
+    .chat-scroll { height:52vh; min-height:260px; max-height:460px; }
+    body.tab-chat .panel-brain { display:none; }
+    body.tab-chat .panel-stats { display:none; }
+    body.tab-brains .panel-room { display:none; }
+    body.tab-brains .panel-chat { display:none; }
+    body.tab-all .panel-brain, body.tab-all .panel-room, body.tab-all .panel-chat, body.tab-all .panel-stats { display:block; }
+    .mobile-order-chat { order:1; }
+    .mobile-order-room { order:2; }
+    .mobile-order-brain-a { order:3; }
+    .mobile-order-brain-b { order:4; }
+    .mobile-order-stats { order:5; }
+  }
 </style>
 </head>
-<body>
+<body class="tab-chat">
 <header>
-  <h1>HOLOFIELD OBSERVATORY · <span id="meta">Loading...</span></h1>
-  <div class="controls">
-    <button onclick="act('toggle')" id="btnToggle">Pause</button>
-    <button onclick="act('step')">Step +1</button>
-    <button onclick="act('teach')">Teach D6 (hungry/thirsty)</button>
+  <div class="hdr-top">
+    <h1>HOLOFIELD OBSERVATORY<br/><span id="meta" style="color:#94a3b8;font-size:11px;font-weight:400;">Connecting...</span></h1>
+    <div class="controls">
+      <button onclick="act('toggle')" id="btnToggle">Pause</button>
+      <button onclick="act('step')">Step +1</button>
+      <button onclick="cycleSpeed()" id="btnSpeed">1x</button>
+      <button onclick="act('teach')">Teach D6</button>
+    </div>
   </div>
+  <nav class="tabs">
+    <button id="tabBtn-chat" class="active" onclick="setTab('chat')">Chat &amp; Room</button>
+    <button id="tabBtn-brains" onclick="setTab('brains')">Brains A &amp; B</button>
+    <button id="tabBtn-all" onclick="setTab('all')">All Panels</button>
+  </nav>
 </header>
-<main>
-  <section class="card">
+<div class="grid">
+  <section class="card panel-brain mobile-order-brain-a">
     <h2><span style="color:var(--a)">Marmoset-A · 12 Ganglia</span><span id="infoA"></span></h2>
     <canvas id="brainA" width="460" height="320"></canvas>
     <div class="bars" id="barsA"></div>
   </section>
-  <section class="card">
-    <h2><span>2D Room & Wave Bus</span><span id="waveInfo"></span></h2>
-    <canvas id="room" width="340" height="220"></canvas>
-    <canvas id="bus" width="340" height="96" style="margin-top:8px;"></canvas>
+  <section class="card panel-room mobile-order-room">
+    <h2><span>2D Room &amp; Wave Bus</span><span id="waveInfo"></span></h2>
+    <canvas id="room" width="360" height="240"></canvas>
+    <canvas id="bus" width="360" height="92" style="margin-top:8px;"></canvas>
   </section>
-  <section class="card">
+  <section class="card panel-brain mobile-order-brain-b">
     <h2><span style="color:var(--b)">Marmoset-B · 12 Ganglia</span><span id="infoB"></span></h2>
     <canvas id="brainB" width="460" height="320"></canvas>
     <div class="bars" id="barsB"></div>
   </section>
-</main>
-<section class="bottom">
-  <div class="card"><h2>SharedTextChannel · Plain UTF-8 Micro-English</h2><div class="log" id="log"></div></div>
-  <div class="card"><h2>Holon Growth, Myelin & Vigilance</h2><div class="log" id="stats"></div></div>
-</section>
+</div>
+<div class="bottom">
+  <section class="card panel-chat mobile-order-chat">
+    <h2>
+      <span>SharedTextChannel · Micro-English Chat</span>
+      <button id="btnAutoScroll" class="mini-btn on" onclick="toggleAutoScroll()">Auto-scroll: ON</button>
+    </h2>
+    <div class="chat-scroll" id="log"></div>
+  </section>
+  <section class="card panel-stats mobile-order-stats">
+    <h2><span>Holon Growth, Myelin &amp; Vigilance</span></h2>
+    <div class="stats-list" id="stats"></div>
+  </section>
+</div>
 <script>
+const SHORT = {
+  sensory_colliculus:'SC', trn_thalamic_gate:'TRN', basal_action_gate:'Basal/PAG',
+  interoceptive_drive:'Hypothal', cerebellar_predictor:'Cerebellum', ventral_what:'Ventral',
+  dorsal_where:'Dorsal', auditory_text_comprehension:'Text-Ear', vocal_text_production:'Text-Voice',
+  parietal_numeric_compute:'Parietal S7', granular_pfc_planner:'PFC (h3)', social_other_tracker:'Social'
+};
+const SPEEDS = [{label:'1x', val:'normal'}, {label:'3x', val:'fast'}, {label:'Slow', val:'slow'}];
+let speedIdx = 0;
 let paused = false;
-async function act(kind) {
-  await fetch('/api/control?cmd=' + kind, {method:'POST'});
-  if (kind === 'toggle') { paused = !paused; document.getElementById('btnToggle').textContent = paused ? 'Resume' : 'Pause'; }
+let autoScroll = true;
+let lastMsgKey = '';
+
+function setTab(name) {
+  document.body.className = 'tab-' + name;
+  ['chat','brains','all'].forEach(t => {
+    document.getElementById('tabBtn-' + t).classList.toggle('active', t === name);
+  });
+}
+function toggleAutoScroll() {
+  autoScroll = !autoScroll;
+  const b = document.getElementById('btnAutoScroll');
+  b.textContent = 'Auto-scroll: ' + (autoScroll ? 'ON' : 'OFF');
+  b.classList.toggle('on', autoScroll);
+}
+async function act(kind, val) {
+  const qs = val ? '&val=' + encodeURIComponent(val) : '';
+  await fetch('/api/control?cmd=' + kind + qs, {method:'POST'});
+  if (kind === 'toggle') {
+    paused = !paused;
+    document.getElementById('btnToggle').textContent = paused ? 'Resume' : 'Pause';
+  }
   poll();
 }
+function cycleSpeed() {
+  speedIdx = (speedIdx + 1) % SPEEDS.length;
+  const s = SPEEDS[speedIdx];
+  document.getElementById('btnSpeed').textContent = s.label;
+  act('speed', s.val);
+}
+function prepCanvas(id, baseW, baseH) {
+  const c = document.getElementById(id);
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  if (c.width !== Math.round(baseW * dpr) || c.height !== Math.round(baseH * dpr)) {
+    c.width = Math.round(baseW * dpr);
+    c.height = Math.round(baseH * dpr);
+  }
+  const ctx = c.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, baseW, baseH);
+  return {ctx, W: baseW, H: baseH};
+}
 function drawBrain(id, b, accent) {
-  const c = document.getElementById(id), ctx = c.getContext('2d'), W = c.width, H = c.height;
-  ctx.clearRect(0, 0, W, H);
+  const {ctx, W, H} = prepCanvas(id, 460, 320);
   if (!b || !b.ganglia) return;
   const gs = b.ganglia;
   const core = gs.filter(g => g.role_tier !== 'periphery');
-  // Draw myelinated edges between nodes and core
-  gs.forEach((g, i) => {
+  gs.forEach(g => {
     core.forEach(t => {
       if (t.name === g.name) return;
       ctx.beginPath();
       ctx.moveTo(g.x * W, g.y * H);
       ctx.lineTo(t.x * W, t.y * H);
       ctx.strokeStyle = accent;
-      ctx.globalAlpha = 0.08 + 0.35 * g.myelin;
-      ctx.lineWidth = 0.8 + 3.5 * g.myelin;
+      ctx.globalAlpha = 0.08 + 0.36 * g.myelin;
+      ctx.lineWidth = 0.8 + 3.4 * g.myelin;
       ctx.stroke();
     });
   });
@@ -268,9 +390,9 @@ function drawBrain(id, b, accent) {
     ctx.strokeStyle = g.cp_state === 'PNN_LOCKED' ? '#fbbf24' : '#cbd5e1';
     ctx.stroke();
     ctx.fillStyle = '#e2e8f0';
-    ctx.font = '10px monospace';
+    ctx.font = 'bold 11px monospace';
     ctx.textAlign = 'center';
-    ctx.fillText(g.name.replace(/_/g, ' ').slice(0, 14), x, y + r * 0.72 + 12);
+    ctx.fillText(SHORT[g.name] || g.name.slice(0, 10), x, y + r * 0.72 + 13);
     if (g.immature > 0) {
       ctx.fillStyle = '#fbbf24';
       ctx.fillText('+' + g.immature, x + r, y - r * 0.4);
@@ -278,8 +400,7 @@ function drawBrain(id, b, accent) {
   });
 }
 function drawRoom(frame) {
-  const c = document.getElementById('room'), ctx = c.getContext('2d'), W = c.width, H = c.height;
-  ctx.clearRect(0, 0, W, H);
+  const {ctx, W, H} = prepCanvas('room', 360, 240);
   const rw = frame.room.width, rh = frame.room.height;
   ctx.strokeStyle = '#1f2937';
   for (let x = 0; x <= rw; x++) { ctx.beginPath(); ctx.moveTo(x*W/rw,0); ctx.lineTo(x*W/rw,H); ctx.stroke(); }
@@ -288,36 +409,36 @@ function drawRoom(frame) {
   frame.room.objects.forEach(o => {
     const x = (o.pos[0]+0.5)*W/rw, y = (o.pos[1]+0.5)*H/rh;
     ctx.fillStyle = (o.kind==='door' && !o.locked) ? '#4ade80' : (col[o.kind]||'#eab308');
-    ctx.beginPath(); ctx.arc(x, y, 9, 0, Math.PI*2); ctx.fill();
-    ctx.fillStyle = '#e5e7eb'; ctx.font = '10px monospace'; ctx.textAlign='center';
-    ctx.fillText(o.name, x, y + 18);
+    ctx.beginPath(); ctx.arc(x, y, 10, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#e5e7eb'; ctx.font = 'bold 11px monospace'; ctx.textAlign='center';
+    ctx.fillText(o.name, x, y + 20);
   });
   [[frame.brain_a, '#34d399', 'A'], [frame.brain_b, '#e879f9', 'B']].forEach(([b, clr, lbl]) => {
     const x = b.position[0]*W/rw, y = b.position[1]*H/rh;
-    ctx.fillStyle = clr; ctx.beginPath(); ctx.arc(x, y, 12, 0, Math.PI*2); ctx.fill();
-    ctx.fillStyle = '#090d16'; ctx.font = 'bold 12px monospace'; ctx.textAlign='center'; ctx.fillText(lbl, x, y+4);
+    ctx.fillStyle = clr; ctx.beginPath(); ctx.arc(x, y, 13, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#090d16'; ctx.font = 'bold 13px monospace'; ctx.textAlign='center'; ctx.fillText(lbl, x, y+4.5);
     if (b.last_speech) {
-      ctx.fillStyle = '#0f172a'; ctx.strokeStyle = clr; ctx.lineWidth = 1;
-      const tw = Math.min(180, ctx.measureText(b.last_speech).width + 14);
-      const bx = Math.max(4, Math.min(W - tw - 4, x - tw/2)), by = Math.max(4, y - 34);
-      ctx.fillRect(bx, by, tw, 18); ctx.strokeRect(bx, by, tw, 18);
-      ctx.fillStyle = '#f8fafc'; ctx.font = '10px monospace'; ctx.fillText(b.last_speech, bx + tw/2, by + 12);
+      ctx.font = 'bold 11px monospace';
+      const tw = Math.min(200, ctx.measureText(b.last_speech).width + 14);
+      const bx = Math.max(4, Math.min(W - tw - 4, x - tw/2)), by = Math.max(4, y - 36);
+      ctx.fillStyle = '#0f172a'; ctx.strokeStyle = clr; ctx.lineWidth = 1.2;
+      ctx.fillRect(bx, by, tw, 20); ctx.strokeRect(bx, by, tw, 20);
+      ctx.fillStyle = '#f8fafc'; ctx.fillText(b.last_speech, bx + tw/2, by + 13.5);
     }
   });
 }
 function drawBus(frame) {
-  const c = document.getElementById('bus'), ctx = c.getContext('2d'), W = c.width, H = c.height;
-  ctx.clearRect(0, 0, W, H);
+  const {ctx, W, H} = prepCanvas('bus', 360, 92);
   const t = frame.step * 0.45, R = frame.brain_a.order_r || 0.6;
   ctx.strokeStyle = frame.brain_a.phase === 'ENCODE' ? '#38bdf8' : '#a78bfa';
-  ctx.lineWidth = 2; ctx.beginPath();
+  ctx.lineWidth = 2.2; ctx.beginPath();
   for (let x = 0; x < W; x++) {
-    const y = H/2 + Math.sin(x * 0.045 + t) * (16 + 20 * R) * Math.sin(x * 0.012);
+    const y = H/2 + Math.sin(x * 0.045 + t) * (15 + 18 * R) * Math.sin(x * 0.012);
     if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
   }
   ctx.stroke();
-  ctx.fillStyle = '#94a3b8'; ctx.font = '10px monospace';
-  ctx.fillText(`WaveBus M=1024 | Phase=${frame.brain_a.phase} | R_sync=${R.toFixed(2)}`, 10, 16);
+  ctx.fillStyle = '#94a3b8'; ctx.font = 'bold 11px monospace';
+  ctx.fillText(`WaveBus M=1024 | ${frame.brain_a.phase} | R_sync=${R.toFixed(2)}`, 10, 17);
 }
 function renderBars(id, b, accent) {
   const d = b.drives;
@@ -326,27 +447,46 @@ function renderBars(id, b, accent) {
     <div class="bar">Thirst ${d.thirst.toFixed(2)}<div class="track"><div class="fill" style="width:${d.thirst*100}%;background:#38bdf8"></div></div></div>
     <div class="bar">Adenosine ${d.adenosine.toFixed(2)}<div class="track"><div class="fill" style="width:${d.adenosine*100}%;background:${accent}"></div></div></div>`;
 }
+function escapeHtml(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
 async function poll() {
-  const r = await fetch('/api/state');
-  const frame = await r.json();
-  if (!frame || !frame.step) return;
-  document.getElementById('meta').textContent = `Step ${frame.step} · ${frame.stage} · ${frame.event} · Overlaps ${frame.overlap_count}`;
-  document.getElementById('infoA').textContent = `${frame.brain_a.sleep_mode} · DA ${frame.brain_a.da_rpe.toFixed(2)} · ~${Math.round(frame.brain_a.active_bytes/1024)} KiB`;
-  document.getElementById('infoB').textContent = `${frame.brain_b.sleep_mode} · DA ${frame.brain_b.da_rpe.toFixed(2)} · ~${Math.round(frame.brain_b.active_bytes/1024)} KiB`;
-  document.getElementById('waveInfo').textContent = frame.brain_a.phase;
-  drawBrain('brainA', frame.brain_a, '#34d399');
-  drawBrain('brainB', frame.brain_b, '#e879f9');
-  drawRoom(frame);
-  drawBus(frame);
-  renderBars('barsA', frame.brain_a, '#34d399');
-  renderBars('barsB', frame.brain_b, '#e879f9');
-  document.getElementById('log').innerHTML = frame.dialogue.slice().reverse().map(m =>
-    `<div class="msg"><span style="color:${m.speaker.includes('A')?'#34d399':'#e879f9'}">[${String(m.step).padStart(3,'0')}] ${m.speaker}:</span> <strong>${m.text}</strong><span class="tag">${m.src_tag} · vig=${m.vigilance}</span></div>`
-  ).join('');
-  document.getElementById('stats').innerHTML = [frame.brain_a, frame.brain_b].map(b => {
-    const hs = Object.entries(b.holons).map(([k,v]) => `${k}: ${v.channels}ch/${v.spawns}sp`).join(' · ');
-    return `<div class="msg"><strong>${b.name}</strong> · rel=${b.partner_reliability} · ${hs}</div>`;
-  }).join('');
+  try {
+    const r = await fetch('/api/state', {cache:'no-store'});
+    if (!r.ok) return;
+    const frame = await r.json();
+    if (!frame || !frame.step) return;
+    document.getElementById('meta').textContent = `Step ${frame.step} · ${frame.stage} · ${frame.event} · Overlaps ${frame.overlap_count}`;
+    document.getElementById('infoA').textContent = `${frame.brain_a.sleep_mode} · DA ${frame.brain_a.da_rpe.toFixed(2)} · ~${Math.round(frame.brain_a.active_bytes/1024)} KiB`;
+    document.getElementById('infoB').textContent = `${frame.brain_b.sleep_mode} · DA ${frame.brain_b.da_rpe.toFixed(2)} · ~${Math.round(frame.brain_b.active_bytes/1024)} KiB`;
+    document.getElementById('waveInfo').textContent = frame.brain_a.phase;
+    drawBrain('brainA', frame.brain_a, '#34d399');
+    drawBrain('brainB', frame.brain_b, '#e879f9');
+    drawRoom(frame);
+    drawBus(frame);
+    renderBars('barsA', frame.brain_a, '#34d399');
+    renderBars('barsB', frame.brain_b, '#e879f9');
+    const logEl = document.getElementById('log');
+    const dRows = frame.dialogue || [];
+    const newKey = dRows.length ? (dRows[dRows.length-1].step + ':' + dRows[dRows.length-1].text) : '';
+    if (newKey !== lastMsgKey) {
+      lastMsgKey = newKey;
+      logEl.innerHTML = dRows.map(m => {
+        const isA = m.speaker.includes('A');
+        const swap = m.deictic_swap && m.deictic_swap !== m.text ? ` · swap: "${escapeHtml(m.deictic_swap)}"` : '';
+        return `<div class="bubble-row ${isA ? 'a' : 'b'}">
+          <div class="bubble">${escapeHtml(m.text)}</div>
+          <div class="bubble-meta">[${String(m.step).padStart(3,'0')}] ${escapeHtml(m.speaker)} · vig=${m.vigilance}${swap}</div>
+        </div>`;
+      }).join('');
+      if (autoScroll) logEl.scrollTop = logEl.scrollHeight;
+    }
+    document.getElementById('stats').innerHTML = [frame.brain_a, frame.brain_b].map(b => {
+      const hs = Object.entries(b.holons).map(([k,v]) => `${k}: ${v.channels}ch/${v.spawns}sp`).join(' · ');
+      const meanM = (b.ganglia.reduce((acc, g) => acc + g.myelin, 0) / b.ganglia.length).toFixed(3);
+      return `<div class="stat-item"><strong>${escapeHtml(b.name)}</strong> (${b.sleep_mode}) · rel=${b.partner_reliability} · mean myelin=${meanM}<br/><span style="color:#94a3b8;font-size:11px;">${escapeHtml(hs)}</span></div>`;
+    }).join('');
+  } catch (e) {}
 }
 setInterval(poll, 450);
 poll();
@@ -364,10 +504,10 @@ def create_web_server(
     auto_step: bool = True,
     step_interval: float = 0.7,
 ):
-    """Create a zero-dependency localhost web Observatory HTTP server."""
+    """Create a zero-dependency web Observatory HTTP server with private-LAN guard."""
     world = DualMarmosetWorld(seed=seed)
     bus = TelemetryBus(jsonl_path=jsonl_path)
-    state_flag = {"paused": False}
+    state_flag = {"paused": False, "interval": float(step_interval)}
     bus.publish(world.step())
 
     stop_event = threading.Event()
@@ -376,7 +516,7 @@ def create_web_server(
         while not stop_event.is_set():
             if auto_step and not state_flag["paused"]:
                 bus.publish(world.step())
-            time.sleep(step_interval)
+            time.sleep(max(0.15, float(state_flag["interval"])))
 
     worker = threading.Thread(target=_loop, daemon=True)
     worker.start()
@@ -385,11 +525,26 @@ def create_web_server(
         def log_message(self, format: str, *args) -> None:  # noqa: A002
             return
 
+        def _check_private(self) -> bool:
+            client_ip = str(self.client_address[0])
+            if not is_private_client(client_ip):
+                body = b"403 Forbidden: private LAN or loopback access only\n"
+                self.send_response(403)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return False
+            return True
+
         def do_GET(self) -> None:  # noqa: N802
+            if not self._check_private():
+                return
             if self.path.startswith("/api/state"):
                 data = json.dumps(bus.latest()).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
@@ -397,11 +552,14 @@ def create_web_server(
             data = _WEB_HTML.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
 
         def do_POST(self) -> None:  # noqa: N802
+            if not self._check_private():
+                return
             if "cmd=toggle" in self.path:
                 state_flag["paused"] = not state_flag["paused"]
             elif "cmd=step" in self.path:
@@ -409,7 +567,16 @@ def create_web_server(
             elif "cmd=teach" in self.path:
                 world.teach_d6()
                 bus.publish(world.step())
-            body = json.dumps({"ok": True, "paused": state_flag["paused"]}).encode("utf-8")
+            elif "cmd=speed" in self.path:
+                if "val=fast" in self.path:
+                    state_flag["interval"] = 0.25
+                elif "val=slow" in self.path:
+                    state_flag["interval"] = 1.60
+                else:
+                    state_flag["interval"] = float(step_interval)
+            body = json.dumps(
+                {"ok": True, "paused": state_flag["paused"], "interval": state_flag["interval"]}
+            ).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -590,11 +757,14 @@ def render_snapshot_png(
 def main(argv: List[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Holofield Neural & Dialogue Observatory")
     parser.add_argument("--tui", action="store_true", help="Launch live Rich terminal dashboard")
-    parser.add_argument("--web", action="store_true", help="Launch localhost browser HTML5 Observatory")
+    parser.add_argument("--web", action="store_true", help="Launch browser HTML5 Observatory")
+    parser.add_argument("--lan", action="store_true", help="Serve --web on private LAN (0.0.0.0, RFC-1918/loopback only)")
+    parser.add_argument("--host", type=str, default="127.0.0.1", help="Bind host for --web (default 127.0.0.1)")
+    parser.add_argument("--interval", type=float, default=0.7, help="Seconds per simulation step in --web")
     parser.add_argument("--snapshot", type=str, default="", help="Render headless PNG snapshot to path")
     parser.add_argument("--steps", type=int, default=48, help="Simulation steps for --tui / --snapshot")
     parser.add_argument("--delay", type=float, default=0.20, help="Delay seconds per step in --tui")
-    parser.add_argument("--port", type=int, default=8765, help="Port for --web server on 127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765, help="Port for --web server")
     parser.add_argument("--jsonl", type=str, default="", help="Optional 0o600 JSONL telemetry output path")
     parser.add_argument("--seed", type=int, default=20261227, help="Base deterministic seed")
     args = parser.parse_args(argv)
@@ -605,8 +775,16 @@ def main(argv: List[str] | None = None) -> None:
         print(f"Saved Observatory PNG snapshot to {out}")
         return
     if args.web:
-        srv = create_web_server(host="127.0.0.1", port=args.port, seed=args.seed, jsonl_path=jsonl)
-        print(f"Holofield Observatory live at http://127.0.0.1:{args.port}/ (Ctrl+C to stop)")
+        bind_host = "0.0.0.0" if args.lan else args.host
+        srv = create_web_server(
+            host=bind_host,
+            port=args.port,
+            seed=args.seed,
+            jsonl_path=jsonl,
+            step_interval=args.interval,
+        )
+        display_ip = detect_lan_ip() if bind_host == "0.0.0.0" else bind_host
+        print(f"Holofield Observatory live at http://{display_ip}:{args.port}/ (private LAN/loopback only, Ctrl+C to stop)")
         try:
             srv.serve_forever()
         except KeyboardInterrupt:

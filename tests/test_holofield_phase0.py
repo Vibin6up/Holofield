@@ -73,7 +73,7 @@ from holofield.neuromodulation import (
     compute_vta_rpe,
     tashiro_rem_survival,
 )
-from holofield.observatory import create_web_server, render_snapshot_png
+from holofield.observatory import create_web_server, is_private_client, render_snapshot_png
 from holofield.sleep_controller import AstrocytePurinergicState, HomeostaticSleepController
 from holofield.spinor_math import (
     cayley_su2,
@@ -722,6 +722,14 @@ class TestHolofieldPhase0(unittest.TestCase):
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as resp:
                     html = resp.read().decode("utf-8")
                     self.assertIn("HOLOFIELD OBSERVATORY", html)
+                    self.assertIn('name="viewport"', html)
+                    self.assertIn("Chat &amp; Room", html)
+                req = urllib.request.Request(f"http://127.0.0.1:{port}/api/control?cmd=speed&val=fast", method="POST")
+                with urllib.request.urlopen(req, timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                self.assertTrue(is_private_client("127.0.0.1"))
+                self.assertTrue(is_private_client("192.168.1.50"))
+                self.assertFalse(is_private_client("8.8.8.8"))
             finally:
                 srv.stop_event.set()
                 srv.shutdown()

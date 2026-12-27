@@ -17,8 +17,9 @@ python3 -m unittest discover -s tests -v
 # 2. Live multi-pane Terminal TUI (Rich): firing ganglia, myelin bars, 2D room & dialogue
 python3 -m holofield.observatory --tui --steps 60 --delay 0.20
 
-# 3. Interactive localhost Browser Observatory (HTML5 Canvas + Pause/Step/Teach D6)
+# 3. Interactive Browser Observatory (localhost or mobile-friendly WiFi LAN)
 python3 -m holofield.observatory --web --port 8765
+python3 -m holofield.observatory --web --lan --port 8765   # open http://<YOUR_LAN_IP>:8765/ on phone
 
 # 4. Headless high-resolution PNG snapshot + 0o600 JSONL telemetry
 python3 -m holofield.observatory --snapshot observatory.png --steps 48 --jsonl run.jsonl
