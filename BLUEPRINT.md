@@ -1,6 +1,6 @@
-# Holofield — Architectural Review & v1.1 Engineering Blueprint
+# Holofield — Architectural Review & v1.2 Engineering Blueprint
 
-**Status:** Pre-Implementation Architectural Specification (`v1.1`, December 27, 2026)  
+**Status:** Complete Pre-Implementation Design Suite (`v1.2`, December 27, 2026)  
 **Ecosystem:** [`Vibin6up/LocalRSI`](https://github.com/Vibin6up/LocalRSI) · Upstream Foundations: [`Vibin6up/Solis`](https://github.com/Vibin6up/Solis) (`v1.0.1`, Apache-2.0) & [`Vibin6up/Helion`](https://github.com/Vibin6up/Helion) (`SM_86`, Apache-2.0)  
 **License:** Apache License, Version 2.0 (`Copyright 2026 Vibin6up`)
 
@@ -107,6 +107,9 @@ Therefore, keeping $M$ "tiny" (e.g., $M = 16$–$32$) collapses routing whenever
 | **Cisek** (2019), *Phylogenetic Refinement* (*Atten. Percept. Psychophys.* 81, 2265–2287) | Vertebrate brains evolve by wrapping newer outer predictive/associative loops around frozen working inner loops. | Blueprint for `Holofield`'s 4-layer cumulative mammalian ring build (`Layer 0 -> Layer 1 -> Layer 2 -> Layer 3`). |
 | **Takahashi, Fenk, & Ghazanfar** (2013 *Curr. Biol.*; 2015 *Science*); **Eliades & Wang** (*Nature* 2008) | Marmoset coupled-oscillator antiphonal vocal turn-taking and vocal-to-auditory corollary discharge monitoring. | Direct model for Layer 2 antiphase turn-taking and self-comprehension gating before text emission. |
 | **Omer et al.** (*Science* 2018); **Lazaridou et al.** (ICLR 2017); **Lee et al.** (EMNLP 2019) | Hippocampal social place cells tracking other agents; visual/perceptual grounding to prevent emergent language drift. | Basis for `social_other_tracker` and protected `AlphaEdit` English lexical anchors (`0.0` cipher drift). |
+| **Theodoni et al.** (2022); **Watakabe et al.** (2023); **Murray et al.** (2014); **Chaudhuri et al.** (2015); **Mendoza-Halliday et al.** (2024) | Marmoset bow-tie rich-club connectome, focal+diffuse PFC modes, `~6.5x` spine-driven timescale hierarchy, and ubiquitous `SLN` gamma/alpha-beta motif. | Grounded in `holofield/connectome.py` (`docs/MARMOSET_CONNECTOME_SPEC.md`). |
+| **Hage & Nieder** (2016); **Eliades & Tsunada** (2018); **Oren et al.** (*Science* 2024); **Takahashi et al.** (2017); **Tomasello** (2003); **Yu & Smith** (2007); **Markman & Wachtel** (1988); **Loveland** (1984); **Chouinard** (2007) | Dual `PVMN+VAMN` PAG vocal gate, active corollary error control, receiver vocal labels, contingent twin feedback, fast mapping, deictic reversal, and IRM queries. | Grounded in `D0 -> D6` developmental curriculum (`docs/DEVELOPMENTAL_LANGUAGE_CURRICULUM.md`). |
+| **Hensch** (2005); **Kubik et al.** (Dec 2026 `arXiv:2612.36985`); **Aimone et al.** (2011); **Pajevic et al.** (*eLife* 2023 `OMP-1`); **Evci et al.** (2020/2022); **Wu et al.** (2019/2020); **Lasby et al.** (2024); **Raghunathan et al.** (Apr 2026 `arXiv:2604.27031`); **Kong & Sutton** (Aug 2026 `arXiv:2608.01475`) | Hierarchical critical-period order, immature neurogenesis excitability, `OMP-1` myelin delay sync, Dual `GradMax`, `Firefly` splitting, `SRigL` REM pruning, and `NORACL` dual-signal growth. | Grounded in lifetime morphogenesis (`docs/NEURAL_GROWTH_AND_MORPHOGENESIS.md`). |
 
 ### 2.4 Continual Nullspace Memory, Sleep Consolidation & Verification
 
@@ -246,20 +249,39 @@ Each outer ring wraps and reuses verified inner rings without rewriting core mat
 | **Layer 2** | `CommunicatingMarmoset` (`+5` $\to$ `12` ganglia) | `auditory_text_comprehension` (`su2`, Wernicke/Belt homolog), `vocal_text_production` (`su2`, Broca/vPFC + antiphase turn-taking oscillator), `social_other_tracker` (`su2` + `Rank2CayleyContextSpinor` partner belief state), `granular_pfc_planner` (`h3` Poincaré goal tree), `parietal_numeric_compute` (`sd`, `D=8` $S^7$) | `LexicalSemanticHolon` (protected English lexical nullspace anchors) | `~560 KiB` / brain (`~1.12 MiB` / pair) | **2 independent brains** solving asymmetric lock-and-lever puzzles over plain UTF-8 Micro-English |
 | **Layer 3** | `CorticalColumnScaling` | Horizontal cortical `Holosphere` & domain-specialized column spawning across SMs | Scaled `MoRAM` L2/cold `Holon` bank + optional *Plato's Key* Procrustes LLM taps | Configurable | Multi-domain continual learning & `LocalRSI` household integration |
 
-**Grounded Human-Readable Text Architecture (`Compositional Micro-English`):**
-Without physical vocal cords or ears—and to ensure humans can directly read what the agents say while guaranteeing the agents themselves understand every utterance—Layer 2 communicates exclusively through five coupled mechanisms:
+**Marmoset Connectome Physics (Full Spec: [`docs/MARMOSET_CONNECTOME_SPEC.md`](docs/MARMOSET_CONNECTOME_SPEC.md)):**
+Every ganglion carries explicit `hierarchy_h in [0.0, 1.0]` and `role_tier in {"subcortical_gate", "periphery", "rich_club_core"}` metadata derived from the Marmoset Brain Connectivity Atlas and Brain/MINDS 2.0, enforcing four laws: (1) **Bow-Tie core-periphery coupling** (focal Haar-calibrated periphery writes; diffuse Rich-Club `Rank2CayleyContextSpinor` gain; zero dense $O(G^2)$ periphery shortcuts), (2) **`Murray–Chaudhuri` intrinsic timescale & spine-count law** ($\gamma_g = \gamma_{\max}(\gamma_{\min}/\gamma_{\max})^{h_g}$, `~6.5x` span; $\|\mathbf{J}_g\|_{\text{op}} = J_0(1 + \eta_{\text{spine}} h_g)$), (3) **Spectrolaminar (`SLN`) wave asymmetry** ($\mathrm{SLN}_{A \to B} = \sigma(\kappa(h_B - h_A))$, Phase I `L2/3` feedforward gamma from `N_content` vs. Phase II `L5/6` feedback alpha/beta from `N_status`), and (4) **Dual-pathway `PVMN + VAMN` `PAG` vocal gate** plus **1-step active pre-vocal corollary baseline suppression (`0.25x`) and error-gain correction** ($\Delta \mathbf{e}_{\text{self}}$).
+
+**Grounded Human-Readable Text Architecture (`32`-Word Seed Lexicon & `D0 -> D6` Curriculum; Full Spec: [`docs/DEVELOPMENTAL_LANGUAGE_CURRICULUM.md`](docs/DEVELOPMENTAL_LANGUAGE_CURRICULUM.md)):**
+Without physical vocal cords or ears—and to ensure humans can directly read what the agents say while guaranteeing the agents themselves understand every utterance—Layer 2 communicates exclusively through five coupled mechanisms using a **locked `32`-word `uint32` warp-aligned seed lexicon** (`slots 0..31`, `SNR > 26` on `M = 1024` unitary wave bus):
+- *Perception & Actions (`9`):* `see`, `have`, `need`, `go`, `give`, `press`, `danger`, `?`, `where`
+- *Objects & Agents (`6`):* `food`, `drink`, `key`, `door`, `you`, `me`
+- *States & Colors (`5`):* `red`, `blue`, `open`, `locked`, `tired`
+- *Space & Deixis (`6`):* `north`, `south`, `east`, `west`, `here`, `there`
+- *Time, Sequence & Turn (`6`):* `wait`, `now`, `then`, `done`, `yes`, `no`
+
+`interoceptive_drive` tracks **three distinct physiological meters** (**Hunger**, **Thirst**, and **Sleep Pressure $P_{\text{sleep}}$**), enabling reciprocal `food` $\leftrightarrow$ `drink` barter and `"me tired"` $\to$ `"you wait"` sleep handoffs while reserving **`hungry := need food`** and **`thirsty := need drink`** for **Stage `D6`** post-seed live human-taught `AutoMitosis` expansion (`0.0` drift on all 32 base anchors). Learning progresses through seven cumulative stages: **`D0`** (autonomic cries, `\Delta t in [1,3]` contingency + yoked control, TRN overlap suppression) $\to$ **`D1`** (triadic joint attention & cross-situational 1-word holophrases) $\to$ **`D2`** (1–3 shot mutual-exclusivity fast mapping & 2-word pivots) $\to$ **`D3`** (Verb-Island schemas & occluded `RNS-FHRR` compass barter) $\to$ **`D4`** (deictic `me`/`you`, `here`/`there` holonomy involution $Q_{AB}$, `0.0%` reversal) $\to$ **`D5`** (epistemic `?`/`where` queries, `then`/`done` sequence rotors, repair, & `HumanTranscriptJudge`) $\to$ **`D6`** (live taught `hungry`/`thirsty`).
 
 1. **Text-Ear & Text-Voice Transducers Over `SharedTextChannel`:**
    Inter-agent messages pass **100% as plain UTF-8 readable English strings** (zero hidden-tensor telepathy, zero shared weights). The codec binds grounded English tokens into non-commutative $\mathrm{SU}(2)^{M/2}$ GHRR thematic roles:
    $$\mathbf{U}_{\text{utt}} = \bigoplus_{r \in \{\text{WHO, ACT, OBJ, ATTR, WHERE, EPIST}\}} \mathbf{U}_{\text{role}, r}\, \mathbf{U}_{\text{filler}, r} \in \mathrm{SU}(2)^{M/2}.$$
 2. **Protected Nullspace Lexical Anchors (`0.0` Cipher Drift):**
-   During Stage 2A (*Grounded Nursery*), core English words (~128–512 tokens covering objects, colors/shapes, spatial relations, actions, numbers, and epistemic markers `?`, `!`, `unknown`) are bound to perceptual/action invariants and locked as **protected `AlphaEdit` anchors** $\mathbf{K}_{\text{lex}}$ in `LexicalSemanticHolon`. All subsequent peer-to-peer dialogue learning projects strictly onto $\mathrm{null}(\mathbf{K}_{\text{lex}} \mathbf{K}_{\text{lex}}^\top)$, mathematically preventing emergent cryptic cipher drift (`word_meaning_drift == 0.0`). Any new compound concept minted via `AutoMitosis` during NREM/REM must bind to a human-readable compositional Micro-English gloss.
-3. **Corollary-Discharge Self-Comprehension Gate (Eliades & Wang 2008):**
-   Before transmitting any sentence onto `SharedTextChannel`, `vocal_text_production` routes a corollary copy directly into the speaker's *own* `auditory_text_comprehension` ganglion and Resonator unbinder. Emission is blocked unless round-trip semantic reconstruction cosine meets $\ge \tau_{\text{self}}$—requiring the speaker to understand its own utterance before speaking.
+   As each stage `D0–D5` stabilizes, its core English words are bound to perceptual/action invariants and locked as **protected `AlphaEdit` anchors** $\mathbf{K}_{\text{lex}}$ in `LexicalSemanticHolon`. All subsequent peer-to-peer dialogue learning projects strictly onto $\mathrm{null}(\mathbf{K}_{\text{lex}} \mathbf{K}_{\text{lex}}^\top)$, mathematically preventing emergent cryptic cipher drift (`word_meaning_drift == 0.0`). Any new compound concept minted via `AutoMitosis` during NREM/REM (including Stage `D6` `hungry`/`thirsty`) must bind to a human-readable compositional Micro-English gloss.
+3. **Corollary-Discharge Self-Comprehension Gate (Eliades & Wang 2008; Eliades & Tsunada 2018):**
+   Before transmitting any sentence onto `SharedTextChannel`, `vocal_text_production` routes a corollary copy directly into the speaker's *own* `auditory_text_comprehension` ganglion (`0.25x` baseline suppression + 1-step error-gain Cayley correction) and Resonator unbinder. Emission is blocked unless round-trip semantic reconstruction cosine meets $\ge \tau_{\text{self}}$—requiring the speaker to understand its own utterance before speaking.
 4. **Coupled Antiphase Turn-Taking Oscillator (Takahashi et al. 2013):**
    Each brain's conversational phase $\psi_{\text{turn}}(t)$ couples weakly in antiphase to partner transmissions on `SharedTextChannel`. Incoming text triggers TRN motor suppression on `vocal_text_production` (preventing simultaneous crosstalk), while `social_other_tracker` computes an epistemic delta ($\Delta_{\text{partner}}$) so an agent speaks primarily when holding information its partner lacks.
 5. **Independent `HumanTranscriptJudge` Oracle:**
    Evaluates cooperative task logs using **only** the plain-English transcript and external world state (zero access to internal spinor or `Holon` tensors). Ungrammatical, ungrounded, or ciphered exchanges are rejected by the commit gate with exact `0.0` live weight drift.
+
+### 3.6 Lifetime Neural Growth, Myelination & Bounded Morphogenesis (`holofield/growth.py`)
+
+Full specification in [`docs/NEURAL_GROWTH_AND_MORPHOGENESIS.md`](docs/NEURAL_GROWTH_AND_MORPHOGENESIS.md). Four compute-frugal mechanisms simulate biological maturation over time while keeping `Holosphere` sizes fixed (`32–48 KiB`), `HolographicWaveBus` at `~8.1 KiB`, and active L2 memory capped at `<= 4.25 MiB`:
+
+1. **Hierarchical Critical-Period Cascading & `PNN` Closure (`Hensch 2005`; `Kubik et al. Dec 2026 arXiv:2612.36985`):** Per-ganglion `(maturity, cp_state in {"PRE", "OPEN", "PNN_LOCKED"})` progresses `Layer 0 -> Layer 1 -> Layer 2 -> Layer 3`, ramping $PV^+$ inhibition ($\gamma_g, \beta_h$) then locking stabilized *Plato's Key* Procrustes tap charts into protected `Holon` anchors (`0.0` inner-ring regression).
+2. **Fixed-Envelope Zero-Shock Spinor Morphogenesis, Dual `GradMax` & `SRigL` Spine Triage:** Pre-allocates $N_{\max} = N_{\text{mature}} + N_{\text{immature}} + N_{\text{dormant}}$ `float4` slots. Because unit spinors satisfy $\|q_i\|_2 \equiv 1 \neq 0$, primal `GradMax` (`W_in = 0`) breaks Step-0 invariance; **`Holofield` mandates Dual `GradMax`** ($\mathbf{W}_{\text{out}}^{\text{new}} \equiv \mathbf{0} \implies$ exact `0.0` Step-0 diff, $\mathbf{W}_{\text{in}}^{\text{new}} = \frac{c}{\sqrt{k}}\mathbf{V}_{:k}^\top$) plus $\mathfrak{su}(2)$ Splitting Matrix ($\lambda_{\min}(\mathbf{S}_{i^*}) < -\tau_{\text{split}}$) symmetric rotor splits, immature hyper-excitability (`Aimone et al. 2011`), and constant-fan-in `SRigL` REM spine pruning/recycling (`Li et al. 2017`; `Lasby et al. 2024`; `Kong & Sutton 2026`).
+3. **`< 256 B` Activity-Dependent Wave-Bus Myelination (`OMP-1`, `Pajevic et al. eLife 2023`):** One scalar myelin thickness $M_g \in [0, 1]$ per tract tunes conduction delay $\tau_g(M_g)$ via an in-register zero-SFU $\mathrm{SU}(2)$ Cayley rotor $\operatorname{cay}_{\mathrm{SU}(2)}(-\frac{1}{2}\omega_m \tau_g(M_g)\mathbf{e}_3)$, updated locally by TRN-coalition phase-lag sync (zero BPTT).
+4. **Dual-Signal `NORACL` `Holon` `AutoMitosis` (`IMMATURE_NURSERY -> MATURE_ANCHOR`):** Spawns post-SHY *only* when both plasticity rank saturation ($\ge 0.50$) and conformal `SurpriseGate` residual saturation fire (`arXiv:2604.27031`). New nursery channels start with $\Delta\mathbf{W}_{\text{out}}^{(0)} = \mathbf{0}$ and joint-nullspace Dual `GradMax` basis, undergo bimodal 4-gate REM triage (oblique `forget_episode()` pruning vs. anchor promotion), and spill cold mature channels cleanly past the `256 × 16 KiB` (`4.00 MiB`) `MoRAM` L2 LRU ceiling.
 
 ---
 
@@ -273,25 +295,30 @@ Holofield/
 ├── NOTICE                           # Attribution & clean-room citations (exists)
 ├── MISSION.md                       # LocalRSI-aligned founding mission (exists)
 ├── README.md                        # Repo overview & status (exists)
-├── BLUEPRINT.md                     # This v1.1 specification (exists)
+├── BLUEPRINT.md                     # This v1.2 specification (exists)
+├── docs/
+│   ├── MARMOSET_CONNECTOME_SPEC.md          # Callithrix atlas metadata, timescale, SLN, & PAG vocal specs (exists)
+│   ├── DEVELOPMENTAL_LANGUAGE_CURRICULUM.md # Locked 32-word seed lexicon & D0-D6 developmental curriculum (exists)
+│   └── NEURAL_GROWTH_AND_MORPHOGENESIS.md   # Critical periods, Dual GradMax, SRigL, OMP-1 myelin & NORACL (exists)
 ├── pyproject.toml                   # Phase 0: optional Solis/Helion extras
 ├── holofield/
 │   ├── __init__.py                  # Public exports
 │   ├── spinor_math.py               # Zero-SFU SU(2) Cayley, Hopf, van Oosterom–Strackee, O(D) Mobius & H^3 ops
 │   ├── frame_readout.py             # O(N_c) EquivariantFrameReadout & relative holonomy Q_AB
 │   ├── holosphere.py                # Holosphere (omega/gamma/lambda_anc, content/status split, GenericLyapunovHalter)
-│   ├── wave_bus.py                  # RNS-FHRR clock, SU(2)^(M/2) GHRR field, DIWD, biphasic TRN + Haar gate
+│   ├── wave_bus.py                  # RNS-FHRR clock, SU(2)^(M/2) GHRR field, DIWD, biphasic TRN + Haar + OMP-1 myelin
 │   ├── holon.py                     # Procrustes taps, Rank2Cayley, GDN-2/WY, joint nullspace, SHY, MoRAM
+│   ├── growth.py                    # Critical periods/PNN, Dual GradMax, su(2) splitting, SRigL, NORACL AutoMitosis
 │   ├── verify.py                    # SurpriseGate, ACI calibrator, 10-mutant oracle tester, AnchorEvidenceGate
 │   ├── sleep_controller.py          # Wake / NREM-SHY / Resonator-REM controller + 0600 receipts
 │   ├── connectome.py                # Declarative ConnectomeSpec: Layer 0 SubcorticalCore -> Layer 1 -> Layer 2 Marmoset
-│   ├── grounded_language.py         # Compositional Micro-English GHRR codec, corollary gate, lexicon nullspace & Judge
+│   ├── grounded_language.py         # 32-word Micro-English GHRR codec, corollary gate, D0-D6 curriculum & Judge
 │   └── marmoset_world.py            # Phase 1: 2D occluded room & asymmetric 2-agent lock-and-lever environment
 ├── lean/HolofieldInvariants/        # Phase 2: Lean v4.14 proofs (SU(2) Cayley norm, joint nullspace, RNS period)
 ├── benchmarks/
 │   └── bench_mammalian_layers_and_nnt.py  # Layer 0-2 benchmarks + NNT length-gen (parity/addition/sorting) + controls
 └── tests/
-    └── test_holofield_phase0.py     # 13 deterministic proof & falsification tests (tempfile.TemporaryDirectory)
+    └── test_holofield_phase0.py     # 15 deterministic proof & falsification tests (tempfile.TemporaryDirectory)
 ```
 
 ### 4.2 Hardware Cache & Memory Budget
@@ -306,13 +333,18 @@ Holofield/
 | **Dual Layer 2 Marmoset Pair (Core + Active)** | **`~1.12 MiB`** (`~560 KiB` / brain) | **`~1.12 MiB`** | Fits 2+ independent brains inside L2 cache |
 | **Cold `Holon` Archive + `0600` Receipts** | Host RAM / NVMe / VRAM spill | Host RAM / NVMe (`+0` GPU VRAM in CPU mode) | Cold Storage |
 
+### 4.3 CPU-First Low-RAM Development Mode vs. `SM_86` GPU Deployment Profile
+
+- **CPU-First Build & Verification Mode (Host GPUs Busy / Low RAM):** Run all Phase 0 unit proofs (`15/15` tests) and early Phase 1 dual-Marmoset (`~1.12 MiB` active core) `D0–D6` curriculum tests strictly on CPU with `CUDA_VISIBLE_DEVICES=""`, `torch.set_num_threads(2)`, and `RLIMIT_AS <= 512 MiB` (`< 256 MiB` steady RSS, **`+0.00 MiB` GPU VRAM**).
+- **GPU Deployment Mode (RTX 3090 `SM_86` @ 275 W Once Free):** Reserve the GPU for massively batched virtual-world rollouts (`B = 1,024–16,384`), Phase 2 fused `float4` zero-SFU `SU(2)` persistent CUDA kernels (`cp.async` wave-bus staging + `ncu` zero-spill audit), and low-joule live household serving.
+
 ---
 
 ## Part V — Phased Roadmap & Pre-Registered Falsification Gates
 
 ### Phase Overview
 
-- **Phase 0 (Pure Math, Layer 0 Core & Language Foundation — CPU / `float64` + PyTorch):** Clean-room implementation of `holofield/*.py`, declarative `ConnectomeSpec`, Layer 0 `SubcorticalCore`, `grounded_language.py` codec/corollary-loop/nullspace-lexicon foundation, and `13/13` deterministic proof & falsification tests (`tests/test_holofield_phase0.py`) plus `bench_mammalian_layers_and_nnt.py --quick`.
+- **Phase 0 (Pure Math, Layer 0 Core, Growth & Language Foundation — CPU / `float64` + PyTorch):** Clean-room implementation of `holofield/*.py`, declarative `ConnectomeSpec`, Layer 0 `SubcorticalCore`, `growth.py`, `grounded_language.py` 32-word codec/corollary-loop/nullspace-lexicon foundation, and **`15/15`** deterministic proof & falsification tests (`tests/test_holofield_phase0.py`) plus `bench_mammalian_layers_and_nnt.py --quick`.
 - **Phase 1 (Layer 1 Embodied Room & Layer 2 Communicating Marmosets — RTX 3090 + `6–8 GB` Profile):** Wire read-only `Solis` `v1.0.1` adapter and real modality encoders (fixing `n037`-style key alignment); validate Layer 1 (`EmbodiedMammal` in a 2D occluded foraging/detour room) and Layer 2 (2 independent `CommunicatingMarmoset` brains solving asymmetric lock-and-lever puzzles over plain UTF-8 Micro-English); run blind-router vs. oracle-tap attribution across `su2` / `s2` / `sd` / `h3` against parameter- and FLOP-matched baselines.
 - **Phase 2 (Fused `SM_86` CUDA Kernels & Lean 4.14 Proofs):** Add `float4` zero-SFU `SU(2)` Cayley persistent kernel + `cp.async` wave-bus staging with `ncu` bank-conflict/DRAM-floor audit (`0` spills) and `lean/HolofieldInvariants/` (`SU(2)` norm preservation, joint-nullspace invariance, RNS clock collision freedom, `SPEC_LOCK.json` anti-vacuity).
 - **Phase 3 (Layer 3 Cortical Column Scaling & Household Deployment):** Scale cortical `Holospheres` + `MoRAM` `Holons` horizontally, integrate with `LocalRSI` / `solisd` sidecar socket, full `0600` ownership CLI (`inspect`, `correct`, `forget`, `rollback`), and multi-seed wattage/joules-per-verified-task benchmarks.
@@ -334,6 +366,8 @@ Holofield/
 | **`test_11`** | **Upstream Read-Only Boundary & `MoRAM` Ceiling** | Active L2 working set verified `<= 4.25 MiB`; zero modifications to `Solis`/`Helion`/`LocalRSI` repos; zero systemd timers added. | Block push |
 | **`test_12`** | **Repo Hygiene, Privacy & Citation Audit** | `0` personal-leak grep hits; Apache-2.0 license header verified; all required clean-room citations present in `NOTICE`, `README.md`, and module docstrings. | Block push |
 | **`test_13`** | **Grounded Micro-English Corollary, Turn-Taking & Zero-Cipher-Drift** | (a) GHRR thematic role-filler $\leftrightarrow$ plain UTF-8 Micro-English corollary round-trip self-comprehension `top1 == 1.0`; (b) antiphase turn-taking produces `0` overlapping transmissions; (c) protected English lexical anchor drift `== 0.0` after peer-to-peer dialogue updates; (d) `HumanTranscriptJudge` passes valid grounded transcripts and rejects `100%` of planted cipher-drift mutants. | Block commit |
+| **`test_14`** | **Zero-Shock Dual `GradMax`, Critical-Period `PNN` Lock & `OMP-1` Myelination** | (a) Dual `GradMax` spinor & `Holon` nursery birth produces exact `0.0` Step-0 output diff on unit-norm $S^3 / S^{D-1}$ while maximizing step-1 gradient norm; (b) `PNN_LOCKED` Layer 0 ganglia suffer `0.0` drift during Layer 1/2 plasticity; (c) `OMP-1` myelination reduces cross-ganglion phase lag and boosts constructive SNR without BPTT; (d) `SRigL` + REM pruning keeps `Holosphere` byte size strictly constant. | Block commit |
+| **`test_15`** | **Developmental Curriculum (`D0–D6`): Contingency, Fast Mapping, Deixis & Live Word Teaching** | (a) Contingent `\Delta t in [1,3]` feedback beats yoked non-contingent control (`D0`); (b) 1–3 shot mutual-exclusivity fast mapping generalizes zero-shot to held-out attribute-object pairs (`D2`); (c) speech-role holonomy involution achieves `0.0%` `me`/`you` and `here`/`there` reversal errors (`D4`); (d) live `D6` teaching of `"hungry := need food"` and `"thirsty := need drink"` consolidates via `AutoMitosis` with **`0.0` drift** on all 32 base anchors. | Block commit |
 
 ### Non-Negotiable Operational Rules
 1. Work strictly inside `Holofield`; never modify `Solis`, `Helion`, `LocalRSI`, live services, GPU power caps, or system drivers.
