@@ -209,6 +209,49 @@ class TestHolofieldPhase2A(unittest.TestCase):
         self.assertLessEqual(float(sq.max().item()), 0.995 + 1e-6)
         self.assertLessEqual(float((hip.read("ventral_what", k_vw) - v_vw).abs().max().item()), 1e-12)
 
+    def test_p2a_07_human_chat_and_custom_word_teach(self) -> None:
+        w = DualMarmosetWorld(seed=707, mode="autonomous")
+        r_chat = w.human_say("blue door locked", target="A")
+        self.assertTrue(r_chat["ok"])
+        self.assertEqual(r_chat["mode"], "CHAT")
+        self.assertEqual(w.agent_a.belief.known_door_color, "blue")
+        self.assertTrue(any(m["speaker"] == "Human" and m["text"] == "blue door locked" for m in w.dialogue_log))
+        self.assertTrue(w.brain_a.evidence_ledger.verify_chain()[0])
+        self.assertTrue(any(rec.source_tag == "HUMAN_TEACHER" for rec in w.brain_a.evidence_ledger.records))
+
+        r_teach = w.human_say("water := blue drink")
+        self.assertTrue(r_teach["ok"])
+        self.assertEqual(r_teach["mode"], "TEACH")
+        self.assertEqual(r_teach["base_drift"], 0.0)
+        self.assertIn("water", w.judge.allowed_vocab)
+        self.assertEqual(w.lex_a.max_base_drift(), 0.0)
+        self.assertEqual(w.lex_b.max_base_drift(), 0.0)
+
+        # Live HTTP POST /api/chat round-trip on ephemeral Web Observatory
+        srv = create_web_server(host="127.0.0.1", port=0, auto_step=False)
+        try:
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            payload = json.dumps({"text": "red key", "target": "B"}).encode("utf-8")
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/chat",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+                out = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(out["ok"])
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=3) as resp:
+                st = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(any(m["speaker"] == "Human" and m["text"] == "red key" for m in st["dialogue"]))
+        finally:
+            srv.stop_event.set()
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

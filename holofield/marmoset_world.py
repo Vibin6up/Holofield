@@ -138,6 +138,7 @@ class DualMarmosetWorld:
         self.checkpoint_count: int = 0
         self._last_revision_entry_a: int | None = None
         self._last_revision_entry_b: int | None = None
+        self.custom_aliases: Dict[str, str] = {}
         self.checkpoint_dir: Path | None = Path(checkpoint_dir) if checkpoint_dir is not None else None
 
         self.agent_a.init_hippocampal_anchors()
@@ -258,6 +259,7 @@ class DualMarmosetWorld:
         self.step_num = 0
         self.stage = "D0"
         self.taught_d6 = False
+        self.custom_aliases.clear()
         self.dialogue_log.clear()
         self.milestones.clear()
         self._pending_feedback.clear()
@@ -304,6 +306,104 @@ class DualMarmosetWorld:
         self.stage = "D6"
         self.milestones.append({"step": self.step_num, "text": "HUMAN TAUGHT D6: hungry := need food · thirsty := need drink"})
         return {"agent_a": [ra1, ra2], "agent_b": [rb1, rb2]}
+
+    def human_say(self, text: str, target: Literal["both", "A", "B"] = "both") -> Dict[str, object]:
+        """Accept plain UTF-8 Micro-English or custom alias teaching ('word := seed1 [seed2]') from human."""
+        clean = " ".join(str(text).strip().split())[:120]
+        if not clean:
+            return {"ok": False, "reason": "EMPTY"}
+        tgt: Literal["both", "A", "B"] = target if target in ("both", "A", "B") else "both"
+
+        # Branch A: custom alias teaching (e.g. "water := blue drink")
+        if ":=" in clean:
+            lhs, rhs = clean.split(":=", 1)
+            new_word = lhs.strip().lower()
+            parts = [p for p in rhs.strip().lower().split() if p in self.lex_a.word_keys]
+            if not new_word.isalpha() or not (1 <= len(parts) <= 2):
+                return {"ok": False, "reason": "USE_FORMAT: word := seed1 [seed2]"}
+            self.codec.register_alias(new_word, tuple(parts))
+            ra = self.lex_a.teach_d6_alias(new_word, parts[0], parts[-1])
+            rb = self.lex_b.teach_d6_alias(new_word, parts[0], parts[-1])
+            self.judge.allowed_vocab.add(new_word)
+            defn = " ".join(parts)
+            self.custom_aliases[new_word] = defn
+            self.channel.send(self.step_num, "Human", clean, provenance="Human", src_tag="HUMAN_TEACHER", vigilance=1.0)
+            self.dialogue_log.append(
+                {
+                    "step": self.step_num,
+                    "stage": self.stage,
+                    "speaker": "Human",
+                    "text": clean,
+                    "deictic_swap": defn,
+                    "src_tag": "HUMAN_TEACHER",
+                    "vigilance": 1.0,
+                }
+            )
+            self.milestones.append({"step": self.step_num, "text": f"HUMAN TAUGHT: {new_word} := {defn}"})
+            if len(self.milestones) > 100:
+                self.milestones = self.milestones[-100:]
+            for br in (self.brain_a, self.brain_b):
+                br.evidence_ledger.append_observation(
+                    step=self.step_num,
+                    payload={"kind": "HUMAN_TEACH_ALIAS", "word": new_word, "definition": defn},
+                    source_tag="HUMAN_TEACHER",
+                    event_boundary_id=br.last_boundary_stamp.boundary_id if br.last_boundary_stamp else None,
+                    rns_residue=br.wave_bus.clock.residue_key,
+                    wave_phase=br.last_phase,
+                )
+            return {
+                "ok": True,
+                "mode": "TEACH",
+                "word": new_word,
+                "definition": defn,
+                "agent_a": ra,
+                "agent_b": rb,
+                "base_drift": max(self.lex_a.max_base_drift(), self.lex_b.max_base_drift()),
+            }
+
+        # Branch B: direct Micro-English message to A, B, or both
+        alias_map = {"hungry": "need food", "thirsty": "need drink", **self.custom_aliases}
+        expanded = " ".join(alias_map.get(tok.lower(), tok.lower()) for tok in clean.split())
+        self.channel.send(self.step_num, "Human", clean, provenance="Human", src_tag="HUMAN_TEACHER", vigilance=1.0)
+        self.dialogue_log.append(
+            {
+                "step": self.step_num,
+                "stage": self.stage,
+                "speaker": "Human",
+                "text": clean,
+                "deictic_swap": deictic_holonomy_swap(expanded),
+                "src_tag": "HUMAN_TEACHER",
+                "vigilance": 1.0,
+            }
+        )
+        if len(self.dialogue_log) > 1000:
+            self.dialogue_log = self.dialogue_log[-1000:]
+
+        targets = []
+        if tgt in ("both", "A"):
+            targets.append((self.agent_a, self.brain_a))
+        if tgt in ("both", "B"):
+            targets.append((self.agent_b, self.brain_b))
+
+        low = clean.lower()
+        for ag, br in targets:
+            ag.decode_partner_utterance(expanded, speaker_pos=None, is_self_echo=False)
+            if low in ("yes", "no"):
+                ag.apply_delayed_vocal_feedback(
+                    0.45 if low == "yes" else -0.35,
+                    grounded_hit=(low == "yes"),
+                    yoked=False,
+                    advance_trace=False,
+                )
+            br.evidence_ledger.append_observation(
+                step=self.step_num,
+                payload={"kind": "HUMAN_CHAT", "text": clean, "target": tgt},
+                source_tag="HUMAN_TEACHER",
+                event_boundary_id=br.last_boundary_stamp.boundary_id if br.last_boundary_stamp else None,
+                rns_residue=br.wave_bus.clock.residue_key,
+                wave_phase=br.last_phase,
+            )
+        return {"ok": True, "mode": "CHAT", "text": clean, "target": tgt}
 
     def _emit_turn(
         self,

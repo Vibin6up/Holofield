@@ -3,15 +3,15 @@
 **Brain-inspired modular neural architecture uniting specialized [Helion](https://github.com/Vibin6up/Helion) S² / `SU(2)` / `S^(D-1)` spinor `Holospheres` with orthogonal [Solis](https://github.com/Vibin6up/Solis) memory `Holons` through a shared holographic wave field—enabling natural temporal ordering, zero-forgetting cross-modal binding, and self-paced Wake/NREM/REM consolidation on consumer GPUs.**
 
 > [!TIP]
-> **Project Status: FULL PHASE 2 COMPLETE (`40/40` Tests Passing, `139.5x` `SM_86` CUDA Speedup, `B=4,096` GPU Trainer, Lean `v4.14.0` Proofs) — `v2.0.0`.**
-> All clean-room modules in `holofield/` (`spinor_math`, `frame_readout`, `holosphere`, `wave_bus`, `holon`, `evidence_ledger`, `checkpoint`, `cuda_kernels`, `gpu_batched_world`, `growth`, `neuromodulation`, `verify`, `sleep_controller`, `connectome`, `grounded_language`, `developmental_agent`, `marmoset_world`, and `observatory`) pass **`40/40` deterministic proof & falsification tests** on both CPU-only and RTX 3090 CUDA, backed by **4 self-contained Lean `v4.14.0` formal proof modules** (`lean/HolofieldInvariants/`, zero Mathlib, zero `sorry`).
+> **Project Status: FULL PHASE 2 COMPLETE (`41/41` Tests Passing, `139.5x` `SM_86` CUDA Speedup, `B=4,096` GPU Trainer, Lean `v4.14.0` Proofs, Live Human Chat UI) — `v2.0.1`.**
+> All clean-room modules in `holofield/` (`spinor_math`, `frame_readout`, `holosphere`, `wave_bus`, `holon`, `evidence_ledger`, `checkpoint`, `cuda_kernels`, `gpu_batched_world`, `growth`, `neuromodulation`, `verify`, `sleep_controller`, `connectome`, `grounded_language`, `developmental_agent`, `marmoset_world`, and `observatory`) pass **`41/41` deterministic proof & falsification tests** on both CPU-only and RTX 3090 CUDA, backed by **4 self-contained Lean `v4.14.0` formal proof modules** (`lean/HolofieldInvariants/`, zero Mathlib, zero `sorry`), plus an interactive mobile chat bar to talk directly to `Marmoset-A`/`Marmoset-B` or teach custom aliases (`word := seed1 seed2`).
 
 ---
 
 ## Watch Both Marmoset Brains Live (Observatory Quickstart)
 
 ```bash
-# 1. Run all 40 proof & falsification gates (Phase 0 + 1B + 1C + 2A + 2B CUDA/Lean)
+# 1. Run all 41 proof & falsification gates (Phase 0 + 1B + 1C + 2A + 2B CUDA/Lean + Human Chat UI)
 python3 -m unittest discover -s tests -v
 
 # 2. Live multi-pane Terminal TUI (Rich): firing ganglia, myelin bars, 2D room & dialogue

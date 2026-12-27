@@ -230,11 +230,18 @@ _WEB_HTML = """<!doctype html>
   .bubble-row { display:flex; flex-direction:column; max-width:86%; }
   .bubble-row.a { align-self:flex-start; }
   .bubble-row.b { align-self:flex-end; }
+  .bubble-row.h { align-self:center; max-width:94%; }
   .bubble { padding:8px 12px; border-radius:14px; font-size:14px; line-height:1.35; border:1px solid #263248; word-break:break-word; }
   .bubble-row.a .bubble { background:rgba(52,211,153,0.12); border-color:rgba(52,211,153,0.45); border-bottom-left-radius:4px; }
   .bubble-row.b .bubble { background:rgba(232,121,249,0.12); border-color:rgba(232,121,249,0.45); border-bottom-right-radius:4px; }
+  .bubble-row.h .bubble { background:rgba(56,189,248,0.15); border-color:rgba(56,189,248,0.55); border-radius:12px; }
   .bubble-meta { font-size:10px; color:var(--muted); margin-top:2px; padding:0 4px; }
   .bubble-row.b .bubble-meta { text-align:right; }
+  .bubble-row.h .bubble-meta { text-align:center; color:#7dd3fc; }
+  .chat-input-bar { display:flex; gap:6px; margin-top:6px; align-items:center; }
+  .chat-input-bar input { flex:1; min-width:0; height:36px; border-radius:999px; border:1px solid #334155; background:#0b1220; color:var(--text); padding:0 12px; font-family:inherit; font-size:14px; outline:none; }
+  .chat-input-bar input:focus { border-color:var(--bus); }
+  .chat-status { font-size:10px; color:var(--muted); margin-top:3px; min-height:12px; padding:0 6px; }
   .milestone-pill { align-self:center; font-size:10.5px; font-weight:700; color:#fbbf24; background:rgba(251,191,36,0.12); border:1px solid rgba(251,191,36,0.45); border-radius:999px; padding:2px 10px; }
   .mini-btn { min-height:28px; padding:2px 9px; border-radius:999px; border:1px solid #334155; background:#0f172a; color:var(--muted); font-family:inherit; font-size:10px; cursor:pointer; }
   .mini-btn.on { color:var(--a); border-color:rgba(52,211,153,0.5); }
@@ -258,7 +265,8 @@ _WEB_HTML = """<!doctype html>
     .card h2 { margin-bottom:5px; font-size:10px; }
     .bubble { padding:6px 10px; font-size:14px; line-height:1.25; }
     .bubble-meta { font-size:9.5px; }
-    .chat-scroll { height:24vh; min-height:145px; max-height:205px; gap:5px; }
+    .chat-scroll { height:21vh; min-height:125px; max-height:185px; gap:5px; }
+    .chat-input-bar input { font-size:16px; }
     #room { max-height:31vh; width:auto; max-width:100%; margin:0 auto; }
     #bus { max-height:54px; width:100%; margin-top:5px !important; }
     body.tab-chat .panel-brain { display:none; }
@@ -297,6 +305,12 @@ _WEB_HTML = """<!doctype html>
       <button id="btnAutoScroll" class="mini-btn on" onclick="toggleAutoScroll()">Auto-scroll: ON</button>
     </h2>
     <div class="chat-scroll" id="log"></div>
+    <div class="chat-input-bar">
+      <button id="btnChatTarget" class="mini-btn" onclick="cycleChatTarget()">To: Both</button>
+      <input id="chatInput" type="text" maxlength="120" enterkeyhint="send" placeholder="Talk (blue door locked) or water := blue drink" onkeydown="if(event.key==='Enter'){sendChat();}" />
+      <button class="mini-btn on" onclick="sendChat()">Send</button>
+    </div>
+    <div class="chat-status" id="chatStatus"></div>
   </section>
   <section class="card panel-room">
     <h2><span>2D Room &amp; Wave Bus</span><span id="waveInfo"></span></h2>
@@ -326,10 +340,42 @@ const SHORT = {
   parietal_numeric_compute:'Parietal S7', granular_pfc_planner:'PFC (h3)', social_other_tracker:'Social'
 };
 const SPEEDS = [{label:'1x', val:'normal'}, {label:'3x', val:'fast'}, {label:'Slow', val:'slow'}];
+const CHAT_TARGETS = [{label:'To: Both', val:'both'}, {label:'To: A', val:'A'}, {label:'To: B', val:'B'}];
 let speedIdx = 0;
+let chatTargetIdx = 0;
 let paused = false;
 let autoScroll = true;
 let lastMsgKey = '';
+
+function cycleChatTarget() {
+  chatTargetIdx = (chatTargetIdx + 1) % CHAT_TARGETS.length;
+  document.getElementById('btnChatTarget').textContent = CHAT_TARGETS[chatTargetIdx].label;
+}
+async function sendChat() {
+  const inp = document.getElementById('chatInput');
+  const st = document.getElementById('chatStatus');
+  const text = inp.value.trim();
+  if (!text) return;
+  const target = CHAT_TARGETS[chatTargetIdx].val;
+  try {
+    const r = await fetch('/api/chat', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({text, target})
+    });
+    const res = await r.json();
+    if (res.ok) {
+      inp.value = '';
+      st.textContent = res.mode === 'TEACH' ? `Taught "${res.word}" := ${res.definition} (drift=${res.base_drift})` : `Sent to ${res.target}: "${res.text}"`;
+      lastMsgKey = '';
+      poll();
+    } else {
+      st.textContent = `Rejected: ${res.reason || 'invalid input'}`;
+    }
+  } catch (e) {
+    st.textContent = 'Send failed';
+  }
+}
 
 function setTab(name) {
   document.body.className = 'tab-' + name;
@@ -504,9 +550,11 @@ async function poll() {
           return `<div class="milestone-pill">[${String(it.step).padStart(3,'0')}] ${escapeHtml(it.data.text)}</div>`;
         }
         const m = it.data;
+        const isH = m.speaker === 'Human';
         const isA = m.speaker.includes('A');
+        const cls = isH ? 'h' : (isA ? 'a' : 'b');
         const swap = m.deictic_swap && m.deictic_swap !== m.text ? ` · swap: "${escapeHtml(m.deictic_swap)}"` : '';
-        return `<div class="bubble-row ${isA ? 'a' : 'b'}">
+        return `<div class="bubble-row ${cls}">
           <div class="bubble">${escapeHtml(m.text)}</div>
           <div class="bubble-meta">[${String(m.step).padStart(3,'0')}] ${escapeHtml(m.speaker)} · ${m.stage} · vig=${m.vigilance}${swap}</div>
         </div>`;
@@ -597,6 +645,51 @@ def create_web_server(
 
         def do_POST(self) -> None:  # noqa: N802
             if not self._check_private():
+                return
+            if self.path.startswith("/api/chat"):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                if length <= 0 or length > 2048:
+                    err = json.dumps({"ok": False, "reason": "INVALID_BODY_SIZE"}).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+                try:
+                    req = json.loads(self.rfile.read(length).decode("utf-8"))
+                    text = str(req.get("text", ""))
+                    target = str(req.get("target", "both"))
+                except Exception:
+                    err = json.dumps({"ok": False, "reason": "INVALID_JSON"}).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+                res = world.human_say(text, target=target)  # type: ignore[arg-type]
+                if res.get("ok"):
+                    latest = dict(bus.latest() or {})
+                    if latest:
+                        latest["dialogue"] = list(world.dialogue_log[-24:])
+                        latest["milestones"] = list(world.milestones[-6:])
+                        if isinstance(latest.get("learning"), dict):
+                            lrn = dict(latest["learning"])
+                            lrn["ledger_a"] = len(world.brain_a.evidence_ledger)
+                            lrn["ledger_b"] = len(world.brain_b.evidence_ledger)
+                            lrn["ledger_ok"] = (
+                                world.brain_a.evidence_ledger.verify_chain()[0]
+                                and world.brain_b.evidence_ledger.verify_chain()[0]
+                            )
+                            latest["learning"] = lrn
+                        bus.publish(latest)
+                body = json.dumps(res).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
                 return
             if "cmd=toggle" in self.path:
                 state_flag["paused"] = not state_flag["paused"]
