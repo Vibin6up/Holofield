@@ -1,0 +1,376 @@
+# Copyright 2026 Vibin6up
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Declarative Common Marmoset (Callithrix jacchus) ConnectomeSpec & 4-layer chassis.
+
+Implements:
+  - 4-layer phylogenetic ring wrapping (Cisek, 2019):
+      Layer 0: SubcorticalCore (4 ganglia + SubcorticalHolon)
+      Layer 1: EmbodiedMammal (+3 -> 7 ganglia + HippocampalHolon)
+      Layer 2: CommunicatingMarmoset (+5 -> 12 ganglia + LexicalSemanticHolon)
+      Layer 3: CorticalColumnScaling (horizontal extension metadata)
+  - Murray-Chaudhuri intrinsic timescale & spine-count law from hierarchy_h in [0, 1].
+  - Bow-tie core-periphery routing (zero dense O(G^2) periphery shortcuts).
+  - Wake/Sleep-invariant T^(D*L) toroidal grid-cell attractor (Gardner, Moser et al., 2022)
+    supporting D=2 default rooms and D=4 occluded hyper-mazes (Aflalo & Graziano, 2008).
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Dict, List, Literal, Tuple
+
+import torch
+from torch import Tensor
+
+from holofield.holon import Holon
+from holofield.holosphere import Holosphere, HolosphereConfig, ManifoldKind
+from holofield.neuromodulation import HomeostaticDrives, OpALStarGate
+from holofield.sleep_controller import HomeostaticSleepController
+from holofield.wave_bus import HolographicWaveBus, sln_weight
+
+RoleTier = Literal["subcortical_gate", "periphery", "rich_club_core"]
+
+
+@dataclass(frozen=True)
+class GanglionSpec:
+    """Anatomical & geometric spec for one marmoset ganglion."""
+
+    layer: int
+    name: str
+    homolog: str
+    manifold: ManifoldKind
+    sphere_dim: int
+    hierarchy_h: float
+    role_tier: RoleTier
+    n_content: int = 20
+    n_status: int = 8
+    n_dormant: int = 6
+    x_pos: float = 0.5
+    y_pos: float = 0.5
+
+
+MARMOSET_GANGLIA: Tuple[GanglionSpec, ...] = (
+    # Layer 0 — SubcorticalCore (4 ganglia)
+    GanglionSpec(0, "sensory_colliculus", "SC / Brainstem", "su2", 4, 0.05, "subcortical_gate", 16, 8, 6, 0.14, 0.72),
+    GanglionSpec(0, "trn_thalamic_gate", "MD / Pulvinar / TRN", "s2", 3, 0.50, "subcortical_gate", 16, 8, 6, 0.50, 0.54),
+    GanglionSpec(0, "basal_action_gate", "Striatum / PAG", "su2", 4, 0.45, "subcortical_gate", 16, 8, 6, 0.40, 0.76),
+    GanglionSpec(0, "interoceptive_drive", "Hypothalamus", "s2", 3, 0.90, "subcortical_gate", 12, 6, 4, 0.62, 0.80),
+    # Layer 1 — EmbodiedMammal (+3 -> 7 ganglia)
+    GanglionSpec(1, "cerebellar_predictor", "Cerebellum", "su2", 4, 0.15, "periphery", 16, 8, 6, 0.24, 0.86),
+    GanglionSpec(1, "ventral_what", "V1-V4 / TE / STS", "su2", 4, 0.25, "periphery", 20, 8, 6, 0.14, 0.44),
+    GanglionSpec(1, "dorsal_where", "MT / LIP / RSC", "su2", 4, 0.35, "periphery", 20, 8, 6, 0.28, 0.26),
+    # Layer 2 — CommunicatingMarmoset (+5 -> 12 ganglia)
+    GanglionSpec(2, "auditory_text_comprehension", "A1 / Belt / Parabelt", "su2", 4, 0.30, "periphery", 20, 8, 6, 0.22, 0.58),
+    GanglionSpec(2, "vocal_text_production", "vlPFC A45 / A6V", "su2", 4, 0.60, "periphery", 20, 8, 6, 0.74, 0.62),
+    GanglionSpec(2, "parietal_numeric_compute", "LIP / MIP / PCC", "sd", 8, 0.70, "rich_club_core", 16, 8, 6, 0.50, 0.20),
+    GanglionSpec(2, "granular_pfc_planner", "DLPFC A46 / A10", "h3", 3, 0.88, "rich_club_core", 16, 8, 6, 0.78, 0.28),
+    GanglionSpec(2, "social_other_tracker", "mPFC / ACCg / TPJ", "su2", 4, 1.00, "rich_club_core", 20, 8, 6, 0.86, 0.46),
+)
+
+
+def murray_chaudhuri_params(
+    hierarchy_h: float,
+    gamma_max: float = 0.65,
+    gamma_min: float = 0.10,
+    j0: float = 0.18,
+    eta_spine: float = 0.65,
+) -> Tuple[float, float]:
+    """Derive open relaxation gamma_g (~6.5x span) and coupling scale J_g from hierarchy_h."""
+    h = max(0.0, min(1.0, hierarchy_h))
+    gamma_g = gamma_max * ((gamma_min / gamma_max) ** h)
+    j_g = j0 * (1.0 + eta_spine * h)
+    return gamma_g, j_g
+
+
+class ToroidalGridAttractor:
+    """Wake/Sleep-invariant T^(D*L) velocity-driven co-prime grid-cell torus (Gardner et al. 2022).
+
+    Dimension-agnostic (D=2 default, supports D=4 for Aflalo-Ambinder 4D hyper-room OOD test).
+    Executes exact unit-norm U(1) rotor updates under complete visual occlusion.
+    """
+
+    def __init__(
+        self,
+        spatial_dim: int = 2,
+        moduli: Tuple[int, ...] = (5, 7, 11),
+        dtype: torch.dtype = torch.float64,
+    ) -> None:
+        self.spatial_dim = spatial_dim
+        self.moduli = moduli
+        self.dtype = dtype
+        self.n_mod = len(moduli)
+        # Complex unit phasors stored as (spatial_dim, n_mod, 2) for (cos, sin)
+        self.state = torch.zeros((spatial_dim, self.n_mod, 2), dtype=dtype)
+        self.state[..., 0] = 1.0
+        self.locked: bool = True  # PNN_LOCKED manifold invariant across rooms & sleep
+        self.coords = [0.0] * spatial_dim
+
+    def reset(self) -> None:
+        self.state.zero_()
+        self.state[..., 0] = 1.0
+        self.coords = [0.0] * self.spatial_dim
+
+    def step_velocity(self, delta: List[float] | Tuple[float, ...]) -> Tensor:
+        """Exact U(1) rotation along each orthogonal axis (zero norm drift under occlusion)."""
+        for d in range(min(self.spatial_dim, len(delta))):
+            dx = float(delta[d])
+            self.coords[d] += dx
+            for m_idx, mod in enumerate(self.moduli):
+                ang = (2.0 * math.pi / float(mod)) * dx
+                c, s = math.cos(ang), math.sin(ang)
+                re = self.state[d, m_idx, 0].item()
+                im = self.state[d, m_idx, 1].item()
+                self.state[d, m_idx, 0] = re * c - im * s
+                self.state[d, m_idx, 1] = re * s + im * c
+        return self.state
+
+    def signature(self) -> Tensor:
+        return self.state.reshape(-1)
+
+    def max_norm_err(self) -> float:
+        norms = torch.sqrt((self.state * self.state).sum(dim=-1))
+        return float((norms - 1.0).abs().max().item())
+
+    def snapshot_manifold(self) -> Tensor:
+        return self.state.clone()
+
+    def origin_vector(self) -> List[float]:
+        """Return displacement vector pointing back toward occluded origin."""
+        return [-c for c in self.coords]
+
+
+class MarmosetBrain:
+    """Cumulative layered mammalian/marmoset brain chassis (Layer 0, 1, or 2)."""
+
+    def __init__(
+        self,
+        name: str = "Marmoset-A",
+        layer: int = 2,
+        seed: int = 101,
+        spatial_dim: int = 2,
+        d_holon: int = 32,
+        dtype: torch.dtype = torch.float32,
+    ) -> None:
+        self.name = name
+        self.layer = layer
+        self.seed = seed
+        self.d_holon = d_holon
+        self.dtype = dtype
+
+        self.specs: List[GanglionSpec] = [g for g in MARMOSET_GANGLIA if g.layer <= layer]
+        self.ganglia: Dict[str, Holosphere] = {}
+        self.spec_map: Dict[str, GanglionSpec] = {}
+        self.ganglion_index: Dict[str, int] = {}
+
+        for idx, spec in enumerate(self.specs):
+            gamma_g, j_g = murray_chaudhuri_params(spec.hierarchy_h)
+            cfg = HolosphereConfig(
+                name=spec.name,
+                manifold=spec.manifold,
+                n_content=spec.n_content,
+                n_status=spec.n_status,
+                n_dormant=spec.n_dormant,
+                sphere_dim=spec.sphere_dim,
+                fan_in=6,
+                omega=0.35,
+                gamma=gamma_g,
+                lambda_anc=0.65,
+                j_scale=j_g,
+                hierarchy_h=spec.hierarchy_h,
+                role_tier=spec.role_tier,
+                dtype=dtype,
+            )
+            self.ganglia[spec.name] = Holosphere(config=cfg, seed=seed * 31 + idx)
+            self.spec_map[spec.name] = spec
+            self.ganglion_index[spec.name] = idx
+
+        self.wave_bus = HolographicWaveBus(n_blocks=512, n_ganglia=len(self.specs), k_active=4, dtype=dtype)
+        self.drives = HomeostaticDrives()
+        self.opal = OpALStarGate(n_actions=8)
+        self.torus = ToroidalGridAttractor(spatial_dim=spatial_dim)
+
+        # Cumulative Holon hubs (one per ring layer)
+        self.holons: Dict[str, Holon] = {}
+        sub_h = Holon(name="SubcorticalHolon", d_k=d_holon, d_out=d_holon)
+        sub_h.attach_tap("sensory_colliculus", d_holon)
+        sub_h.attach_tap("basal_action_gate", d_holon)
+        self.holons["SubcorticalHolon"] = sub_h
+
+        if layer >= 1:
+            hip_h = Holon(name="HippocampalHolon", d_k=d_holon, d_out=d_holon)
+            hip_h.attach_tap("ventral_what", d_holon)
+            hip_h.attach_tap("dorsal_where", d_holon)
+            self.holons["HippocampalHolon"] = hip_h
+
+        if layer >= 2:
+            lex_h = Holon(name="LexicalSemanticHolon", d_k=d_holon, d_out=d_holon)
+            lex_h.attach_tap("auditory_text_comprehension", d_holon)
+            lex_h.attach_tap("vocal_text_production", d_holon)
+            lex_h.attach_tap("social_other_tracker", d_holon)
+            self.holons["LexicalSemanticHolon"] = lex_h
+
+        primary_holon = self.holons.get("LexicalSemanticHolon") or self.holons.get("HippocampalHolon") or sub_h
+        self.sleep = HomeostaticSleepController(holon=primary_holon, p_thresh=0.65, n_ganglia=len(self.specs))
+
+        # Live telemetry trackers for Observatory
+        self.last_firing: Dict[str, float] = {s.name: 0.1 for s in self.specs}
+        self.last_trn_winners: List[str] = []
+        self.last_da_rpe: float = 0.0
+        self.last_speech: str = ""
+        self.last_phase: str = "ENCODE"
+        self.last_order_r: float = 0.5
+        self.last_vigilance: float = 1.0
+        self.last_src_tag: str = "SELF_PERCEPT"
+        self.partner_reliability: float = 0.85
+
+        # Layer-0 verification convenience
+        self.position: List[float] = [0.0] * spatial_dim
+
+    @property
+    def active_core_bytes(self) -> int:
+        total = self.wave_bus.fast_bus_bytes + self.sleep.astro.nbytes
+        for g in self.ganglia.values():
+            total += g.core_bytes
+        for h in self.holons.values():
+            for ch in h.channels:
+                total += ch.weight.numel() * 2  # packed FP16 active footprint estimate
+        return total
+
+    def allowed_direct_edge(self, src_name: str, dst_name: str) -> bool:
+        """Bow-Tie connectome law: zero dense O(G^2) periphery-to-periphery shortcuts."""
+        s = self.spec_map[src_name]
+        d = self.spec_map[dst_name]
+        if s.role_tier == "periphery" and d.role_tier == "periphery":
+            return False
+        return True
+
+    def sln_between(self, src_name: str, dst_name: str) -> float:
+        return sln_weight(self.spec_map[src_name].hierarchy_h, self.spec_map[dst_name].hierarchy_h)
+
+    def step_brain(
+        self,
+        saliences: Dict[str, float] | None = None,
+        velocity: List[float] | None = None,
+    ) -> Dict[str, object]:
+        """Advance all ganglia, toroidal grid, wave bus, and A1R adenosine coupling by 1 tick."""
+        if velocity is not None:
+            self.torus.step_velocity(velocity)
+            for i in range(min(len(self.position), len(velocity))):
+                self.position[i] += float(velocity[i])
+
+        sal = saliences or {s.name: 0.25 for s in self.specs}
+        winners, gains = self.wave_bus.trn_gate(sal)
+        self.last_trn_winners = winners
+        self.last_phase = self.wave_bus.clock.phase_name
+        self.wave_bus.clock.tick()
+
+        # Run lightweight single damped update per ganglion modulated by late-Wake A1R adenosine
+        for idx, spec in enumerate(self.specs):
+            g = self.ganglia[spec.name]
+            j_mult, gamma_mult = self.sleep.astro.a1r_modulation(idx)
+            s_val = float(sal.get(spec.name, 0.15))
+            if g.cp_state != "PNN_LOCKED":
+                next_s, _ = g.step(
+                    state=g.state,
+                    anchor=g.last_anchor,
+                    gamma_override=g.cfg.gamma * gamma_mult,
+                    j_scale=j_mult,
+                )
+                g.state.copy_(next_s)
+            # Combine TRN winner gain + salience for visual firing intensity in [0.05, 1.0]
+            boost = 0.45 if spec.name in winners else 0.0
+            fire = max(0.05, min(1.0, 0.25 + 0.55 * s_val + boost * min(1.0, gains.get(spec.name, 0.5))))
+            self.last_firing[spec.name] = fire
+
+        # Update drives & adenosine smoothly
+        self.drives.sleep_pressure = self.sleep.astro.mean_adenosine
+        bus_e = float(sum(self.last_firing.values()) / max(1, len(self.last_firing)))
+        self.last_order_r = max(0.1, min(1.0, 0.55 + 0.35 * (len(winners) / max(1, self.wave_bus.k_active))))
+        return {
+            "name": self.name,
+            "layer": self.layer,
+            "phase": self.last_phase,
+            "winners": winners,
+            "active_bytes": self.active_core_bytes,
+            "adenosine": self.sleep.astro.mean_adenosine,
+        }
+
+    def snapshot_telemetry(self) -> Dict[str, object]:
+        """Compact JSON-serializable state snapshot for Observatory TUI/Web/PNG."""
+        ganglia_out = []
+        for idx, spec in enumerate(self.specs):
+            g = self.ganglia[spec.name]
+            dormant_n = int((g.slot_state == 0).sum().item())
+            immature_n = int((g.slot_state == 1).sum().item())
+            mature_n = int((g.slot_state == 2).sum().item())
+            ganglia_out.append(
+                {
+                    "name": spec.name,
+                    "homolog": spec.homolog,
+                    "manifold": spec.manifold,
+                    "role_tier": spec.role_tier,
+                    "hierarchy_h": spec.hierarchy_h,
+                    "x": spec.x_pos,
+                    "y": spec.y_pos,
+                    "firing": round(float(self.last_firing.get(spec.name, 0.1)), 3),
+                    "trn_winner": spec.name in self.last_trn_winners,
+                    "myelin": round(float(self.wave_bus.myelin[idx].item()), 3),
+                    "cp_state": g.cp_state,
+                    "mature": mature_n,
+                    "immature": immature_n,
+                    "dormant": dormant_n,
+                }
+            )
+        holon_out = {
+            h_name: {
+                "channels": len(h.channels),
+                "spawns": h.spawn_count,
+                "prunes": h.prune_count,
+                "protected_rank": h.protected_rank(),
+                "quarantined": len(h.quarantine_episodes),
+            }
+            for h_name, h in self.holons.items()
+        }
+        return {
+            "name": self.name,
+            "layer": self.layer,
+            "position": [round(float(v), 2) for v in self.position],
+            "sleep_mode": self.sleep.mode,
+            "phase": self.last_phase,
+            "order_r": round(self.last_order_r, 3),
+            "da_rpe": round(self.last_da_rpe, 3),
+            "drives": {
+                "hunger": round(self.drives.hunger, 3),
+                "thirst": round(self.drives.thirst, 3),
+                "adenosine": round(self.sleep.astro.mean_adenosine, 3),
+            },
+            "last_speech": self.last_speech,
+            "last_src_tag": self.last_src_tag,
+            "last_vigilance": round(self.last_vigilance, 3),
+            "partner_reliability": round(self.partner_reliability, 3),
+            "active_bytes": self.active_core_bytes,
+            "ganglia": ganglia_out,
+            "holons": holon_out,
+        }
+
+
+__all__ = [
+    "RoleTier",
+    "GanglionSpec",
+    "MARMOSET_GANGLIA",
+    "murray_chaudhuri_params",
+    "ToroidalGridAttractor",
+    "MarmosetBrain",
+]

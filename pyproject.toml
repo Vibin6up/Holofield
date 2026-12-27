@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "holofield"
+version = "0.1.0"
+description = "Brain-inspired modular neural architecture uniting SU(2)/S^(D-1)/H^3 spinor Holospheres with orthogonal nullspace memory Holons, holographic wave bus, and dual-marmoset grounded language."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Vibin6up" }]
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.1",
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+tui = [
+    "rich>=13.0",
+]
+viz = [
+    "matplotlib>=3.8",
+]
+all = [
+    "rich>=13.0",
+    "matplotlib>=3.8",
+]
+
+[project.scripts]
+holofield-watch = "holofield.observatory:main"
+
+[tool.setuptools.packages.find]
+include = ["holofield*"]

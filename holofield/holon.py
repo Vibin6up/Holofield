@@ -1,0 +1,483 @@
+# Copyright 2026 Vibin6up
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Holon: multi-tap orthogonal nullspace associative memory hub (Solis-inspired).
+
+Implements:
+  - Per-tap float64 SVD Orthogonal Procrustes charts (Plato's Key, arXiv:2612.33762).
+  - Rank2CayleyContextSpinor per tap for cross-turn disambiguation.
+  - Zero shared post-tap normalization (preventing arXiv:2606.26783 variance leakage).
+  - Joint Intersection Nullspace Projection (FedAlphaEdit, arXiv:2610.11033)
+    + explicit independent-merge control for double-collapse falsification (test_04).
+  - SHY singular-value compaction pre-AutoMitosis (test_05).
+  - Dual-signal NORACL AutoMitosis (IMMATURE_NURSERY -> MATURE_ANCHOR, 0.0 Step-0 diff).
+  - 0.85 rank-guarded oblique forget_episode() (sib_drift <= 1e-12).
+  - Source-tag quarantine: PARTNER_TESTIMONY never writes into MATURE_ANCHOR.
+  - GA102-aligned MoRAM 3-tier budget (128 KiB centroids + <= 256 x 16 KiB LRU hot slots).
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+from dataclasses import dataclass, field
+from typing import Dict, List, Literal, Tuple
+
+import torch
+import torch.nn as nn
+from torch import Tensor
+
+from holofield.spinor_math import mobius_retraction_sd
+
+SourceTag = Literal["SELF_PERCEPT", "PARTNER_TESTIMONY", "HUMAN_TEACHER"]
+ChannelMaturity = Literal["IMMATURE_NURSERY", "MATURE_ANCHOR"]
+
+
+def fit_orthogonal_procrustes(src: Tensor, dst: Tensor) -> Tuple[Tensor, float]:
+    """Fit float64 SVD orthogonal Procrustes alignment R, s: s * (src @ R) ~= dst."""
+    a = src.to(dtype=torch.float64)
+    b = dst.to(dtype=torch.float64)
+    m = a.T @ b
+    u, _, vt = torch.linalg.svd(m, full_matrices=False)
+    r = u @ vt
+    if torch.linalg.det(r) < 0:
+        u_fix = u.clone()
+        u_fix[:, -1] *= -1.0
+        r = u_fix @ vt
+    aligned = a @ r
+    denom = float((aligned * aligned).sum().clamp_min(1e-18).item())
+    scale = float((aligned * b).sum().item()) / denom
+    return r.to(dtype=src.dtype, device=src.device), scale
+
+
+class Rank2CayleyContextSpinor:
+    """Lightweight cross-turn context spinor |m_t> in S^(D-1) (Solis Phase 7 pattern)."""
+
+    def __init__(self, dim: int = 16, gamma_dt: float = 0.35, dtype: torch.dtype = torch.float64) -> None:
+        self.dim = dim
+        self.gamma_dt = gamma_dt
+        self.dtype = dtype
+        m0 = torch.zeros((dim,), dtype=dtype)
+        m0[0] = 1.0
+        self.state = m0
+
+    def reset(self) -> None:
+        self.state.zero_()
+        self.state[0] = 1.0
+
+    def update(self, cue: Tensor) -> Tensor:
+        c = cue.to(dtype=self.dtype, device=self.state.device)
+        if c.shape[-1] != self.dim:
+            buf = torch.zeros((self.dim,), dtype=self.dtype, device=self.state.device)
+            n = min(self.dim, c.shape[-1])
+            buf[:n] = c[:n]
+            c = buf
+        nrm = c.norm().clamp_min(1e-12)
+        c_unit = c / nrm
+        self.state = mobius_retraction_sd(self.state, c_unit, self.gamma_dt)
+        return self.state
+
+
+@dataclass
+class HolonTap:
+    """Isolated per-modality tap (strictly zero shared post-tap LayerNorm/RMSNorm)."""
+
+    name: str
+    d_in: int
+    d_out: int
+    procrustes_r: Tensor  # (d_in, d_k)
+    procrustes_scale: float
+    context_spinor: Rank2CayleyContextSpinor
+    protected_keys: List[Tensor] = field(default_factory=list)
+    protected_vals: List[Tensor] = field(default_factory=list)
+    shared_post_norm: bool = False  # Hard invariant: MUST remain False
+
+
+@dataclass
+class HolonChannel:
+    """One 16 KiB-equivalent orthogonal associative channel slot in MoRAM."""
+
+    channel_id: int
+    weight: Tensor  # (d_out, d_k) in float64 for exact nullspace arithmetic
+    maturity: ChannelMaturity
+    nmda_survival: float = 0.0
+    age: int = 0
+    gloss: str = ""
+    source_tag: SourceTag = "SELF_PERCEPT"
+
+
+@dataclass
+class MoRAMBudget:
+    """GA102-aligned L2 cache accounting matching Helion MoRAMBank."""
+
+    centroid_bytes: int = 128 * 1024  # 1,024 x 64 FP16 exact
+    slot_bytes: int = 16 * 1024
+    max_hot_slots: int = 256  # 4.00 MiB ceiling -> ~4.14 MiB total active L2
+    hot_slots: int = 1
+    cold_slots: int = 0
+
+    @property
+    def active_l2_bytes(self) -> int:
+        return self.centroid_bytes + min(self.hot_slots, self.max_hot_slots) * self.slot_bytes
+
+    @property
+    def ceiling_ok(self) -> bool:
+        return self.active_l2_bytes <= int(4.25 * 1024 * 1024)
+
+
+def nullspace_projector(keys_matrix: Tensor, tol: float = 1e-10) -> Tensor:
+    """Compute orthogonal projector onto null(K^T) where K has shape (d_k, N_anchors)."""
+    d_k = keys_matrix.shape[0]
+    if keys_matrix.numel() == 0 or keys_matrix.shape[1] == 0:
+        return torch.eye(d_k, dtype=torch.float64, device=keys_matrix.device)
+    k64 = keys_matrix.to(dtype=torch.float64)
+    u, s, _ = torch.linalg.svd(k64, full_matrices=True)
+    rank = int((s > tol * max(1.0, float(s[0].item()))).sum().item()) if s.numel() > 0 else 0
+    if rank == 0:
+        return torch.eye(d_k, dtype=torch.float64, device=keys_matrix.device)
+    if rank >= d_k:
+        return torch.zeros((d_k, d_k), dtype=torch.float64, device=keys_matrix.device)
+    u_null = u[:, rank:]
+    return u_null @ u_null.T
+
+
+def shy_compact_episodes(
+    keys: Tensor,
+    vals: Tensor,
+    sv_ratio_thresh: float = 0.08,
+) -> Tuple[Tensor, Tensor, float]:
+    """SHY singular-value compaction removing collinear redundant buffered episodes.
+
+    keys: (d_k, N), vals: (d_out, N).
+    Returns (compact_keys, compact_vals, compaction_ratio in [0, 1]).
+    """
+    n_orig = keys.shape[1]
+    if n_orig <= 1:
+        return keys, vals, 0.0
+    k64 = keys.to(dtype=torch.float64)
+    v64 = vals.to(dtype=torch.float64)
+    u, s, vt = torch.linalg.svd(k64, full_matrices=False)
+    s_max = float(s[0].item()) if s.numel() > 0 else 0.0
+    if s_max < 1e-12:
+        return k64[:, :0], v64[:, :0], 1.0
+    keep = int((s > sv_ratio_thresh * s_max).sum().item())
+    keep = max(1, keep)
+    k_comp = u[:, :keep] * s[:keep].unsqueeze(0)
+    # Least-squares value aggregation into compacted orthogonal basis
+    v_comp = v64 @ vt[:keep].T
+    ratio = float(n_orig - keep) / float(n_orig)
+    return k_comp, v_comp, ratio
+
+
+class Holon:
+    """Multi-tap orthogonal nullspace memory hub with SHY, NORACL AutoMitosis & quarantine."""
+
+    def __init__(
+        self,
+        name: str = "Holon",
+        d_k: int = 32,
+        d_out: int = 32,
+        split_rank_frac: float = 0.50,
+        forget_guard_frac: float = 0.85,
+        max_hot_slots: int = 256,
+    ) -> None:
+        self.name = name
+        self.d_k = d_k
+        self.d_out = d_out
+        self.split_rank_frac = split_rank_frac
+        self.forget_guard_frac = forget_guard_frac
+        self.taps: Dict[str, HolonTap] = {}
+        self.channels: List[HolonChannel] = [
+            HolonChannel(
+                channel_id=0,
+                weight=torch.zeros((d_out, d_k), dtype=torch.float64),
+                maturity="MATURE_ANCHOR",
+                gloss="base",
+            )
+        ]
+        self.quarantine_episodes: List[Dict[str, object]] = []
+        self.budget = MoRAMBudget(max_hot_slots=max_hot_slots, hot_slots=1, cold_slots=0)
+        self.spawn_count: int = 0
+        self.prune_count: int = 0
+
+    def attach_tap(self, name: str, d_in: int | None = None, align_r: Tensor | None = None) -> HolonTap:
+        """Attach an isolated linear tap (zero shared post-tap normalization)."""
+        din = self.d_k if d_in is None else d_in
+        if align_r is None:
+            r = torch.eye(din, self.d_k, dtype=torch.float64)
+        else:
+            r = align_r.to(dtype=torch.float64)
+        tap = HolonTap(
+            name=name,
+            d_in=din,
+            d_out=self.d_out,
+            procrustes_r=r,
+            procrustes_scale=1.0,
+            context_spinor=Rank2CayleyContextSpinor(dim=min(16, self.d_k)),
+            shared_post_norm=False,
+        )
+        self.taps[name] = tap
+        return tap
+
+    def assert_no_shared_post_tap_norm(self) -> None:
+        for t in self.taps.values():
+            if t.shared_post_norm:
+                raise AssertionError(f"Tap {t.name} violates zero shared post-tap norm rule")
+
+    def project_key(self, tap_name: str, raw_key: Tensor) -> Tensor:
+        tap = self.taps[tap_name]
+        return tap.procrustes_scale * (raw_key.to(dtype=torch.float64) @ tap.procrustes_r)
+
+    def read(self, tap_name: str, raw_key: Tensor, channel_id: int = 0) -> Tensor:
+        """Retrieve memory vector through isolated tap (zero cross-tap norm coupling)."""
+        k = self.project_key(tap_name, raw_key)
+        w = self.channels[channel_id].weight
+        return (w @ k.T).T if k.ndim == 2 else (w @ k)
+
+    def _stack_protected_keys(self, exclude_tap: str | None = None) -> Tensor:
+        cols: List[Tensor] = []
+        for t_name, tap in self.taps.items():
+            if exclude_tap is not None and t_name == exclude_tap:
+                continue
+            for k in tap.protected_keys:
+                cols.append(k.reshape(self.d_k, 1).to(dtype=torch.float64))
+        if not cols:
+            return torch.zeros((self.d_k, 0), dtype=torch.float64)
+        return torch.cat(cols, dim=1)
+
+    def protected_rank(self) -> int:
+        k_all = self._stack_protected_keys()
+        if k_all.shape[1] == 0:
+            return 0
+        s = torch.linalg.svdvals(k_all)
+        return int((s > 1e-10 * max(1.0, float(s[0].item()))).sum().item())
+
+    def joint_nullspace_projector(self) -> Tensor:
+        """FedAlphaEdit joint intersection nullspace projector across ALL protected taps."""
+        return nullspace_projector(self._stack_protected_keys())
+
+    def write_episode(
+        self,
+        tap_name: str,
+        raw_key: Tensor,
+        value: Tensor,
+        source_tag: SourceTag = "SELF_PERCEPT",
+        gloss: str = "",
+        protect_anchor: bool = True,
+        channel_id: int = 0,
+        allow_mitosis: bool = True,
+        surprise_exceeded: bool = True,
+    ) -> Dict[str, object]:
+        """Apply joint-nullspace AlphaEdit / delta-rule write with source-tag quarantine."""
+        self.assert_no_shared_post_tap_norm()
+        k = self.project_key(tap_name, raw_key).reshape(self.d_k)
+        v = value.to(dtype=torch.float64).reshape(self.d_out)
+
+        # Sperber epistemic vigilance quarantine: PARTNER_TESTIMONY never writes MATURE_ANCHOR
+        if source_tag == "PARTNER_TESTIMONY":
+            rec = {
+                "tap": tap_name,
+                "key": k.clone(),
+                "value": v.clone(),
+                "source_tag": source_tag,
+                "gloss": gloss,
+                "status": "AWAITING_ANCHOR",
+            }
+            self.quarantine_episodes.append(rec)
+            return {"status": "QUARANTINED", "channel_id": -1, "spawned": False}
+
+        # Check NORACL dual saturation trigger before writing to channel 0
+        rank_now = self.protected_rank()
+        spawned = False
+        if (
+            allow_mitosis
+            and channel_id == 0
+            and (rank_now / float(self.d_k)) >= self.split_rank_frac
+            and surprise_exceeded
+        ):
+            channel_id = self.auto_mitosis(gloss=gloss or f"nursery_{self.spawn_count + 1}", source_tag=source_tag)
+            spawned = True
+
+        ch = self.channels[channel_id]
+        p_joint = self.joint_nullspace_projector()
+        k_proj = p_joint @ k
+        denom = float((k_proj * k_proj).sum().item())
+        if denom > 1e-12:
+            err = v - (ch.weight @ k)
+            # Update lies strictly inside P_joint: Delta_W K_protected == 0 identically
+            delta_w = torch.outer(err, k_proj) / denom
+            ch.weight = ch.weight + delta_w
+
+        if protect_anchor:
+            tap = self.taps[tap_name]
+            tap.protected_keys.append(k.clone())
+            tap.protected_vals.append(v.clone())
+        if gloss and not ch.gloss:
+            ch.gloss = gloss
+        return {"status": "WRITTEN", "channel_id": channel_id, "spawned": spawned}
+
+    def independent_merge_control(
+        self,
+        edits: List[Tuple[str, Tensor, Tensor]],
+        channel_id: int = 0,
+    ) -> Tensor:
+        """Deliberately flawed per-tap independent merge control demonstrating Double Collapse."""
+        w = self.channels[channel_id].weight.clone()
+        delta_sum = torch.zeros_like(w)
+        for tap_name, raw_key, value in edits:
+            k = self.project_key(tap_name, raw_key).reshape(self.d_k)
+            v = value.to(dtype=torch.float64).reshape(self.d_out)
+            # Bug: projects only against its OWN tap's keys, ignoring other taps!
+            tap = self.taps[tap_name]
+            k_own = (
+                torch.stack([pk.reshape(self.d_k) for pk in tap.protected_keys], dim=1)
+                if tap.protected_keys
+                else torch.zeros((self.d_k, 0), dtype=torch.float64)
+            )
+            p_own = nullspace_projector(k_own)
+            k_p = p_own @ k
+            denom = float((k_p * k_p).sum().clamp_min(1e-12).item())
+            err = v - (w @ k)
+            delta_sum = delta_sum + torch.outer(err, k_p) / denom
+        return w + delta_sum
+
+    def consolidate_nrem_shy(
+        self,
+        tap_name: str,
+        raw_keys: Tensor,
+        values: Tensor,
+        use_shy: bool = True,
+        sv_ratio_thresh: float = 0.08,
+    ) -> Dict[str, object]:
+        """NREM consolidation with optional SHY SVD compaction BEFORE the 50% split check."""
+        k_mat = torch.stack([self.project_key(tap_name, rk).reshape(self.d_k) for rk in raw_keys], dim=1)
+        v_mat = values.to(dtype=torch.float64).T  # (d_out, N)
+        compaction_ratio = 0.0
+        if use_shy:
+            k_mat, v_mat, compaction_ratio = shy_compact_episodes(k_mat, v_mat, sv_ratio_thresh=sv_ratio_thresh)
+        spawns_before = self.spawn_count
+        written = 0
+        for j in range(k_mat.shape[1]):
+            res = self.write_episode(
+                tap_name=tap_name,
+                raw_key=k_mat[:, j] if tap_name not in self.taps else (k_mat[:, j] @ self.taps[tap_name].procrustes_r.T),
+                value=v_mat[:, j],
+                protect_anchor=True,
+                allow_mitosis=True,
+                surprise_exceeded=True,
+            )
+            if res["status"] == "WRITTEN":
+                written += 1
+        return {
+            "episodes_in": int(raw_keys.shape[0]),
+            "episodes_after_shy": int(k_mat.shape[1]),
+            "compaction_ratio": compaction_ratio,
+            "written": written,
+            "spawns": self.spawn_count - spawns_before,
+        }
+
+    def auto_mitosis(
+        self,
+        gloss: str = "",
+        source_tag: SourceTag = "SELF_PERCEPT",
+    ) -> int:
+        """Spawn a zero-shock IMMATURE_NURSERY daughter channel (Delta_W_out == 0.0)."""
+        new_id = len(self.channels)
+        ch = HolonChannel(
+            channel_id=new_id,
+            weight=torch.zeros((self.d_out, self.d_k), dtype=torch.float64),
+            maturity="IMMATURE_NURSERY",
+            gloss=gloss,
+            source_tag=source_tag,
+        )
+        self.channels.append(ch)
+        self.spawn_count += 1
+        if len(self.channels) <= self.budget.max_hot_slots:
+            self.budget.hot_slots = len(self.channels)
+        else:
+            self.budget.hot_slots = self.budget.max_hot_slots
+            self.budget.cold_slots += 1
+        return new_id
+
+    def forget_episode(
+        self,
+        tap_name: str,
+        anchor_idx: int,
+        channel_id: int = 0,
+    ) -> Dict[str, object]:
+        """0.85 rank-guarded oblique nullspace forgetting preserving all sibling anchors."""
+        tap = self.taps[tap_name]
+        k_target = tap.protected_keys[anchor_idx].reshape(self.d_k)
+        v_target = tap.protected_vals[anchor_idx].reshape(self.d_out)
+
+        # Build K_keep containing ALL sibling anchors across ALL taps except the forgotten one
+        keep_cols: List[Tensor] = []
+        for t_name, t_obj in self.taps.items():
+            for i, pk in enumerate(t_obj.protected_keys):
+                if t_name == tap_name and i == anchor_idx:
+                    continue
+                keep_cols.append(pk.reshape(self.d_k, 1))
+        k_keep = torch.cat(keep_cols, dim=1) if keep_cols else torch.zeros((self.d_k, 0), dtype=torch.float64)
+        rank_keep = 0
+        if k_keep.shape[1] > 0:
+            s = torch.linalg.svdvals(k_keep)
+            rank_keep = int((s > 1e-10 * max(1.0, float(s[0].item()))).sum().item())
+
+        pre_split = False
+        if rank_keep >= int(self.forget_guard_frac * self.d_k):
+            self.auto_mitosis(gloss="pre_forget_guard")
+            pre_split = True
+
+        p_keep = nullspace_projector(k_keep)
+        k_obl = p_keep @ k_target
+        denom = float((k_obl * k_obl).sum().item())
+        if denom > 1e-12:
+            # Erase projection of v_target strictly along null(K_keep^T)
+            ch = self.channels[channel_id]
+            ch.weight = ch.weight - torch.outer(v_target, k_obl) / denom
+        tap.protected_keys.pop(anchor_idx)
+        tap.protected_vals.pop(anchor_idx)
+        self.prune_count += 1
+        return {"pre_split": pre_split, "rank_keep": rank_keep, "erased": denom > 1e-12}
+
+    def snapshot(self) -> Dict[str, object]:
+        return {
+            "channels": copy.deepcopy(self.channels),
+            "taps": {n: copy.deepcopy(t) for n, t in self.taps.items()},
+            "quarantine": copy.deepcopy(self.quarantine_episodes),
+            "spawn_count": self.spawn_count,
+            "prune_count": self.prune_count,
+            "budget": copy.deepcopy(self.budget),
+        }
+
+    def restore(self, snap: Dict[str, object]) -> None:
+        self.channels = snap["channels"]  # type: ignore[assignment]
+        self.taps = snap["taps"]  # type: ignore[assignment]
+        self.quarantine_episodes = snap["quarantine"]  # type: ignore[assignment]
+        self.spawn_count = int(snap["spawn_count"])  # type: ignore[arg-type]
+        self.prune_count = int(snap["prune_count"])  # type: ignore[arg-type]
+        self.budget = snap["budget"]  # type: ignore[assignment]
+
+
+__all__ = [
+    "SourceTag",
+    "ChannelMaturity",
+    "fit_orthogonal_procrustes",
+    "Rank2CayleyContextSpinor",
+    "HolonTap",
+    "HolonChannel",
+    "MoRAMBudget",
+    "nullspace_projector",
+    "shy_compact_episodes",
+    "Holon",
+]

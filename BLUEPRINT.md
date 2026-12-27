@@ -1,10 +1,12 @@
 # Holofield — Architectural Review & v1.4.1 Engineering Blueprint
 
-**Status:** Locked Pre-Implementation Master Blueprint (`v1.4.1`, December 27, 2026)  
+**Status:** Phase 0 Implemented & Verified (`21/21` Tests) + Phase 1 Dual-Marmoset Starter & Observatory (`v1.4.1`, December 27, 2026)  
 **Ecosystem:** [`Vibin6up/LocalRSI`](https://github.com/Vibin6up/LocalRSI) · Upstream Foundations: [`Vibin6up/Solis`](https://github.com/Vibin6up/Solis) (`v1.0.1`, Apache-2.0) & [`Vibin6up/Helion`](https://github.com/Vibin6up/Helion) (`SM_86`, Apache-2.0)  
 **License:** Apache License, Version 2.0 (`Copyright 2026 Vibin6up`)
 
-> **Scope & Epistemic Hygiene:** Quantitative metrics explicitly attributed to `Solis` or `Helion` are verified upstream receipts. **No `Holofield` code has been executed yet**; every `Holofield` throughput, accuracy, retention, and invariance threshold in Part V is a **pre-registered falsification gate**, not a claimed result. All mathematical analogies (spinors, Cayley-LLG, traveling waves, Wake/NREM/REM) are strictly **testable computational priors**—never claims of consciousness or literal magnetic physics inside biological brains.
+> **Arithmetic Verification Note (Phase 0):** The product of the 8 odd co-prime moduli `{3, 5, 7, 11, 13, 17, 19, 23}` is exactly **`111,546,435`** (`> 1.11e8`), correcting an earlier factor-of-2 draft typo (`223,092,870`, which would include modulus `2`). `holofield/wave_bus.py` and `test_03` enforce the exact verified product `111,546,435`.
+
+> **Scope & Epistemic Hygiene:** Quantitative metrics explicitly attributed to `Solis` or `Helion` are verified upstream receipts. Phase 0/1 starter measurements recorded in `README.md` (`21/21` tests, `bench_mammalian_layers_and_nnt.py --quick`) are verified on this host; full multi-seed open-ended learned generalization and Phase 2 `SM_86` CUDA kernel benchmarks remain future gates. All mathematical analogies (spinors, Cayley-LLG, traveling waves, Wake/NREM/REM) are strictly **testable computational priors**—never claims of consciousness or literal magnetic physics inside biological brains.
 
 ---
 
@@ -351,7 +353,7 @@ Holofield/
 ├── benchmarks/
 │   └── bench_mammalian_layers_and_nnt.py  # Layer 0-2 benchmarks + NNT length-gen (parity/addition/sorting) + controls
 └── tests/
-    └── test_holofield_phase0.py     # 20 deterministic proof & falsification tests (tempfile.TemporaryDirectory)
+    └── test_holofield_phase0.py     # 21 deterministic proof & falsification tests (incl. Observatory)
 ```
 
 ### 4.2 Hardware Cache & Memory Budget

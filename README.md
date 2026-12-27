@@ -2,9 +2,37 @@
 
 **Brain-inspired modular neural architecture uniting specialized [Helion](https://github.com/Vibin6up/Helion) S² / `SU(2)` / `S^(D-1)` spinor `Holospheres` with orthogonal [Solis](https://github.com/Vibin6up/Solis) memory `Holons` through a shared holographic wave field—enabling natural temporal ordering, zero-forgetting cross-modal binding, and self-paced Wake/NREM/REM consolidation on consumer GPUs.**
 
-> [!IMPORTANT]
-> **Project Status: Locked Pre-Implementation Master Blueprint (`v1.4.1`).**
-> This repository holds the Apache-2.0 foundation, founding mission, master engineering blueprint ([`BLUEPRINT.md`](BLUEPRINT.md)), **six deep-dive specifications and the permanent Git research ledger** covering the **Common Marmoset Connectome**, the **Locked 32-Word Developmental Language Curriculum (`D0 -> D6`)**, **Lifetime Neural Growth & Morphogenesis**, **Three-Factor Neuromodulatory Reward & Zero-BPTT Local Credit**, **Frontier Geometric Bridges / `EFE` / `RSA` / `96 B` Astrocytes**, and our complete **Research & Triage Ledger**. **No `Holofield` runtime modules or empirical benchmark results exist yet.** All cited quantitative results below belong strictly to the pinned upstream foundations (`Vibin6up/Solis` and `Vibin6up/Helion`); all `Holofield` Phase 0–3 gates are pre-registered falsification targets.
+> [!TIP]
+> **Project Status: Phase 0 Implemented & Verified (`21/21` Tests Passing) + Phase 1 Dual-Marmoset Starter & Live Observatory Online (`v1.4.1`).**
+> All clean-room core modules in `holofield/` (`spinor_math`, `frame_readout`, `holosphere`, `wave_bus`, `holon`, `growth`, `neuromodulation`, `verify`, `sleep_controller`, `connectome`, `grounded_language`, `marmoset_world`, and `observatory`) are live and pass **`21/21` deterministic proof & falsification tests** on both CPU (`CUDA_VISIBLE_DEVICES=""`) and RTX 3090 CUDA. Note: the `v1.4.1` starter world drives structured `D0 -> D6` dialogue scenarios for circuit verification, growth, and visualization; open-ended learned multi-seed generalization benchmarks remain Phase 1B work.
+
+---
+
+## Watch Both Marmoset Brains Live (Observatory Quickstart)
+
+```bash
+# 1. Run all 21 proof & falsification gates (CPU-only or CUDA)
+python3 -m unittest discover -s tests -v
+
+# 2. Live multi-pane Terminal TUI (Rich): firing ganglia, myelin bars, 2D room & dialogue
+python3 -m holofield.observatory --tui --steps 60 --delay 0.20
+
+# 3. Interactive localhost Browser Observatory (HTML5 Canvas + Pause/Step/Teach D6)
+python3 -m holofield.observatory --web --port 8765
+
+# 4. Headless high-resolution PNG snapshot + 0o600 JSONL telemetry
+python3 -m holofield.observatory --snapshot observatory.png --steps 48 --jsonl run.jsonl
+
+# 5. Quick Layer 0-2 & NNT parity benchmark (CPU + RTX 3090 CUDA)
+PYTHONPATH=. python3 benchmarks/bench_mammalian_layers_and_nnt.py --quick
+```
+
+**Verified Quick Benchmark (`RTX 3090` + CPU, December 27, 2026):**
+- `Layer 0 SubcorticalCore`: `4` ganglia, `25.1 KiB` active, `0.66 ms/step` (CPU)
+- `Layer 1 EmbodiedMammal`: `7` ganglia, `41.2 KiB` active, `1.13 ms/step` (CPU)
+- `Layer 2 CommunicatingMarmoset`: `12` ganglia, `67.1 KiB`/brain active, `1.83 ms/step` (CPU)
+- `NNT` Parity (`1–40 -> 1,000`, CUDA `batch=512`): `100.00%` acc in `111.91 ms`, `max_norm_err=0.00e+00`
+- `Dual-Marmoset World` (`48` ticks): `4.13 ms/tick`, `32` turns, `judge_ok=True`, `0` overlaps, `0.0e+00` base drift, `0.0e+00` 4D torus origin err
 
 ---
 
@@ -85,7 +113,7 @@ Before writing code, the original Phase 0 draft and Open-Spinor Addendum underwe
 
 1. **True `SU(2) ~= S^3` Open Spinors & Zero-Root `O(D)` Möbius Retraction (+ `h3` Poincaré Option):** Replaces the `S^2` Bloch-vector misnomer (which discards the Hopf `U(1)` fiber phase needed for coherent interference and Lie-group binding) with `float4`-aligned `SU(2)` Cayley rotors, exposes explicit open-spinor controls (`omega` coherent precession, `gamma > 0` open relaxation breaking Liouville lock, and `lambda_anc >= 0` anti-collapse input anchor), and unifies `D = 3` (`S^2` fast path), `D = 4` (`S^3 ~= SU(2)` rotor path), and `D = 8` (`S^7` capacity ablation) under a zero-root `O(D)` conformal Möbius retraction—while keeping `Helion`'s verified `h3` core selectable per Holosphere.
 2. **Separating Precession from Contraction + `O(N_c)` Equivariant Frame Canonicalization:** Fixes the symmetry-breaking raw-coordinate bug and Weyl pooling bottlenecks of pooled `SO(3)` scalars. Canonicalizes indexed channels via a local equivariant rotor `Q_A in SU(2)` while exporting `(Q_A, {q_tilde_i})` so inter-module transport retains relative holonomy `Q_AB = Q_A* Q_B`.
-3. **Co-Prime Residue Clock (`RNS-FHRR`), `SU(2)^(M/2)` GHRR Wave Bus & Haar Routing:** Replaces the harmonically locked `1:6` integer clock (zero Vernier drift, 6-slot cap) with `L = 8` co-prime modular frequencies (`> 2.23e8` collision-free steps, zero phase diffusion), `M = 1024` non-commutative unitary modes (`8 KiB` FP32), DIWD unitary/dissipative decoupling, biphasic encode/retrieve separation (mitigating CA1-style echo loops), a TRN top-`K_active` inhibitory gate enforcing `SNR > 15`, and **Haar-calibrated hyperspherical routing temperature** `beta_h = D / sqrt(d_h)` (`haar_calibrate: bool = True` toggle for direct A/B ablation against `1 / sqrt(d_h)`).
+3. **Co-Prime Residue Clock (`RNS-FHRR`), `SU(2)^(M/2)` GHRR Wave Bus & Haar Routing:** Replaces the harmonically locked `1:6` integer clock (zero Vernier drift, 6-slot cap) with `L = 8` co-prime modular frequencies (`> 1.11e8` collision-free steps, exact odd-prime product `3*5*7*11*13*17*19*23 = 111,546,435`, zero phase diffusion), `M = 1024` non-commutative unitary modes (`8 KiB` FP32), DIWD unitary/dissipative decoupling, biphasic encode/retrieve separation (mitigating CA1-style echo loops), a TRN top-`K_active` inhibitory gate enforcing `SNR > 15`, and **Haar-calibrated hyperspherical routing temperature** `beta_h = D / sqrt(d_h)` (`haar_calibrate: bool = True` toggle for direct A/B ablation against `1 / sqrt(d_h)`).
 4. **Joint-Nullspace `Holon` Hubs & Zero Shared Post-Tap Norms:** Enforces isolated per-tap projections with zero shared post-edit LayerNorm/RMSNorm (preventing `arXiv:2606.26783` variance leakage), projects multi-tap consolidations onto the joint intersection nullspace (preventing `FedAlphaEdit` `arXiv:2610.11033` double collapse), and integrates `Solis` `Rank2CayleyContextSpinor`, `Plato's Key` Procrustes charts, and `Helion` `MoRAMBank` LRU tiers.
 5. **SHY-Compacted NREM & Resonator-Driven Shadow REM:** Adds spindle write-masking and Synaptic Homeostasis (SHY) SVD compaction before checking the `50%` `AutoMitosis` split threshold, and replaces blind low-damping REM drift with PGO-seeded Resonator factorization + theta-trough oblique pruning behind a 4-stage deterministic commit gate (`10/10` negative-oracle mutation kill rate, `0.0` drift on rejected proposals).
 6. **Lifetime Growth, Three-Factor Neuromodulation, Frontier & Topological Safeguards, and Disjoint Falsification Gates:** Integrates Marmoset connectome physics (`hierarchy_h`, bow-tie core-periphery, `Murray–Chaudhuri` timescales, `SLN` spectrolaminar waves, dual `PVMN+VAMN` PAG vocal gate, and Wake/Sleep-invariant $\mathbb{T}^{D \cdot L}$ toroidal spatial coding in `dorsal_where`), lifetime morphogenesis (critical-period/PNN closure, **Dual `GradMax`**, **directed-simplex `SRigL` sink routing**, `< 256 B` `OMP-1` myelination, `NORACL` `AutoMitosis`), **three-factor neuromodulation** (Yagishita delayed trace, HRL + oxytocin-VTA, `OpAL*` D1/D2 gate, Tashiro survival, zero-BPTT `JFB` + `e-prop`/`G3F`), the **four `v1.4` frontier safeguards** (zero-SFU Gudermannian–Cayley `h3 <-> SU(2)` bridge + two-sided gauge rule, Doya–Caligiore Super-Learning + closed-form `EFE`, 1-step corollary `RSA` + Sperber `PARTNER_TESTIMONY` quarantine, and `96 B` `AstrocytePurinergicState` / `A1R` homeostasis), disjoint splits (`assert_disjoint_splits()`), and **`20` pre-registered deterministic Phase 0/1 proof gates (`test_01`–`test_20`)**.

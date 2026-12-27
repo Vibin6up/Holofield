@@ -1,0 +1,183 @@
+# Copyright 2026 Vibin6up
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""O(N_c) EquivariantFrameReadout with relative holonomy Q_AB and two-sided h3 gauge.
+
+Addresses:
+  - Villar et al. (2021) / Weyl completeness: preserves full indexed geometry & chirality.
+  - Puny et al. (2022): canonical equivariant frame transport (Q_A, {q_tilde_i}).
+  - Reimann et al. (2017): optional anchor weights sourced from directed-simplex sink spinors.
+  - Holofield v1.4 gauge rule: lifted h3 packets MUST canonicalize via two-sided conjugation
+    Q_A* Phi_GC(y) Q_A so hyperbolic tree-depth q0 = sech(sqrt(c) d_H) stays frame-invariant.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Tuple
+
+import torch
+import torch.nn as nn
+from torch import Tensor
+
+from holofield.spinor_math import (
+    hopf_project_s2,
+    poincare_to_su2_cayley,
+    quat_conj,
+    quat_mul,
+    solid_angle_van_oosterom,
+)
+
+
+@dataclass
+class FramePacket:
+    """Paired equivariant packet emitted onto HolographicWaveBus / Holon taps."""
+
+    frame_rotor: Tensor  # Q_A in SU(2), shape (..., 4)
+    canonical_states: Tensor  # q_tilde_i in SU(2) or s_tilde_i in S^2, shape (..., N_c, D)
+    sink_solid_angles: Tensor | None = None
+
+
+def relative_holonomy(q_frame_a: Tensor, q_frame_b: Tensor) -> Tensor:
+    """Compute diagonal-SU(2)-invariant relative holonomy Q_AB = Q_A* Q_B."""
+    return quat_mul(quat_conj(q_frame_a), q_frame_b)
+
+
+def canonicalize_su2_frame(
+    q: Tensor,
+    anchor_weights: Tensor | None = None,
+    eps: float = 1e-8,
+) -> Tuple[Tensor, Tensor]:
+    """Sign-free, branch-cut-free SU(2) canonicalization from sink-weighted spinors.
+
+    Under any left action q_i -> U q_i (U in SU(2), including -I), the normalized
+    linear combination Q_A = sum(w_i q_i) / ||sum(w_i q_i)|| transforms as Q_A -> U Q_A,
+    so q_tilde_i = Q_A* q_i is exact-invariant to machine precision and smooth for gradcheck.
+
+    Args:
+        q: Unit spinors (..., N_c, 4).
+        anchor_weights: Non-negative sink weights (N_c,) or (..., N_c). Defaults to channel 0-biased.
+    Returns:
+        (Q_A, q_tilde) with shapes (..., 4) and (..., N_c, 4).
+    """
+    n_c = q.shape[-2]
+    if anchor_weights is None:
+        # Smooth non-uniform default favoring low-index / sink channels without cancellation
+        w = torch.linspace(1.0, 0.25, n_c, dtype=q.dtype, device=q.device)
+        w = w / w.sum()
+    else:
+        w = anchor_weights.to(dtype=q.dtype, device=q.device)
+        w = w / w.sum(dim=-1, keepdim=True).clamp_min(eps)
+    while w.ndim < q.ndim - 1:
+        w = w.unsqueeze(0)
+
+    comb = (w.unsqueeze(-1) * q).sum(dim=-2)  # (..., 4)
+    norm_c = torch.sqrt((comb * comb).sum(dim=-1, keepdim=True) + eps * eps)
+    # Smooth fallback to first channel if weighted sum cancels near zero
+    q0_fallback = q[..., 0, :]
+    use_fallback = (comb * comb).sum(dim=-1, keepdim=True) < (1e-6)
+    raw = torch.where(use_fallback, q0_fallback, comb)
+    norm_r = torch.sqrt((raw * raw).sum(dim=-1, keepdim=True) + 1e-24)
+    q_frame = raw / norm_r
+    # Expand frame conjugate to match N_c
+    q_tilde = quat_mul(quat_conj(q_frame).unsqueeze(-2).expand_as(q), q)
+    return q_frame, q_tilde
+
+
+def canonicalize_h3_two_sided(
+    y: Tensor,
+    q_frame: Tensor,
+    c: float = 1.0,
+) -> Tensor:
+    """Mandatory two-sided conjugation gauge for lifted Poincare-ball states.
+
+    Computes q_tilde(y) = Q_A* Phi_GC(y) Q_A === Phi_GC(F_A^T y).
+    Unlike one-sided left multiplication, scalar tree-depth q0 = sech(sqrt(c) d_H)
+    remains strictly frame-invariant under any rotation R = Ad(U) in SO(3).
+    """
+    q_lifted = poincare_to_su2_cayley(y, c=c)
+    qf = q_frame
+    while qf.ndim < q_lifted.ndim:
+        qf = qf.unsqueeze(-2)
+    qf = qf.expand_as(q_lifted)
+    return quat_mul(quat_mul(quat_conj(qf), q_lifted), qf)
+
+
+def canonicalize_so3_gram_schmidt(
+    s: Tensor,
+    w1: Tensor | None = None,
+    w2: Tensor | None = None,
+    eps: float = 1e-12,
+) -> Tuple[Tensor, Tensor]:
+    """Differentiable O(N_c) right-handed SO(3) frame canonicalization for S^2 vectors."""
+    n_c = s.shape[-2]
+    if w1 is None:
+        w1 = torch.zeros(n_c, dtype=s.dtype, device=s.device)
+        w1[0] = 1.0
+    if w2 is None:
+        w2 = torch.zeros(n_c, dtype=s.dtype, device=s.device)
+        w2[min(1, n_c - 1)] = 1.0
+    a1 = (w1.view(*([1] * (s.ndim - 2)), n_c, 1) * s).sum(dim=-2)
+    a2 = (w2.view(*([1] * (s.ndim - 2)), n_c, 1) * s).sum(dim=-2)
+    e1 = a1 / torch.sqrt((a1 * a1).sum(dim=-1, keepdim=True) + eps)
+    proj = (a2 * e1).sum(dim=-1, keepdim=True) * e1
+    u2 = a2 - proj
+    e2 = u2 / torch.sqrt((u2 * u2).sum(dim=-1, keepdim=True) + eps)
+    e3 = torch.linalg.cross(e1, e2, dim=-1)
+    frame = torch.stack((e1, e2, e3), dim=-1)  # (..., 3, 3), columns are basis vectors
+    s_tilde = torch.einsum("...ij,...ni->...nj", frame, s)
+    return frame, s_tilde
+
+
+class EquivariantFrameReadout(nn.Module):
+    """O(N_c) complete equivariant readout using optional directed-simplex sink weights."""
+
+    def __init__(
+        self,
+        n_channels: int,
+        sink_weights: Tensor | None = None,
+        compute_solid_angles: bool = False,
+        dtype: torch.dtype = torch.float32,
+    ) -> None:
+        super().__init__()
+        self.n_channels = n_channels
+        self.compute_solid_angles = compute_solid_angles
+        if sink_weights is None:
+            init_w = torch.linspace(1.0, 0.25, n_channels, dtype=dtype)
+        else:
+            init_w = sink_weights.to(dtype=dtype).clone()
+        init_w = init_w / init_w.sum().clamp_min(1e-8)
+        self.register_buffer("sink_weights", init_w)
+
+    def update_sink_weights(self, sink_scores: Tensor) -> None:
+        """Update anchor emphasis from Reimann et al. (2017) sink-spinor scores."""
+        w = torch.softmax(sink_scores.to(dtype=self.sink_weights.dtype), dim=-1)
+        self.sink_weights.copy_(w)
+
+    def forward(self, q: Tensor) -> FramePacket:
+        q_frame, q_tilde = canonicalize_su2_frame(q, anchor_weights=self.sink_weights)
+        omega = None
+        if self.compute_solid_angles and q.shape[-2] >= 3:
+            s = hopf_project_s2(q_tilde)
+            omega = solid_angle_van_oosterom(s[..., 0, :], s[..., 1, :], s[..., 2, :])
+        return FramePacket(frame_rotor=q_frame, canonical_states=q_tilde, sink_solid_angles=omega)
+
+
+__all__ = [
+    "FramePacket",
+    "relative_holonomy",
+    "canonicalize_su2_frame",
+    "canonicalize_h3_two_sided",
+    "canonicalize_so3_gram_schmidt",
+    "EquivariantFrameReadout",
+]
