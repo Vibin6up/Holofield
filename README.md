@@ -184,7 +184,7 @@ See [`NOTICE`](NOTICE) and [`BLUEPRINT.md`](BLUEPRINT.md) Part II for complete c
 
 ## Special Thanks
 
-Special thanks to [@cirnosad](https://x.com/cirnosad) on X for dropping a few breadcrumbs along the way.
+Special thanks to [@cirnosad](https://x.com/cirnosad) on X for SpinorFlow and for dropping a few breadcrumbs along the way.
 
 ---
 
