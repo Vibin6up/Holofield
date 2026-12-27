@@ -1070,6 +1070,43 @@ class AutonomousMarmosetAgent:
                 directive = "drink"
                 self.belief.directive_target = "drink"
                 self.belief.directive_ttl = 8
+            else:
+                has_n = "north" in toks
+                has_s = "south" in toks
+                has_e = "east" in toks
+                has_w = "west" in toks
+                if has_n and has_w:
+                    directive = "quad_nw"
+                    self.belief.directive_target = "quad_nw"
+                    self.belief.directive_ttl = 14
+                elif has_n and has_e:
+                    directive = "quad_ne"
+                    self.belief.directive_target = "quad_ne"
+                    self.belief.directive_ttl = 14
+                elif has_s and has_w:
+                    directive = "quad_sw"
+                    self.belief.directive_target = "quad_sw"
+                    self.belief.directive_ttl = 14
+                elif has_s and has_e:
+                    directive = "quad_se"
+                    self.belief.directive_target = "quad_se"
+                    self.belief.directive_ttl = 14
+                elif has_n:
+                    directive = "dir_north"
+                    self.belief.directive_target = "dir_north"
+                    self.belief.directive_ttl = 6
+                elif has_s:
+                    directive = "dir_south"
+                    self.belief.directive_target = "dir_south"
+                    self.belief.directive_ttl = 6
+                elif has_e:
+                    directive = "dir_east"
+                    self.belief.directive_target = "dir_east"
+                    self.belief.directive_ttl = 6
+                elif has_w:
+                    directive = "dir_west"
+                    self.belief.directive_target = "dir_west"
+                    self.belief.directive_ttl = 6
 
         feedback = 0.0
         if raw_toks and raw_toks[-1] == "yes":
@@ -1322,20 +1359,46 @@ class AutonomousMarmosetAgent:
             dtgt = self.belief.directive_target
             if dtgt == "wait":
                 return self._finalize_action(6)
-            if dtgt in self.belief.entities:
+            dpos: Tuple[float, float] | None = None
+            is_spatial_dir = False
+            if dtgt == "quad_nw":
+                dpos = (room_w * 0.25, room_h * 0.25)
+                is_spatial_dir = True
+            elif dtgt == "quad_ne":
+                dpos = (room_w * 0.75, room_h * 0.25)
+                is_spatial_dir = True
+            elif dtgt == "quad_sw":
+                dpos = (room_w * 0.25, room_h * 0.75)
+                is_spatial_dir = True
+            elif dtgt == "quad_se":
+                dpos = (room_w * 0.75, room_h * 0.75)
+                is_spatial_dir = True
+            elif dtgt == "dir_north":
+                dpos = (ax, max(0.6, ay - 2.5))
+                is_spatial_dir = True
+            elif dtgt == "dir_south":
+                dpos = (ax, min(room_h - 0.6, ay + 2.5))
+                is_spatial_dir = True
+            elif dtgt == "dir_east":
+                dpos = (min(room_w - 0.6, ax + 2.5), ay)
+                is_spatial_dir = True
+            elif dtgt == "dir_west":
+                dpos = (max(0.6, ax - 2.5), ay)
+                is_spatial_dir = True
+            elif dtgt in self.belief.entities:
                 dpos = self.belief.entities[dtgt].pos
-                if not _blocked_for_entity(dpos[0], dpos[1]):
-                    d_dist = math.hypot(dpos[0] - ax, dpos[1] - ay)
-                    if dtgt.endswith("_key") and d_dist < 1.25:
-                        self.belief.directive_ttl = 0
-                        self.belief.directive_target = None
-                        return self._finalize_action(5)
-                    if d_dist < 1.15:
-                        self.belief.directive_ttl = 0
-                        self.belief.directive_target = None
-                    else:
-                        raw_goal = dpos
-                        directive_active = True
+            if dpos is not None and not _blocked_for_entity(dpos[0], dpos[1]):
+                d_dist = math.hypot(dpos[0] - ax, dpos[1] - ay)
+                if (not is_spatial_dir) and dtgt.endswith("_key") and d_dist < 1.25:
+                    self.belief.directive_ttl = 0
+                    self.belief.directive_target = None
+                    return self._finalize_action(5)
+                if d_dist < (1.4 if is_spatial_dir else 1.15):
+                    self.belief.directive_ttl = 0
+                    self.belief.directive_target = None
+                else:
+                    raw_goal = dpos
+                    directive_active = True
 
         # 3. Reachable local drive satisfaction or spare ration pickup (never across a locked wall)
         if raw_goal is not None:

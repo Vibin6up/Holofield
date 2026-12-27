@@ -195,6 +195,31 @@ class TestPhase3CFourRoomAndHemispheres(unittest.TestCase):
         if aliases_before:
             self.assertGreater(w.brain_a.holons["LexicalSemanticHolon"].protected_rank(), 0)
 
+    def test_p3c_07_alphanumeric_multiword_alias_and_quadrant_directive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            w = DualMarmosetWorld(seed=3307, stage="D5", layout="4room", checkpoint_dir=tmp)
+            w.step()
+            r_teach = w.human_say("room1 := you go north west", target="both")
+            self.assertTrue(r_teach["ok"], r_teach)
+            self.assertEqual(r_teach["word"], "room1")
+            self.assertEqual(r_teach["definition"], "you go north west")
+            self.assertEqual(r_teach["base_drift"], 0.0)
+            self.assertIn("room1", w.judge.allowed_vocab)
+            self.assertEqual(w.agent_a.w_vocal.shape, (24, 35))
+
+            r_cmd = w.human_say("room1", target="A")
+            self.assertTrue(r_cmd["ok"])
+            self.assertEqual(r_cmd["directives"]["Marmoset-A"]["directive"], "quad_nw")
+            self.assertEqual(w.agent_a.belief.directive_target, "quad_nw")
+
+            ckpt = w.save_checkpoint()
+            assert ckpt is not None
+            w2 = DualMarmosetWorld(seed=1, stage="D0")
+            load_world_checkpoint(w2, ckpt)
+            self.assertEqual(w2.custom_aliases.get("room1"), "you go north west")
+            self.assertEqual(w2.agent_a.w_vocal.shape, (24, 35))
+            self.assertIn("room1", w2.judge.allowed_vocab)
+
 
 if __name__ == "__main__":
     unittest.main()

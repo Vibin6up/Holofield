@@ -24,6 +24,7 @@ learning plain UTF-8 Micro-English from babble via:
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Literal, Sequence, Tuple
@@ -470,16 +471,16 @@ class DualMarmosetWorld:
             return {"ok": False, "reason": "EMPTY"}
         tgt: Literal["both", "A", "B"] = target if target in ("both", "A", "B") else "both"
 
-        # Branch A: custom alias teaching (e.g. "water := blue drink")
+        # Branch A: custom alias teaching (e.g. "water := blue drink" or "room1 := you go north west")
         if ":=" in clean:
             lhs, rhs = clean.split(":=", 1)
             new_word = lhs.strip().lower()
             parts = [p for p in rhs.strip().lower().split() if p in self.lex_a.word_keys]
-            if not new_word.isalpha() or not (1 <= len(parts) <= 2):
-                return {"ok": False, "reason": "USE_FORMAT: word := seed1 [seed2]"}
+            if not re.match(r"^[a-z][a-z0-9_]{0,23}$", new_word) or not (1 <= len(parts) <= 6):
+                return {"ok": False, "reason": "USE_FORMAT: word := seed1 [seed2 ... up to 6]"}
             self.codec.register_alias(new_word, tuple(parts))
-            ra = self.lex_a.teach_d6_alias(new_word, parts[0], parts[-1])
-            rb = self.lex_b.teach_d6_alias(new_word, parts[0], parts[-1])
+            ra = self.lex_a.teach_alias(new_word, parts)
+            rb = self.lex_b.teach_alias(new_word, parts)
             self.judge.allowed_vocab.add(new_word)
             self.agent_a.teach_spoken_word(new_word, parts)
             self.agent_b.teach_spoken_word(new_word, parts)

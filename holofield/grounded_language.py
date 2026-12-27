@@ -353,17 +353,21 @@ class LexicalAnchorMemory:
                 max_d = d
         return max_d
 
-    def teach_d6_alias(self, word: str, part_a: str, part_b: str) -> Dict[str, object]:
-        """Stage D6 live human teaching: e.g. 'hungry := need food' via AutoMitosis."""
-        v_comp = 0.5 * (self.word_vals[part_a] + self.word_vals[part_b])
-        k_new = (self.word_keys[part_a] + self.word_keys[part_b])
+    def teach_alias(self, word: str, parts: Sequence[str]) -> Dict[str, object]:
+        """Teach a 1..6-word compositional alias via AutoMitosis with 0.0 base anchor drift."""
+        toks = [p for p in parts if p in self.word_keys]
+        if not toks:
+            raise ValueError(f"No known anchor tokens for alias '{word}'")
+        v_comp = torch.stack([self.word_vals[p] for p in toks], dim=0).mean(dim=0)
+        k_new = torch.stack([self.word_keys[p] for p in toks], dim=0).sum(dim=0)
         k_new = k_new / k_new.norm().clamp_min(1e-12)
+        defn = " ".join(toks)
         res = self.holon.write_episode(
             tap_name="lex",
             raw_key=k_new,
             value=v_comp,
             source_tag="HUMAN_TEACHER",
-            gloss=f"{word}:={part_a} {part_b}",
+            gloss=f"{word}:={defn}",
             protect_anchor=True,
             allow_mitosis=True,
             surprise_exceeded=True,
@@ -376,6 +380,10 @@ class LexicalAnchorMemory:
             "spawned": res["spawned"],
             "base_drift": self.max_base_drift(),
         }
+
+    def teach_d6_alias(self, word: str, part_a: str, part_b: str) -> Dict[str, object]:
+        """Stage D6 live human teaching: e.g. 'hungry := need food' via AutoMitosis."""
+        return self.teach_alias(word, (part_a, part_b))
 
 
 class HumanTranscriptJudge:

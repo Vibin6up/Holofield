@@ -528,8 +528,8 @@ def load_world_checkpoint(world: DualMarmosetWorld, path: str | Path) -> Dict[st
         parts = tuple(p for p in defn.split() if p in world.lex_a.word_keys)
         if parts:
             world.codec.register_alias(word, parts)
-            world.lex_a.teach_d6_alias(word, parts[0], parts[-1])
-            world.lex_b.teach_d6_alias(word, parts[0], parts[-1])
+            world.lex_a.teach_alias(word, parts)
+            world.lex_b.teach_alias(word, parts)
             if world.brain_a.holons["LexicalSemanticHolon"].protected_rank() == 0 or word not in world.agent_a._recorded_lexical_words:
                 world.agent_a.record_lexical_concept(word, parts, source_tag="HUMAN_TEACHER")
             if world.brain_b.holons["LexicalSemanticHolon"].protected_rank() == 0 or word not in world.agent_b._recorded_lexical_words:
