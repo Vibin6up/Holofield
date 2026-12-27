@@ -1,0 +1,9 @@
+import Lake
+open Lake DSL
+
+package HolofieldInvariants where
+  -- Self-contained Lean 4.14.0 invariant proofs for Holofield (zero Mathlib dependency).
+
+@[default_target]
+lean_lib HolofieldInvariants where
+  roots := #[`SU2CayleyNorm, `JointNullspace, `RNSClockPeriod, `GudermannianBridge]

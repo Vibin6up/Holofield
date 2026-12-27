@@ -3,15 +3,15 @@
 **Brain-inspired modular neural architecture uniting specialized [Helion](https://github.com/Vibin6up/Helion) S² / `SU(2)` / `S^(D-1)` spinor `Holospheres` with orthogonal [Solis](https://github.com/Vibin6up/Solis) memory `Holons` through a shared holographic wave field—enabling natural temporal ordering, zero-forgetting cross-modal binding, and self-paced Wake/NREM/REM consolidation on consumer GPUs.**
 
 > [!TIP]
-> **Project Status: Phase 0 + Phase 1B + Phase 1C + Phase 2A Persistence & Morphogenesis Live (`35/35` Tests Passing) + Mobile WiFi Observatory Online (`v1.5.0`).**
-> All clean-room modules in `holofield/` (`spinor_math`, `frame_readout`, `holosphere`, `wave_bus`, `holon`, `evidence_ledger`, `checkpoint`, `growth`, `neuromodulation`, `verify`, `sleep_controller`, `connectome`, `grounded_language`, `developmental_agent`, `marmoset_world`, and `observatory`) pass **`35/35` deterministic proof & falsification tests** on CPU (`CUDA_VISIBLE_DEVICES=""`) and RTX 3090 CUDA. Phase 2A promotes dynamic `wm_hold`, executive event-boundary belief revision (`MATCH_COLOR <-> INVERT_COLOR`), continuous sleep-cycle `SRigL`/`Tashiro`/`Dual GradMax` morphogenesis, `O(1)` ring buffers, and atomic `0o600` SHA-256 NVMe checkpoints with auto-resume into the live dual-Marmoset world and mobile Observatory.
+> **Project Status: FULL PHASE 2 COMPLETE (`40/40` Tests Passing, `139.5x` `SM_86` CUDA Speedup, `B=4,096` GPU Trainer, Lean `v4.14.0` Proofs) — `v2.0.0`.**
+> All clean-room modules in `holofield/` (`spinor_math`, `frame_readout`, `holosphere`, `wave_bus`, `holon`, `evidence_ledger`, `checkpoint`, `cuda_kernels`, `gpu_batched_world`, `growth`, `neuromodulation`, `verify`, `sleep_controller`, `connectome`, `grounded_language`, `developmental_agent`, `marmoset_world`, and `observatory`) pass **`40/40` deterministic proof & falsification tests** on both CPU-only and RTX 3090 CUDA, backed by **4 self-contained Lean `v4.14.0` formal proof modules** (`lean/HolofieldInvariants/`, zero Mathlib, zero `sorry`).
 
 ---
 
 ## Watch Both Marmoset Brains Live (Observatory Quickstart)
 
 ```bash
-# 1. Run all 35 proof & falsification gates (Phase 0 + 1B + 1C + 2A)
+# 1. Run all 40 proof & falsification gates (Phase 0 + 1B + 1C + 2A + 2B CUDA/Lean)
 python3 -m unittest discover -s tests -v
 
 # 2. Live multi-pane Terminal TUI (Rich): firing ganglia, myelin bars, 2D room & dialogue
@@ -29,6 +29,10 @@ PYTHONPATH=. python3 benchmarks/bench_mammalian_layers_and_nnt.py --quick
 
 # 6. Matched-budget Phase 1C Temporal Seating & Belief-Revision benchmark
 PYTHONPATH=. python3 benchmarks/bench_temporal_seating.py --quick
+
+# 7. Phase 2B RTX 3090 CUDA SM_86 kernel audit, B=4,096 GPU world & Lean SPEC_LOCK
+PYTHONPATH=. python3 benchmarks/bench_phase2b_gpu_and_lean.py
+(cd lean/HolofieldInvariants && lake build)
 ```
 
 **Verified Quick Benchmark (`RTX 3090` + CPU, December 27, 2026):**
@@ -37,6 +41,9 @@ PYTHONPATH=. python3 benchmarks/bench_temporal_seating.py --quick
 - `Layer 2 CommunicatingMarmoset`: `12` ganglia, `67.1 KiB`/brain active, `1.83 ms/step` (CPU)
 - `NNT` Parity (`1–40 -> 1,000`, CUDA `batch=512`): `100.00%` acc in `111.91 ms`, `max_norm_err=0.00e+00`
 - `Dual-Marmoset World` (`48` ticks): `4.13 ms/tick`, `32` turns, `judge_ok=True`, `0` overlaps, `0.0e+00` base drift, `0.0e+00` 4D torus origin err
+- **Phase 2B Fused `SM_86` `SU(2)` CUDA (`4,096 × 32 × 32` loops, RTX 3090):** **`0.113 ms`** vs `15.781 ms` PyTorch (**`139.46x` speedup**, **`37.1B` spin-steps/sec**, `57` regs, `1,280 B` SMEM, **`0 B` spills**, `max_parity_diff=1.01e-06`)
+- **Phase 2B `B = 4,096` GPU Batched Marmoset World (`120` ticks, `210.44 MiB` peak VRAM):** **`919,315` room-steps/sec**, contingent **`78.69%`** mean (**`97.46%`** best room, `24,641` doors opened) vs yoked **`25.46%`** (`+53.2 pp` causal gap)
+- **Lean `v4.14.0` (`lean/HolofieldInvariants/`):** `4/4` modules compiled offline (zero Mathlib, zero `sorry`, `SPEC_LOCK.json` verified)
 
 ---
 

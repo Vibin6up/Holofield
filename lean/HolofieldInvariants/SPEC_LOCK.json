@@ -1,0 +1,35 @@
+{
+  "package": "HolofieldInvariants",
+  "lean_version": "4.14.0",
+  "mathlib": false,
+  "theorems": {
+    "SU2CayleyNorm.lean": [
+      "qmul_normSq",
+      "cayley_rotor_normSq",
+      "cayley_step_preserves_scaled_norm",
+      "hopf_fiber_normSq"
+    ],
+    "JointNullspace.lean": [
+      "vecScale_length",
+      "dot_scale_left",
+      "dot_add_left",
+      "alphaedit_zero_interference",
+      "dual_gradmax_zero_step0_shock"
+    ],
+    "RNSClockPeriod.lean": [
+      "rns_period_exact",
+      "rns_lcm_exact",
+      "rns_crt_collision_free"
+    ],
+    "GudermannianBridge.lean": [
+      "gc_cayley_normSq",
+      "gc_positive_depth_clamp"
+    ]
+  },
+  "files": {
+    "SU2CayleyNorm.lean": "61781a6406b771bddfdb2c4e11086db501d1501b764b36527a972fee49a1a195",
+    "JointNullspace.lean": "fdfc94a39bfa4454862de260b1b5a643ced3e6db745a9072bdb0cd0af749d314",
+    "RNSClockPeriod.lean": "ac2633296c284c9d188f9d895357c99e7d798ab1c5d1fc0374eed536ce617691",
+    "GudermannianBridge.lean": "0b5571b8694574ab1b13d91836d440bee4f608d47c0fa3629de7e84e9beeb86b"
+  }
+}
