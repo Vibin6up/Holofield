@@ -1,6 +1,6 @@
-# Holofield — Architectural Review & v1.3 Engineering Blueprint
+# Holofield — Architectural Review & v1.4 Engineering Blueprint
 
-**Status:** Complete Pre-Implementation Design Suite (`v1.3`, December 27, 2026)  
+**Status:** Locked Pre-Implementation Master Blueprint (`v1.4`, December 27, 2026)  
 **Ecosystem:** [`Vibin6up/LocalRSI`](https://github.com/Vibin6up/LocalRSI) · Upstream Foundations: [`Vibin6up/Solis`](https://github.com/Vibin6up/Solis) (`v1.0.1`, Apache-2.0) & [`Vibin6up/Helion`](https://github.com/Vibin6up/Helion) (`SM_86`, Apache-2.0)  
 **License:** Apache License, Version 2.0 (`Copyright 2026 Vibin6up`)
 
@@ -69,6 +69,8 @@ Therefore, keeping $M$ "tiny" (e.g., $M = 16$–$32$) collapses routing whenever
 
 ## Part II — Synthesized Research Foundation (2025 – Dec 2026 & Classical Theory)
 
+> **Permanent Git Research Ledger:** For the complete 9-table triage archive covering every verified citation, DOI/arXiv ID, upstream `Solis`/`Helion` empirical baseline, bibliographic correction, and explicit `REJECTED` / `DEFERRED` decision, see [`docs/RESEARCH_LEDGER.md`](docs/RESEARCH_LEDGER.md).
+
 ### 2.1 Looped, Multi-Cell & Equilibrium Reasoning
 
 | Reference | Key Mechanism | Verified Constraint / Takeaway for `Holofield` |
@@ -125,6 +127,10 @@ Therefore, keeping $M$ "tiny" (e.g., $M = 16$–$32$) collapses routing whenever
 | **Frémaux & Gerstner** (2016); **Gerstner et al.** (2018); **Yagishita et al.** (*Science* 2014); **Tashiro et al.** (*Nature* 2006) | Three-factor eligibility traces, delayed `0.3–2.0 s` dopamine spine window, and cohort-competitive NMDA survival of newborn neurons. | Grounded in `holofield/neuromodulation.py` (`docs/NEUROMODULATION_AND_LOCAL_CREDIT.md`). |
 | **Keramati & Gutkin** (*eLife* 2014); **Yoshida et al.** (2024/2025 `arXiv:2507.04998`); **Hung et al.** (*Science* 2017); **Frank et al.** (2004); **Jaskir & Frank** (*eLife* 2023 `OpAL*`) | Multi-drive convex Homeostatic RL, PVN-oxytocin-to-VTA prosocial gating, and striatal D1 `Go` / D2 `No-Go` opponent actor learning. | Unified VTA RPE + fact-preserving avoidance inside `basal_action_gate`. |
 | **Murray** (*eLife* 2019 `RFLO`); **Bellec, Scherr, et al.** (*Nat. Commun.* 2020 `e-prop`); **Fung et al.** (*AAAI* 2022 `JFB`, `arXiv:2103.12803`); **Geng et al.** (2021); **Aslanoğlu** (Dec 2026 `G3F`) | Forward-only eligibility traces, 1-step Jacobian-free implicit descent, and grouped-eigenvalue wave-bus trace collapse. | Zero-BPTT $O(1)$-memory spatial & temporal credit assignment (`< 2.5 KiB`). |
+| **Doya** (*Neural Netw.* 1999, 2002; *Curr. Opin. Neurobiol.* 2000); **Caligiore et al.** (*Cerebellum* 2017; *NBR* 2019); **Friston et al.** (2015, 2017, Dec 2025 `arXiv:2512.21129`); **Parr et al.** (2022); **Hashash et al.** (June 2026 `arXiv:2606.22813`) | Tripartite Super-Learning (disynaptic cerebello-striatal bridge) & closed-form continuous Expected Free Energy (`EFE`). | Unifies foraging/detours and `?`/`where` queries without heuristic talking bonuses ([`docs/FRONTIER_BRIDGES_AND_SAFEGUARDS.md`](docs/FRONTIER_BRIDGES_AND_SAFEGUARDS.md) §2). |
+| **Gu et al.** (ICLR 2019); **Skopek et al.** (ICLR 2020); **Bachmann et al.** (ICML 2020); **Cho et al.** (`arXiv:2309.04082`); **Bdeir et al.** (ICLR 2024); **Woodward et al.** (`arXiv:2412.07033`); **Fu et al.** (`arXiv:2511.16828`) | Mixed-curvature $\kappa$-stereographic product manifolds bridging $\mathbb{B}^3_c$ and $S^3_+ \subset \mathrm{SU}(2)$. | Zero-SFU Gudermannian–Cayley bridge + two-sided conjugation gauge rule ([`docs/FRONTIER_BRIDGES_AND_SAFEGUARDS.md`](docs/FRONTIER_BRIDGES_AND_SAFEGUARDS.md) §1). |
+| **Frank & Goodman** (*Science* 2012); **Goodman & Frank** (*TICS* 2016); **Estienne et al.** (EMNLP 2025 `arXiv:2507.14063`); **Sperber et al.** (*Mind Lang.* 2010); **Johnson et al.** (1993); **Lin et al.** (Aug 2026 `arXiv:2608.19701`) | Rational Speech Acts (`RSA`), multi-turn CRSA, epistemic vigilance, source monitoring, & anti-echo arbitration. | `< 5 us` 1-step corollary `RSA` brevity/silence + `PARTNER_TESTIMONY` quarantine ([`docs/FRONTIER_BRIDGES_AND_SAFEGUARDS.md`](docs/FRONTIER_BRIDGES_AND_SAFEGUARDS.md) §3). |
+| **Araque et al.** (1999); **Halassa et al.** (*TMM* 2007; *Neuron* 2009; *Neuropharm.* 2009); **Peng et al.** (*Science* 2020); **Oliveira & Araque** (*Glia* 2022); **Kozachkov et al.** (*PNAS* 2023, 2025) | Astrocytic $\mathrm{Ca}^{2+}$ slow softmax normalization & purinergic adenosine (`A1R`) homeostatic sleep pressure. | `96 B` `AstrocytePurinergicState` with active late-Wake damping & SHY-coupled clearance ([`docs/FRONTIER_BRIDGES_AND_SAFEGUARDS.md`](docs/FRONTIER_BRIDGES_AND_SAFEGUARDS.md) §4). |
 
 ---
 
@@ -296,6 +302,15 @@ Full specification in [`docs/NEUROMODULATION_AND_LOCAL_CREDIT.md`](docs/NEUROMOD
 4. **Three-Factor `OMP-1` Myelination (`72 B`) & Tashiro Cohort-Competitive Survival:** Gates `OMP-1` thickening by $\max(0, \delta_t^{\mathrm{DA}})$ so unrewarded tics never myelinate. Newborn spinors and `IMMATURE_NURSERY` slots accumulate Yagishita-delayed NMDA coincidence credit $S_u(t)$ and face cohort-relative REM triage ($S_u \ge \theta_{\mathrm{surv}}\bar{S}_{\mathrm{cohort}}$) with **quiescent-period idle safety**.
 5. **Zero-BPTT Local Credit ($O(1)$ Loop Memory):** Runs all $K = 64\text{--}128$ damped Cayley loops in `no_grad()` to $q^\star$ and takes **1 differentiable tangent-Cayley `JFB` step** (`Fung et al., AAAI 2022`), propagated forward across time via `RFLO`/`e-prop` (`Murray 2019`; `Bellec, Scherr, et al. 2020`) at `Murray–Chaudhuri` rate $\gamma_g$ on `SRigL` active edges, plus **`G3F` grouped-eigenvalue wave-bus traces** (`Aslanoğlu, Dec 2026`, `< 512 B`).
 
+### 3.8 Frontier Geometric Bridges, Active Inference `EFE`, Corollary `RSA` & `96 B` Astrocytic Homeostasis
+
+Full specification in [`docs/FRONTIER_BRIDGES_AND_SAFEGUARDS.md`](docs/FRONTIER_BRIDGES_AND_SAFEGUARDS.md). Closes the four remaining architectural seams with zero heap bloat and zero BPTT:
+
+1. **Zero-SFU Gudermannian–Cayley Bridge (`h3 <-> SU(2)`, `spinor_math.py` + `frame_readout.py`):** Maps Poincaré-ball subgoals $\mathbf{y} \in \mathbb{B}^3_c$ ($c\|\mathbf{y}\|_2^2 \le 0.995$) bijectively onto the open hemisphere $S^3_+ \subset \mathrm{SU}(2)$ via $\Phi_{\mathrm{GC}}(\mathbf{y}) = \big((1 - c\|\mathbf{y}\|_2^2)/(1 + c\|\mathbf{y}\|_2^2),\, 2\sqrt{c}\mathbf{y}/(1 + c\|\mathbf{y}\|_2^2)\big)$ (`q_0 = sech(sqrt(c) d_H) >= 2.506e-3 > 0`, `0` SFUs, conformal pullback). Lifted `h3` packets **MUST** canonicalize via **two-sided conjugation** $\bar{Q}_A \Phi_{\mathrm{GC}}(\mathbf{y}) Q_A$ (never one-sided left multiplication, which corrupts tree depth $q_0$). Optional isometric $\Phi_{\mathrm{iso}}$ variant covers extreme leaf depths.
+2. **Doya–Caligiore Super-Learning & Closed-Form Continuous `EFE`:** Pairs cerebellar vector-error climbing-fiber residuals $\mathbf{e}_{\mathrm{CF}}$ (`beta_pi = beta_0 / (1 + ||e_CF||^2)` disynaptic precision shift) with a zero-Monte-Carlo continuous `EFE` objective combining homeostatic pragmatic drive ($\mathbf{H}_t = [\mathrm{Hunger}, \mathrm{Thirst}, P_{\mathrm{sleep}}]^\top$) and closed-form Shannon information gain $-\frac{1}{2}\ln\det(\mathbf{I} + \boldsymbol{\Sigma}_{s|\pi}\mathbf{J}_{o,a}^\top \boldsymbol{\Sigma}_{o,a}^{-1}\mathbf{J}_{o,a})$, unifying physical detours and `?`/`where` queries without heuristic talking bonuses.
+3. **1-Step Corollary `RSA` & Sperber Dual-Gate Epistemic Vigilance (`grounded_language.py` + `holon.py` + `verify.py`):** Evaluates partner-prior-weighted $L_0$ inside the existing `< 5 us` pre-vocal corollary pass to produce Gricean brevity (`"key"` vs. `"blue key"`) and silence when partner entropy vanishes. Tags incoming claims non-commutatively ($\mathbf{U}_{\mathrm{SRC}, s}\mathbf{U}_{\mathrm{TIME}, t}\mathbf{U}_{\mathrm{utt}}$), scores them with Beta reliability $R_{\mathrm{src}}(B) \times$ coherence $\times$ anti-echo $(1 - \mathbb{I}[\mathrm{prov}(c)=A]) \times$ decay, and quarantines `PARTNER_TESTIMONY` in `IMMATURE_NURSERY` / `AWAITING_ANCHOR` (`0.0` anchor drift).
+4. **`96 B` `AstrocytePurinergicState` (`wave_bus.py` + `sleep_controller.py`):** Stores `[z_{\mathrm{astro}, g}, A_g]` FP32 $\times 12$ ganglia. Slow astrocytic $\mathrm{Ca}^{2+}$ denominator $z_{\mathrm{astro}}$ tracks temporal query-key load (blocking broadcast capture without shared post-tap `Holon` norms); saturating adenosine $A(t) \in [0, 1]$ applies active late-Wake $A_1\mathrm{R}$ damping ($\mathbf{J}_g^{\mathrm{eff}} = \mathbf{J}_g/(1+\kappa_{A_1}A)$, $\gamma_g^{\mathrm{eff}} = \gamma_g(1+\kappa_\gamma A)$), drives `"me tired"` via `EFE`, and clears exponentially proportional to NREM SHY compaction $\rho_{\mathrm{compacted}}$.
+
 ---
 
 ## Part IV — Proposed Package Architecture & Hardware Memory Map
@@ -308,12 +323,14 @@ Holofield/
 ├── NOTICE                           # Attribution & clean-room citations (exists)
 ├── MISSION.md                       # LocalRSI-aligned founding mission (exists)
 ├── README.md                        # Repo overview & status (exists)
-├── BLUEPRINT.md                     # This v1.3 specification (exists)
+├── BLUEPRINT.md                     # This locked v1.4 master specification (exists)
 ├── docs/
 │   ├── MARMOSET_CONNECTOME_SPEC.md          # Callithrix atlas metadata, timescale, SLN, & PAG vocal specs (exists)
 │   ├── DEVELOPMENTAL_LANGUAGE_CURRICULUM.md # Locked 32-word seed lexicon & D0-D6 developmental curriculum (exists)
 │   ├── NEURAL_GROWTH_AND_MORPHOGENESIS.md   # Critical periods, Dual GradMax, SRigL, OMP-1 myelin & NORACL (exists)
-│   └── NEUROMODULATION_AND_LOCAL_CREDIT.md  # Three-factor reward, OpAL* D1/D2, Tashiro survival & zero-BPTT JFB/e-prop (exists)
+│   ├── NEUROMODULATION_AND_LOCAL_CREDIT.md  # Three-factor reward, OpAL* D1/D2, Tashiro survival & zero-BPTT JFB/e-prop (exists)
+│   ├── FRONTIER_BRIDGES_AND_SAFEGUARDS.md   # h3<->SU(2) GC bridge, EFE, 1-step RSA/vigilance & 96 B astrocytes (exists)
+│   └── RESEARCH_LEDGER.md                   # Permanent 9-table Git research & triage ledger (exists)
 ├── pyproject.toml                   # Phase 0: optional Solis/Helion extras
 ├── holofield/
 │   ├── __init__.py                  # Public exports
@@ -333,7 +350,7 @@ Holofield/
 ├── benchmarks/
 │   └── bench_mammalian_layers_and_nnt.py  # Layer 0-2 benchmarks + NNT length-gen (parity/addition/sorting) + controls
 └── tests/
-    └── test_holofield_phase0.py     # 16 deterministic proof & falsification tests (tempfile.TemporaryDirectory)
+    └── test_holofield_phase0.py     # 20 deterministic proof & falsification tests (tempfile.TemporaryDirectory)
 ```
 
 ### 4.2 Hardware Cache & Memory Budget
@@ -348,9 +365,13 @@ Holofield/
 | **Dual Layer 2 Marmoset Pair (Core + Active)** | **`~1.12 MiB`** (`~560 KiB` / brain) | **`~1.12 MiB`** | Fits 2+ independent brains inside L2 cache |
 | **Cold `Holon` Archive + `0600` Receipts** | Host RAM / NVMe / VRAM spill | Host RAM / NVMe (`+0` GPU VRAM in CPU mode) | Cold Storage |
 
-### 4.3 CPU-First Low-RAM Development Mode vs. `SM_86` GPU Deployment Profile
+### 4.3 CPU-First Low-RAM Development Mode, Day-1 Guardrails & `SM_86` GPU Deployment Profile
 
-- **CPU-First Build & Verification Mode (Host GPUs Busy / Low RAM):** Run all Phase 0 unit proofs (`16/16` tests) and early Phase 1 dual-Marmoset (`~1.12 MiB` active core) `D0–D6` curriculum tests strictly on CPU with `CUDA_VISIBLE_DEVICES=""`, `torch.set_num_threads(2)`, and `RLIMIT_AS <= 512 MiB` (`< 256 MiB` steady RSS, **`+0.00 MiB` GPU VRAM**).
+- **CPU-First Build & Verification Mode (Host GPUs Busy / Low RAM):** Run all Phase 0 unit proofs (`20/20` tests) and early Phase 1 dual-Marmoset (`~1.12 MiB` active core) `D0–D6` curriculum tests strictly on CPU with `CUDA_VISIBLE_DEVICES=""`, `torch.set_num_threads(2)`, and `RLIMIT_AS <= 512 MiB` (`< 256 MiB` steady RSS, **`+0.00 MiB` GPU VRAM**).
+- **Three Day-1 Engineering Guardrails (Zero Additional Research Required):**
+  1. *Split-Stream PRNG Determinism:* Use independent seeded RNG streams (`env`, `agent_a`, `agent_b`, `audit`, `sleep`) so enabling optional logging or ablation toggles never desynchronizes paired A/B comparisons or yoked controls.
+  2. *Zero-Optimizer-Bloat Online Credit:* Keep `JFB + e-prop + AlphaEdit` strictly stateful in pre-allocated fixed-shape buffers—never attach AdamW / RMSprop state dicts onto `Holosphere` or `Holon` cores (which would multiply memory `3x–4x`).
+  3. *Human-Readable Live `0o600` Telemetry:* Emit compact JSONL brain/dialogue traces (`turn`, `speaker`, `text`, `src_tag`, `vigilance`, `adenosine_A`, `drives`, `cp_state`, `nursery_count`, `da_rpe`) with `0o600` permissions so researchers can read Marmoset utterances, sleep handoffs, and trust updates directly during development.
 - **GPU Deployment Mode (RTX 3090 `SM_86` @ 275 W Once Free):** Reserve the GPU for massively batched virtual-world rollouts (`B = 1,024–16,384`), Phase 2 fused `float4` zero-SFU `SU(2)` persistent CUDA kernels (`cp.async` wave-bus staging + `ncu` zero-spill audit), and low-joule live household serving.
 
 ---
@@ -359,7 +380,7 @@ Holofield/
 
 ### Phase Overview
 
-- **Phase 0 (Pure Math, Layer 0 Core, Growth, Neuromodulation & Language Foundation — CPU / `float64` + PyTorch):** Clean-room implementation of `holofield/*.py`, declarative `ConnectomeSpec`, Layer 0 `SubcorticalCore`, `growth.py`, `neuromodulation.py`, `grounded_language.py` 32-word codec/corollary-loop/nullspace-lexicon foundation, and **`16/16`** deterministic proof & falsification tests (`tests/test_holofield_phase0.py`) plus `bench_mammalian_layers_and_nnt.py --quick`.
+- **Phase 0 (Pure Math, Layer 0 Core, Growth, Neuromodulation, Frontier Safeguards & Language Foundation — CPU / `float64` + PyTorch):** Clean-room implementation of `holofield/*.py`, declarative `ConnectomeSpec`, Layer 0 `SubcorticalCore`, `growth.py`, `neuromodulation.py`, `grounded_language.py` 32-word codec/corollary-loop/nullspace-lexicon foundation, and **`20/20`** deterministic proof & falsification tests (`tests/test_holofield_phase0.py`) plus `bench_mammalian_layers_and_nnt.py --quick`.
 - **Phase 1 (Layer 1 Embodied Room & Layer 2 Communicating Marmosets — RTX 3090 + `6–8 GB` Profile):** Wire read-only `Solis` `v1.0.1` adapter and real modality encoders (fixing `n037`-style key alignment); validate Layer 1 (`EmbodiedMammal` in a 2D occluded foraging/detour room) and Layer 2 (2 independent `CommunicatingMarmoset` brains solving asymmetric lock-and-lever puzzles over plain UTF-8 Micro-English); run blind-router vs. oracle-tap attribution across `su2` / `s2` / `sd` / `h3` against parameter- and FLOP-matched baselines.
 - **Phase 2 (Fused `SM_86` CUDA Kernels & Lean 4.14 Proofs):** Add `float4` zero-SFU `SU(2)` Cayley persistent kernel + `cp.async` wave-bus staging with `ncu` bank-conflict/DRAM-floor audit (`0` spills) and `lean/HolofieldInvariants/` (`SU(2)` norm preservation, joint-nullspace invariance, RNS clock collision freedom, `SPEC_LOCK.json` anti-vacuity).
 - **Phase 3 (Layer 3 Cortical Column Scaling & Household Deployment):** Scale cortical `Holospheres` + `MoRAM` `Holons` horizontally, integrate with `LocalRSI` / `solisd` sidecar socket, full `0600` ownership CLI (`inspect`, `correct`, `forget`, `rollback`), and multi-seed wattage/joules-per-verified-task benchmarks.
@@ -384,6 +405,10 @@ Holofield/
 | **`test_14`** | **Zero-Shock Dual `GradMax`, Critical-Period `PNN` Lock & `OMP-1` Myelination** | (a) Dual `GradMax` spinor & `Holon` nursery birth produces exact `0.0` Step-0 output diff on unit-norm $S^3 / S^{D-1}$ while maximizing step-1 gradient norm; (b) `PNN_LOCKED` Layer 0 ganglia suffer `0.0` drift during Layer 1/2 plasticity; (c) `OMP-1` myelination reduces cross-ganglion phase lag and boosts constructive SNR without BPTT; (d) `SRigL` + REM pruning keeps `Holosphere` byte size strictly constant. | Block commit |
 | **`test_15`** | **Developmental Curriculum (`D0–D6`): Contingency, Fast Mapping, Deixis & Live Word Teaching** | (a) Contingent `\Delta t in [1,3]` feedback beats yoked non-contingent control (`D0`); (b) 1–3 shot mutual-exclusivity fast mapping generalizes zero-shot to held-out attribute-object pairs (`D2`); (c) speech-role holonomy involution achieves `0.0%` `me`/`you` and `here`/`there` reversal errors (`D4`); (d) live `D6` teaching of `"hungry := need food"` and `"thirsty := need drink"` consolidates via `AutoMitosis` with **`0.0` drift** on all 32 base anchors. | Block commit |
 | **`test_16`** | **Three-Factor Neuromodulation, `OpAL*` Avoidance, Three-Factor `OMP-1` & Tashiro Survival** | (a) Yagishita band-pass trace enforces `0.0` zero-lag echo gain while reinforcing `\Delta t in [1,3]` rewarded pathways; (b) `OpAL*` D2 `No-Go` suppresses painful (`danger`) actions while keeping factual `Holon` recall `100%` intact; (c) unrewarded repetitive tics (`\delta_DA == 0`) do *not* myelinate `OMP-1` tracts and are pruned during Tashiro cohort-competitive REM triage (with quiescent-idle safety verified); (d) 1-step `JFB` + `e-prop` aligns positively (`cos > 0`) with exact implicit differentiation in $O(1)$ loop memory (`0` BPTT unrolling). | Block commit |
+| **`test_17`** | **Gudermannian–Cayley `h3 <-> SU(2)` Bridge & Two-Sided Gauge Equivariance** | `poincare_to_su2_cayley` / `su2_to_poincare_cayley` holds `q_0 >= 2.506e-3 > 0` (`c||y||^2 <= 0.995`), `0` SFUs, norm error `<= 1e-14`, round-trip error `<= 1e-14` (`float64`), conformal angle preservation, and **two-sided conjugation** equivariance `<= 1e-12` (confirming one-sided left multiplication corrupts tree depth $q_0$). | Block commit |
+| **`test_18`** | **Doya–Caligiore `EFE` Unified Foraging/Query & Disynaptic Precision** | Closed-form continuous `EFE` (`0` Monte Carlo samples) selects `?`/`where` queries over expensive detours when $\sigma_{\mathrm{loc}}^2$ is high and partner precision exceeds self, switches back to pragmatic execution once $\sigma_{\mathrm{loc}}^2 \to 0$, and drops policy precision $\beta_\pi = \beta_0 / (1 + \|\mathbf{e}_{\mathrm{CF}}\|_2^2)$ under cerebellar surprise spikes. | Block commit |
+| **`test_19`** | **1-Step Corollary `RSA` & Epistemic Vigilance Quarantine** | (a) `< 5 us` 1-step corollary `RSA` emits `"key"` with 1 salient key, upgrades to `"blue key"` with a red distractor, and selects silence when partner already knows; (b) `PARTNER_TESTIMONY` updates Beta reliability $R_{\mathrm{src}}(B)$, blocks echoed self-claims (`1 - I[prov==A]`), stays quarantined in `IMMATURE_NURSERY` / `AWAITING_ANCHOR` (`0.0` drift on `MATURE_ANCHOR`), and is cleanly excised by oblique `forget_episode()` when contradicted. | Block commit |
+| **`test_20`** | **`96 B` `AstrocytePurinergicState`, `A1R` Contraction & SHY Clearance** | Exact `96 B` footprint across 12 ganglia (`0` shared post-tap `Holon` norms); slow temporal $z_{\mathrm{astro}}$ attenuates sustained broadcast capture while passing novel bursts; late-Wake adenosine `A(t)` contracts $\mathbf{J}_g^{\mathrm{eff}}$ and elevates `EFE` `"me tired"` urgency prior to NREM; post-NREM clearance scales monotonically with SHY compaction $\rho_{\mathrm{compacted}}$. | Block commit |
 
 ### Non-Negotiable Operational Rules
 1. Work strictly inside `Holofield`; never modify `Solis`, `Helion`, `LocalRSI`, live services, GPU power caps, or system drivers.
