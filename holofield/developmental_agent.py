@@ -555,9 +555,14 @@ class AutonomousMarmosetAgent:
             if "you" not in targets:
                 targets.append("you")
         for cw, cparts in self.custom_word_defs.items():
-            if cparts and (all(p in targets for p in cparts) or cparts[-1] in targets):
-                if cw not in targets:
-                    targets.append(cw)
+            if not cparts:
+                continue
+            if WORD_ROLE.get(cparts[-1]) == "OBJ":
+                matched = all(p in targets for p in cparts) or (cparts[-1] in targets)
+            else:
+                matched = all(p in targets for p in cparts)
+            if matched and cw not in targets:
+                targets.append(cw)
 
         self.last_ctx = ctx
         self.last_intended_targets = targets
@@ -653,7 +658,13 @@ class AutonomousMarmosetAgent:
         for w in chosen:
             w_idx = self.word_to_idx[w]
             mask[w_idx] = 1.0
-            self.vocal_habituation[w_idx] += 1.0
+            is_social_alias = (
+                w in self.custom_word_defs
+                and bool(self.custom_word_defs[w])
+                and WORD_ROLE.get(self.custom_word_defs[w][-1]) != "OBJ"
+                and self.belief.human_attention_ttl == 0
+            )
+            self.vocal_habituation[w_idx] += 1.7 if is_social_alias else 1.0
         self.vocal_trace.step(torch.outer(ctx, mask))
         self.last_emitted_mask = mask
         self.last_emitted_words = list(chosen)
@@ -849,9 +860,19 @@ class AutonomousMarmosetAgent:
         return rec.entry_id
 
     def observe_key_mismatch(self, step: int, door_color: str, tried_key_color: str) -> Dict[str, object]:
-        """Handle live door/key mismatch: boundary shift + Holon.revise_belief + SHA-256 provenance."""
+        """Handle live door/key mismatch: deduce rule from evidence + Holon.revise_belief + SHA-256 provenance."""
         old_rule = self.belief.believed_lever_rule
-        new_rule = "INVERT_COLOR" if old_rule == "MATCH_COLOR" else "MATCH_COLOR"
+        deduced_rule = "INVERT_COLOR" if tried_key_color == door_color else "MATCH_COLOR"
+        if deduced_rule == old_rule:
+            return {
+                "old_rule": old_rule,
+                "new_rule": old_rule,
+                "revised": False,
+                "revision_entry_id": None,
+                "boundary_id": None,
+                "boundary_fired": False,
+            }
+        new_rule = deduced_rule
         prev_obs_id = self.belief.last_rule_obs_id
         self.belief.believed_lever_rule = new_rule
 
@@ -934,6 +955,7 @@ class AutonomousMarmosetAgent:
         return {
             "old_rule": old_rule,
             "new_rule": new_rule,
+            "revised": True,
             "revision_entry_id": rev_rec.entry_id,
             "boundary_id": b_id,
             "boundary_fired": bool(b_stamp and b_stamp.is_boundary),

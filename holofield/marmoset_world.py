@@ -640,15 +640,16 @@ class DualMarmosetWorld:
                             self.flip_lever_rule()
                     else:
                         rev = ag.observe_key_mismatch(t, door.color, o.color)
-                        self.rule_revisions += 1
-                        if ag is self.agent_a:
-                            self._last_revision_entry_a = int(rev["revision_entry_id"])  # type: ignore[arg-type]
-                            da_a -= 0.35
-                        else:
-                            self._last_revision_entry_b = int(rev["revision_entry_id"])  # type: ignore[arg-type]
-                            da_b -= 0.35
-                        event = "BELIEF_REVISION_RULE"
-                        self.milestones.append({"step": t, "text": f"{br.name} REVISED RULE -> {rev['new_rule']}"})
+                        if rev.get("revised", True):
+                            self.rule_revisions += 1
+                            if ag is self.agent_a:
+                                self._last_revision_entry_a = int(rev["revision_entry_id"])  # type: ignore[arg-type]
+                                da_a -= 0.35
+                            else:
+                                self._last_revision_entry_b = int(rev["revision_entry_id"])  # type: ignore[arg-type]
+                                da_b -= 0.35
+                            event = "BELIEF_REVISION_RULE"
+                            self.milestones.append({"step": t, "text": f"{br.name} REVISED RULE -> {rev['new_rule']}"})
                 elif o.kind == "danger" and dist < 0.85:
                     br.opal.update(3, -0.85, 1.0)
                     ag.danger_nogo[o.pos] = 1.5

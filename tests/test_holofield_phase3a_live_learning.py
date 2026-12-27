@@ -250,6 +250,29 @@ class TestPhase3ALiveLearning(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_p3a_06_key_mismatch_deduces_rule_without_flip_flop(self) -> None:
+        world = DualMarmosetWorld(seed=3107, stage="D5", enable_rule_flips=True)
+        world.agent_a.observe_door_unlock(step=1, door_color="red", key_color="red")
+        self.assertEqual(world.agent_a.belief.believed_lever_rule, "MATCH_COLOR")
+
+        r1 = world.agent_a.observe_key_mismatch(step=5, door_color="red", tried_key_color="red")
+        self.assertTrue(r1["revised"])
+        self.assertEqual(r1["new_rule"], "INVERT_COLOR")
+        ledger_len_after_r1 = len(world.brain_a.evidence_ledger)
+
+        # Repeating the exact same failing key mismatch must NOT flip-flop or append ledger entries
+        r2 = world.agent_a.observe_key_mismatch(step=6, door_color="red", tried_key_color="red")
+        self.assertFalse(r2["revised"])
+        self.assertEqual(r2["new_rule"], "INVERT_COLOR")
+        self.assertIsNone(r2["revision_entry_id"])
+        self.assertEqual(len(world.brain_a.evidence_ledger), ledger_len_after_r1)
+
+        # Opposite failing mismatch deduces MATCH_COLOR and records a genuine revision
+        r3 = world.agent_a.observe_key_mismatch(step=7, door_color="red", tried_key_color="blue")
+        self.assertTrue(r3["revised"])
+        self.assertEqual(r3["new_rule"], "MATCH_COLOR")
+        self.assertGreater(len(world.brain_a.evidence_ledger), ledger_len_after_r1)
+
 
 if __name__ == "__main__":
     unittest.main()
