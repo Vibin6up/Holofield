@@ -91,3 +91,20 @@ Conceptual & Scientific Attribution:
     dynamics on S^(D-1).
   - Vainberg, M. M. (1964). "Variational Methods for the Study of Nonlinear
     Operators." — reciprocity obstruction for single-potential gradient flows.
+  - Cisek, P. (2019). "Resynthesizing behavior through phylogenetic refinement."
+    Attention, Perception, & Psychophysics, 81, 2265-2287 — nested vertebrate
+    control-loop layering.
+  - Takahashi, D. Y., Fenk, L. A., & Ghazanfar, A. A. (2013). "Cooperative
+    vocal control in marmoset monkeys." Current Biology, 23(21), 2162-2168;
+    and (2015), Science, 349(6249), 734-738 — coupled-oscillator antiphonal
+    vocal turn-taking in Callithrix jacchus.
+  - Eliades, S. J., & Wang, X. (2008). "Neural substrates of vocalization
+    feedback monitoring in primate auditory cortex." Nature, 453, 1102-1106 —
+    corollary-discharge vocal self-monitoring for symmetric self-comprehension.
+  - Omer, D. B., Maimon, S. R., Las, L., & Ulanovsky, N. (2018). "Social
+    place-cells in the bat hippocampus." Science, 359(6372), 218-224 —
+    allocentric partner-state representation.
+  - Lazaridou, A., Peysakhovich, A., & Baroni, M. (2017, ICLR); and Lee, J.,
+    Cho, K., & Kiela, D. (2019, EMNLP), "Countering Language Drift via Visual
+    Grounding" — preventing multi-agent cipher drift via grounded lexical
+    anchors.

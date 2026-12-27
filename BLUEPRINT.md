@@ -1,6 +1,6 @@
-# Holofield — Architectural Review & v1.0 Engineering Blueprint
+# Holofield — Architectural Review & v1.1 Engineering Blueprint
 
-**Status:** Pre-Implementation Architectural Specification (`v1.0`, December 27, 2026)  
+**Status:** Pre-Implementation Architectural Specification (`v1.1`, December 27, 2026)  
 **Ecosystem:** [`Vibin6up/LocalRSI`](https://github.com/Vibin6up/LocalRSI) · Upstream Foundations: [`Vibin6up/Solis`](https://github.com/Vibin6up/Solis) (`v1.0.1`, Apache-2.0) & [`Vibin6up/Helion`](https://github.com/Vibin6up/Helion) (`SM_86`, Apache-2.0)  
 **License:** Apache License, Version 2.0 (`Copyright 2026 Vibin6up`)
 
@@ -10,7 +10,9 @@
 
 ## Part I — Multi-Disciplinary Audit of the Phase 0 Starting Design
 
-The initial Phase 0 concept (`Holosphere` + `Holon` + two-band `HolographicWaveBus` + `HomeostaticSleepController` + 4-Holosphere `FruitFlyNetwork`) establishes a strong core instinct: **separate fast, compact local microcircuits in L1/SMEM from orthogonal, zero-forgetting associative memory hubs in L2, and couple them through bounded multi-timescale waves and oracle-gated consolidation.**
+The initial Phase 0 concept (`Holosphere` + `Holon` + two-band `HolographicWaveBus` + `HomeostaticSleepController` + a minimal 4-Holosphere star prototype) establishes a strong core instinct: **separate fast, compact local microcircuits in L1/SMEM from orthogonal, zero-forgetting associative memory hubs in L2, and couple them through bounded multi-timescale waves and oracle-gated consolidation.**
+
+In `v1.1`, the starter prototype is upgraded from a flat 4-node insect-style star to a **4-Layer Phylogenetic Mammalian Chassis culminating in Communicating Marmosets (*Callithrix jacchus*) over a grounded, human-readable text channel** (see Section 3.5).
 
 However, a cross-disciplinary review spanning differential geometry / spinor algebra, systems neuroscience / VSA capacity theory, late-2026 neural architecture research, and `SM_86` hardware engineering identified **12 concrete flaws and omissions** that should be corrected *before* writing Phase 0 code.
 
@@ -102,6 +104,9 @@ Therefore, keeping $M$ "tiny" (e.g., $M = 16$–$32$) collapses routing whenever
 | **Latchoumane et al.** (*Neuron* 2017); **Tononi & Cirelli** (2014); **Poe** (2017) | NREM SO-spindle-ripple triple lock + SHY downscaling; REM high-ACh/zero-NE theta-trough pruning. | Justifies spindle write-masks + SHY SVD compaction in NREM and oblique pruning in shadow REM. |
 | **Plate** (1995), *HRR*; **Frady et al.** (2020), *Resonator Networks* | Unitary complex FHRR binding ($\odot$ exact inverse) and iterative $O(FDM)$ composite factorization. | Replaces blind low-damping random walk in REM with 3–5 step Resonator operator extraction. |
 | **Yeung et al.** (2024/2026), *GHRR* ([`arXiv:2405.09689`](https://arxiv.org/abs/2405.09689)); **Kymn et al.** (NeurIPS 2024), *RNS-FHRR* ([`arXiv:2406.18808`](https://arxiv.org/abs/2406.18808)) | Non-commutative $U(m)$ (specifically $m=2$, $\mathrm{SU}(2)$) holographic binding; co-prime modular residue phase clocks. | Unifies ordered cross-modal binding with `Holosphere` spinors and eliminates integer clock wrap-around. |
+| **Cisek** (2019), *Phylogenetic Refinement* (*Atten. Percept. Psychophys.* 81, 2265–2287) | Vertebrate brains evolve by wrapping newer outer predictive/associative loops around frozen working inner loops. | Blueprint for `Holofield`'s 4-layer cumulative mammalian ring build (`Layer 0 -> Layer 1 -> Layer 2 -> Layer 3`). |
+| **Takahashi, Fenk, & Ghazanfar** (2013 *Curr. Biol.*; 2015 *Science*); **Eliades & Wang** (*Nature* 2008) | Marmoset coupled-oscillator antiphonal vocal turn-taking and vocal-to-auditory corollary discharge monitoring. | Direct model for Layer 2 antiphase turn-taking and self-comprehension gating before text emission. |
+| **Omer et al.** (*Science* 2018); **Lazaridou et al.** (ICLR 2017); **Lee et al.** (EMNLP 2019) | Hippocampal social place cells tracking other agents; visual/perceptual grounding to prevent emergent language drift. | Basis for `social_other_tracker` and protected `AlphaEdit` English lexical anchors (`0.0` cipher drift). |
 
 ### 2.4 Continual Nullspace Memory, Sleep Consolidation & Verification
 
@@ -180,7 +185,7 @@ A compact L2-resident shared wave medium coupling $G$ Holospheres and `Holon` ta
      - *Retrieve Half-Cycle* ($\phi_{\text{slow}} \in [\pi, 2\pi)$): `Holon` hubs emit associative completions; external sensory writes attenuated.
    - **Stage 2 (Decoupled ZOH Dissipative Decay):** Apply independent exponential decays $\gamma_{\text{slow}} \ll \gamma_{\text{fast}}$ per band so sequence frames persist across steps while transient binding packets clear cleanly (`DIWD` `arXiv:2612.40287`; `D-LinOSS` `arXiv:2505.12171`).
 4. **MD/Pulvinar + TRN Top-$K_{\text{active}}$ Inhibitory Gate & Haar-Calibrated Routing (`haar_calibrate: bool = True`):**
-   Driven by `executive_route`, allow at most $K_{\text{active}} \le \lfloor M / (6 \ln D) \rfloor$ concurrent writers per fast cycle (e.g., $K_{\text{active}} \le 4$ for the 4-Holosphere `FruitFlyNetwork`), enforcing $\mathrm{SNR} > 15$ against crosstalk and eliminating passive broadcast capture.
+   Driven by `executive_route`, allow at most $K_{\text{active}} \le \lfloor M / (6 \ln D) \rfloor$ concurrent writers per fast cycle (e.g., $K_{\text{active}} \le 4$ for the Layer 0 `SubcorticalCore` and sparse active windows inside Layer 2 `CommunicatingMarmoset`), enforcing $\mathrm{SNR} > 15$ against crosstalk and eliminating passive broadcast capture.
    When scoring phase-selective resonance across $N_b = d_h / D$ independent unit blocks $\mathbf{q}_b, \mathbf{k}_b \sim \operatorname{Unif}(S^{D-1})$ ($\|\mathbf{q}_b\|_2 = \|\mathbf{k}_b\|_2 = 1$), each block inner product has variance $\operatorname{Var}[\mathbf{q}_b \cdot \mathbf{k}_b] = 1/D$, so the unnormalized block-sum logit $S = \sum_{b=1}^{d_h / D} \mathbf{q}_b \cdot \mathbf{k}_b$ has:
    $$\operatorname{Var}[S] = \frac{d_h}{D} \cdot \frac{1}{D} = \frac{d_h}{D^2} \implies \operatorname{Std}[S] = \frac{\sqrt{d_h}}{D}.$$
    Scaling logits by the **Haar-calibrated temperature** $\beta_h = D / \sqrt{d_h}$ restores exact unit variance $\operatorname{Var}[\beta_h S] = 1$ (whereas standard Transformer $1/\sqrt{d_h}$ under-sharpens variance to $1/D^2$). *Implementation guard:* expose `haar_calibrate: bool = True` for direct A/B ablation against $1/\sqrt{d_h}$, and apply $\beta_h = D / \sqrt{d_h}$ to the **unnormalized** sum over unit-$S^{D-1}$ blocks (do **not** pre-divide $\mathbf{q}, \mathbf{k}$ by $\sqrt{d_h / D}$).
@@ -225,6 +230,37 @@ State-driven, self-paced controller (no blind cron daemons, zero silent systemd 
      4. *Bit-Exact `0.0` Non-Regression Drift Audit* across all untouched Holospheres and prior certified tasks.
    - Emit `0o600` SHA-256 JSON cycle receipts. Any failure triggers atomic `snapshot()/restore()` rollback with **`0.0` live weight drift**.
 
+### 3.5 Phylogenetic 4-Layer Mammalian Chassis & Grounded Readable-Text Marmoset Loop (`holofield/connectome.py`, `holofield/grounded_language.py`, `holofield/marmoset_world.py`)
+
+**Why Layered Mammalian / Primate (*Callithrix jacchus*) Over a Flat 4-Node Insect Star:**
+Insects rely on single-stage random-projection mushroom-body expansion and lack thalamocortical/TRN inhibitory loops, biphasic hippocampal theta-gamma coding, and true two-stage NREM/REM sleep. A flat 4-node star with a single `Holon` cannot test multi-Holon blind routing, efference-copy prediction surprise, heterogeneous `su2` + `h3` + `S^7` manifolds cooperating in one circuit, or inter-agent communication. By contrast, the common marmoset (*Callithrix jacchus*, ~630M neurons in nature) has a smooth, unfolded primate cortex with near 1-to-1 human macro-circuit homologs and famous cooperative vocal turn-taking—yet in `Holofield`, a full **Layer 2 `CommunicatingMarmoset` brain (`12` Holospheres + `3` Holons)** is only **`~560 KiB`**, allowing **2–4 independent communicating brains simultaneously inside RTX 3090 L2 cache**.
+
+**Exact 4-Layer Cumulative Ring Topology (`ConnectomeSpec`):**
+
+Each outer ring wraps and reuses verified inner rings without rewriting core math (`0.0` inner-layer regression when extending from Layer 0 to Layer 1 or Layer 2):
+
+| Layer | Preset Name | Added Ganglia (`Holospheres`) & Manifold Backends | Added `Holon` Hub | Total Size (Est.) | Primary Validation Environment |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Layer 0** | `SubcorticalCore` (`4` ganglia) | `sensory_colliculus` (`su2`), `trn_thalamic_gate` (`s2`), `basal_action_gate` (`su2`), `interoceptive_drive` (`s2`) | `SubcorticalHolon` | `~160 KiB` | Phase 0 reflex routing, TRN gating, & `0.0` forgetting proof |
+| **Layer 1** | `EmbodiedMammal` (`+3` $\to$ `7` ganglia) | `ventral_what` (`su2`), `dorsal_where` (`su2` + RNS-FHRR occluded spatial persistence), `cerebellar_predictor` (`su2` efference-copy forward predictor driving `SurpriseGate`) | `HippocampalHolon` (`AutoMitosis` + Wake/NREM-SHY/REM) | `~310 KiB` | Single-agent 2D occluded foraging & multi-hop detour room |
+| **Layer 2** | `CommunicatingMarmoset` (`+5` $\to$ `12` ganglia) | `auditory_text_comprehension` (`su2`, Wernicke/Belt homolog), `vocal_text_production` (`su2`, Broca/vPFC + antiphase turn-taking oscillator), `social_other_tracker` (`su2` + `Rank2CayleyContextSpinor` partner belief state), `granular_pfc_planner` (`h3` Poincaré goal tree), `parietal_numeric_compute` (`sd`, `D=8` $S^7$) | `LexicalSemanticHolon` (protected English lexical nullspace anchors) | `~560 KiB` / brain (`~1.12 MiB` / pair) | **2 independent brains** solving asymmetric lock-and-lever puzzles over plain UTF-8 Micro-English |
+| **Layer 3** | `CorticalColumnScaling` | Horizontal cortical `Holosphere` & domain-specialized column spawning across SMs | Scaled `MoRAM` L2/cold `Holon` bank + optional *Plato's Key* Procrustes LLM taps | Configurable | Multi-domain continual learning & `LocalRSI` household integration |
+
+**Grounded Human-Readable Text Architecture (`Compositional Micro-English`):**
+Without physical vocal cords or ears—and to ensure humans can directly read what the agents say while guaranteeing the agents themselves understand every utterance—Layer 2 communicates exclusively through five coupled mechanisms:
+
+1. **Text-Ear & Text-Voice Transducers Over `SharedTextChannel`:**
+   Inter-agent messages pass **100% as plain UTF-8 readable English strings** (zero hidden-tensor telepathy, zero shared weights). The codec binds grounded English tokens into non-commutative $\mathrm{SU}(2)^{M/2}$ GHRR thematic roles:
+   $$\mathbf{U}_{\text{utt}} = \bigoplus_{r \in \{\text{WHO, ACT, OBJ, ATTR, WHERE, EPIST}\}} \mathbf{U}_{\text{role}, r}\, \mathbf{U}_{\text{filler}, r} \in \mathrm{SU}(2)^{M/2}.$$
+2. **Protected Nullspace Lexical Anchors (`0.0` Cipher Drift):**
+   During Stage 2A (*Grounded Nursery*), core English words (~128–512 tokens covering objects, colors/shapes, spatial relations, actions, numbers, and epistemic markers `?`, `!`, `unknown`) are bound to perceptual/action invariants and locked as **protected `AlphaEdit` anchors** $\mathbf{K}_{\text{lex}}$ in `LexicalSemanticHolon`. All subsequent peer-to-peer dialogue learning projects strictly onto $\operatorname{null}(\mathbf{K}_{\text{lex}} \mathbf{K}_{\text{lex}}^\top)$, mathematically preventing emergent cryptic cipher drift (`word_meaning_drift == 0.0`). Any new compound concept minted via `AutoMitosis` during NREM/REM must bind to a human-readable compositional Micro-English gloss.
+3. **Corollary-Discharge Self-Comprehension Gate (Eliades & Wang 2008):**
+   Before transmitting any sentence onto `SharedTextChannel`, `vocal_text_production` routes a corollary copy directly into the speaker's *own* `auditory_text_comprehension` ganglion and Resonator unbinder. Emission is blocked unless round-trip semantic reconstruction cosine meets $\ge \tau_{\text{self}}$—requiring the speaker to understand its own utterance before speaking.
+4. **Coupled Antiphase Turn-Taking Oscillator (Takahashi et al. 2013):**
+   Each brain's conversational phase $\psi_{\text{turn}}(t)$ couples weakly in antiphase to partner transmissions on `SharedTextChannel`. Incoming text triggers TRN motor suppression on `vocal_text_production` (preventing simultaneous crosstalk), while `social_other_tracker` computes an epistemic delta ($\Delta_{\text{partner}}$) so an agent speaks primarily when holding information its partner lacks.
+5. **Independent `HumanTranscriptJudge` Oracle:**
+   Evaluates cooperative task logs using **only** the plain-English transcript and external world state (zero access to internal spinor or `Holon` tensors). Ungrammatical, ungrounded, or ciphered exchanges are rejected by the commit gate with exact `0.0` live weight drift.
+
 ---
 
 ## Part IV — Proposed Package Architecture & Hardware Memory Map
@@ -237,23 +273,25 @@ Holofield/
 ├── NOTICE                           # Attribution & clean-room citations (exists)
 ├── MISSION.md                       # LocalRSI-aligned founding mission (exists)
 ├── README.md                        # Repo overview & status (exists)
-├── BLUEPRINT.md                     # This v1.0 specification (exists)
+├── BLUEPRINT.md                     # This v1.1 specification (exists)
 ├── pyproject.toml                   # Phase 0: optional Solis/Helion extras
 ├── holofield/
 │   ├── __init__.py                  # Public exports
-│   ├── spinor_math.py               # Zero-SFU SU(2) Cayley, Hopf, van Oosterom–Strackee, S^2 & H^3 ops
+│   ├── spinor_math.py               # Zero-SFU SU(2) Cayley, Hopf, van Oosterom–Strackee, O(D) Mobius & H^3 ops
 │   ├── frame_readout.py             # O(N_c) EquivariantFrameReadout & relative holonomy Q_AB
-│   ├── holosphere.py                # Holosphere (content/status split, anchor residual, GenericLyapunovHalter)
-│   ├── wave_bus.py                  # RNS-FHRR clock, SU(2)^(M/2) GHRR field, DIWD, biphasic TRN gate
+│   ├── holosphere.py                # Holosphere (omega/gamma/lambda_anc, content/status split, GenericLyapunovHalter)
+│   ├── wave_bus.py                  # RNS-FHRR clock, SU(2)^(M/2) GHRR field, DIWD, biphasic TRN + Haar gate
 │   ├── holon.py                     # Procrustes taps, Rank2Cayley, GDN-2/WY, joint nullspace, SHY, MoRAM
 │   ├── verify.py                    # SurpriseGate, ACI calibrator, 10-mutant oracle tester, AnchorEvidenceGate
 │   ├── sleep_controller.py          # Wake / NREM-SHY / Resonator-REM controller + 0600 receipts
-│   └── fruit_fly.py                 # 4-Holosphere FruitFlyNetwork (vision_2d, language_seq, compute_math, executive_route)
+│   ├── connectome.py                # Declarative ConnectomeSpec: Layer 0 SubcorticalCore -> Layer 1 -> Layer 2 Marmoset
+│   ├── grounded_language.py         # Compositional Micro-English GHRR codec, corollary gate, lexicon nullspace & Judge
+│   └── marmoset_world.py            # Phase 1: 2D occluded room & asymmetric 2-agent lock-and-lever environment
 ├── lean/HolofieldInvariants/        # Phase 2: Lean v4.14 proofs (SU(2) Cayley norm, joint nullspace, RNS period)
 ├── benchmarks/
-│   └── bench_fruit_fly_and_nnt.py   # Disjoint cross-modal + NNT length-gen (parity/addition/sorting) + matched controls
+│   └── bench_mammalian_layers_and_nnt.py  # Layer 0-2 benchmarks + NNT length-gen (parity/addition/sorting) + controls
 └── tests/
-    └── test_holofield_phase0.py     # 12 deterministic proof & falsification tests (tempfile.TemporaryDirectory)
+    └── test_holofield_phase0.py     # 13 deterministic proof & falsification tests (tempfile.TemporaryDirectory)
 ```
 
 ### 4.2 Hardware Cache & Memory Budget
@@ -265,6 +303,7 @@ Holofield/
 | **`MoRAM` Centroid Table** (`1,024 × 64` FP16) | **`128 KiB`** exact | **`64–128 KiB`** FP16 | Pinned L2 / CPU L2 |
 | **Hot `Holon` Bank** (`256 × 16 KiB` LRU slots) | **`4.00 MiB`** (`<= 384` ceiling) | `0.5–1.5 MiB` (`32–96` hot slots) | L2 Hot Set / CPU L3 |
 | **Total Active L2 Working Set** | **`~4.14 MiB` / `6.00 MiB` (`69%`)** | **`< 1.7 MiB`** | Leaves headroom for CUDA driver/staging |
+| **Dual Layer 2 Marmoset Pair (Core + Active)** | **`~1.12 MiB`** (`~560 KiB` / brain) | **`~1.12 MiB`** | Fits 2+ independent brains inside L2 cache |
 | **Cold `Holon` Archive + `0600` Receipts** | Host RAM / NVMe / VRAM spill | Host RAM / NVMe (`+0` GPU VRAM in CPU mode) | Cold Storage |
 
 ---
@@ -273,10 +312,10 @@ Holofield/
 
 ### Phase Overview
 
-- **Phase 0 (Pure Math & Proof Skeleton — CPU / `float64` + PyTorch):** Clean-room implementation of `holofield/*.py`, `FruitFlyNetwork`, and `12/12` deterministic proof & falsification tests (`tests/test_holofield_phase0.py`) plus `bench_fruit_fly_and_nnt.py --quick`.
-- **Phase 1 (Matched-Budget Real-Data Validation — RTX 3090 + `6–8 GB` Profile):** Wire read-only `Solis` `v1.0.1` adapter and real modality encoders (fixing `n037`-style key alignment); run blind-router vs. oracle-tap attribution across `su2` vs. `s2` vs. `h3` Holospheres against parameter- and FLOP-matched MLP/Transformer/FHRR controls.
+- **Phase 0 (Pure Math, Layer 0 Core & Language Foundation — CPU / `float64` + PyTorch):** Clean-room implementation of `holofield/*.py`, declarative `ConnectomeSpec`, Layer 0 `SubcorticalCore`, `grounded_language.py` codec/corollary-loop/nullspace-lexicon foundation, and `13/13` deterministic proof & falsification tests (`tests/test_holofield_phase0.py`) plus `bench_mammalian_layers_and_nnt.py --quick`.
+- **Phase 1 (Layer 1 Embodied Room & Layer 2 Communicating Marmosets — RTX 3090 + `6–8 GB` Profile):** Wire read-only `Solis` `v1.0.1` adapter and real modality encoders (fixing `n037`-style key alignment); validate Layer 1 (`EmbodiedMammal` in a 2D occluded foraging/detour room) and Layer 2 (2 independent `CommunicatingMarmoset` brains solving asymmetric lock-and-lever puzzles over plain UTF-8 Micro-English); run blind-router vs. oracle-tap attribution across `su2` / `s2` / `sd` / `h3` against parameter- and FLOP-matched baselines.
 - **Phase 2 (Fused `SM_86` CUDA Kernels & Lean 4.14 Proofs):** Add `float4` zero-SFU `SU(2)` Cayley persistent kernel + `cp.async` wave-bus staging with `ncu` bank-conflict/DRAM-floor audit (`0` spills) and `lean/HolofieldInvariants/` (`SU(2)` norm preservation, joint-nullspace invariance, RNS clock collision freedom, `SPEC_LOCK.json` anti-vacuity).
-- **Phase 3 (Closed-Loop Continual Learning & Household Deployment):** Integrate with `LocalRSI` / `solisd` sidecar socket, full `0600` ownership CLI (`inspect`, `correct`, `forget`, `rollback`), and multi-seed wattage/joules-per-verified-task benchmarks.
+- **Phase 3 (Layer 3 Cortical Column Scaling & Household Deployment):** Scale cortical `Holospheres` + `MoRAM` `Holons` horizontally, integrate with `LocalRSI` / `solisd` sidecar socket, full `0600` ownership CLI (`inspect`, `correct`, `forget`, `rollback`), and multi-seed wattage/joules-per-verified-task benchmarks.
 
 ### Pre-Registered Phase 0/1 Proof & Falsification Gates (`tests/test_holofield_phase0.py`)
 
@@ -288,12 +327,13 @@ Holofield/
 | **`test_04`** | **`Holon` Joint Nullspace vs. Double-Collapse Control** | Independent-merge control *exhibits* cross-tap drift (`> 1e-3`); **joint intersection nullspace** achieves `drift <= 1e-12`; zero shared post-tap norm check passes; `AutoMitosis` keeps `100%` retention across `50%` split; `0.85` rank-guarded `forget_episode()` gives `sib_drift <= 1e-12`. | Block commit |
 | **`test_05`** | **SHY Compaction & Anti-Runaway Mitosis** | Stream of collinear noisy episodes is rank-compressed by SHY inside NREM, strictly reducing daughter-Holon spawns vs. uncompacted append-only control while maintaining `100%` anchor retention. | Block commit |
 | **`test_06`** | **Wake / NREM-SHY / Resonator-REM Safety** | Auto-triggers NREM on `P_sleep >= P_thresh`; `SurpriseGate` rejects `WORKER_SELF_REPORT`; `OracleMutationTester` kills `10/10` mutants (`VACUOUS_ORACLE` blocked); hallucinated REM proposals rejected with exact **`0.0` live weight drift**; valid `0o600` SHA-256 receipts written. | Block commit |
-| **`test_07`** | **4-Holosphere `FruitFlyNetwork` (Disjoint + Blind)** | `assert_disjoint_splits()` passes (`0` entity/template overlap); blind-router `vision_2d + language_seq -> compute_math` binding `>= 0.95` while untouched `language_seq` retention drift `== 0.0`. | Block commit |
+| **`test_07`** | **Layer 0 `SubcorticalCore` & `ConnectomeSpec` Ring Extension** | `assert_disjoint_splits()` passes (`0` entity/template overlap); blind-router cross-modal binding `>= 0.95` while untouched tap retention drift `== 0.0`; wrapping Layer 1/Layer 2 onto Layer 0 produces `0.0` inner-layer regression. | Block commit |
 | **`test_08`** | **NNT-Style Length Generalization Suite** | Parity (`1–40 -> 1,000`), binary addition (`4–16 -> 32`), and sorting (`4–16 -> 50`) outperform parameter- and FLOP-matched carry-last baseline; content/status partition ablation recorded honestly. | Log & report honestly |
 | **`test_09`** | **Open Relaxation, Anti-Collapse Anchor & Zero-Root $O(D)$ Möbius Parity** | Across `D = 3` ($S^2$), `D = 4` ($S^3 \cong \mathrm{SU}(2)$), and `D = 8` ($S^7$): `gamma > 0` contracts perturbed noise while `gamma == 0` remains non-contracting (Liouville lock); `lambda_anc > 0` prevents trivial-pole collapse (`pairwise_cos < 0.99` over `64–128` damped loops for distinct inputs); zero-root $O(D)$ Möbius retraction holds `max_norm_err <= 1e-12` and `FP64` `gradcheck <= 1e-9`. | Block commit |
 | **`test_10`** | **Haar-Calibrated Hyperspherical Routing Margin** | `haar_calibrate=True` ($\beta_h = D / \sqrt{d_h}$) achieves `top1 == 1.0` and improves or matches resonant-vs-distractor logit separation over `haar_calibrate=False` ($1 / \sqrt{d_h}$) on $S^{D-1}$ without numerical instability. | Block commit |
 | **`test_11`** | **Upstream Read-Only Boundary & `MoRAM` Ceiling** | Active L2 working set verified `<= 4.25 MiB`; zero modifications to `Solis`/`Helion`/`LocalRSI` repos; zero systemd timers added. | Block push |
 | **`test_12`** | **Repo Hygiene, Privacy & Citation Audit** | `0` personal-leak grep hits; Apache-2.0 license header verified; all required clean-room citations present in `NOTICE`, `README.md`, and module docstrings. | Block push |
+| **`test_13`** | **Grounded Micro-English Corollary, Turn-Taking & Zero-Cipher-Drift** | (a) GHRR thematic role-filler $\leftrightarrow$ plain UTF-8 Micro-English corollary round-trip self-comprehension `top1 == 1.0`; (b) antiphase turn-taking produces `0` overlapping transmissions; (c) protected English lexical anchor drift `== 0.0` after peer-to-peer dialogue updates; (d) `HumanTranscriptJudge` passes valid grounded transcripts and rejects `100%` of planted cipher-drift mutants. | Block commit |
 
 ### Non-Negotiable Operational Rules
 1. Work strictly inside `Holofield`; never modify `Solis`, `Helion`, `LocalRSI`, live services, GPU power caps, or system drivers.

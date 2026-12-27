@@ -3,8 +3,8 @@
 **Brain-inspired modular neural architecture uniting specialized [Helion](https://github.com/Vibin6up/Helion) S² / `SU(2)` / `S^(D-1)` spinor `Holospheres` with orthogonal [Solis](https://github.com/Vibin6up/Solis) memory `Holons` through a shared holographic wave field—enabling natural temporal ordering, zero-forgetting cross-modal binding, and self-paced Wake/NREM/REM consolidation on consumer GPUs.**
 
 > [!IMPORTANT]
-> **Project Status: Architectural Blueprint & Pre-Implementation Specification (`v1.0`).**
-> This repository currently holds the Apache-2.0 foundation, founding mission, and peer-reviewed engineering blueprint ([`BLUEPRINT.md`](BLUEPRINT.md)). **No `Holofield` runtime modules or empirical benchmark results exist yet.** All cited quantitative results below belong strictly to the pinned upstream foundations (`Vibin6up/Solis` and `Vibin6up/Helion`); all `Holofield` Phase 0–3 gates are pre-registered falsification targets.
+> **Project Status: Architectural Blueprint & Pre-Implementation Specification (`v1.1`).**
+> This repository currently holds the Apache-2.0 foundation, founding mission, and peer-reviewed engineering blueprint ([`BLUEPRINT.md`](BLUEPRINT.md)) featuring the **4-Layer Phylogenetic Mammalian / Communicating-Marmoset (`Callithrix`) Roadmap** and grounded readable-text communication loop. **No `Holofield` runtime modules or empirical benchmark results exist yet.** All cited quantitative results below belong strictly to the pinned upstream foundations (`Vibin6up/Solis` and `Vibin6up/Helion`); all `Holofield` Phase 0–3 gates are pre-registered falsification targets.
 
 ---
 
@@ -14,26 +14,29 @@ Monolithic Transformers pack perception, symbolic reasoning, and episodic memory
 
 ```mermaid
 flowchart LR
-    subgraph L1["Layer 1: Specialized Ganglia (SM Registers / L1 / SMEM)"]
-        V["Holosphere: vision_2d"]
-        L["Holosphere: language_seq"]
-        M["Holosphere: compute_math"]
-        E["Holosphere: executive_route (MD / TRN Gate)"]
+    subgraph L1["Layer 1: Mammalian / Marmoset Ganglia (SM Registers / L1 / SMEM)"]
+        SUB["L0: Subcortical / TRN Core (4 ganglia)"]
+        EMB["L1: Ventral / Dorsal + Cerebellar Predictor (+3)"]
+        CORT["L2: PFC (h3) + Parietal Compute (S7 / SU2)"]
+        LANG["L2: Text-Ear / Text-Voice + Social-Other Loop"]
     end
 
     subgraph L3["Layer 3: Bounded Wave Bus (L2 Cache, ~8 KiB)"]
         W["HolographicWaveBus (RNS-FHRR Clock + SU2 GHRR Field)"]
     end
 
-    subgraph L2["Layer 2: Associative Hubs (L2 Hot-Set <= 4.14 MiB)"]
-        H["Holon Hub (Procrustes + Rank2Cayley + Joint-Nullspace MoRAM)"]
+    subgraph L2["Layer 2: Tiered Associative Hubs (L2 Hot-Set <= 4.14 MiB)"]
+        H["3 Holons (Subcortical, Hippocampal, LexicalSemantic)"]
         S["HomeostaticSleepController (Wake / NREM-SHY / Shadow-REM)"]
     end
 
-    V -->|"Equivariant Packet"| W
-    L -->|"Equivariant Packet"| W
-    M -->|"Equivariant Packet"| W
-    E -->|"Top-K Inhibitory Gate"| W
+    CH["SharedTextChannel (Plain UTF-8 Micro-English)"]
+
+    SUB -->|"TRN Top-K Gate"| W
+    EMB -->|"Equivariant Packet"| W
+    CORT -->|"Equivariant Packet"| W
+    LANG <-->|"Corollary Self-Check"| W
+    LANG <-->|"Antiphase Turn-Taking"| CH
     W <-->|"Biphasic Encode / Retrieve"| H
     H <-->|"0600 Audit + Rollback"| S
 ```
@@ -56,7 +59,18 @@ Pairing local `Holospheres` with a global `HolographicWaveBus` reflects Norbert 
 
 ---
 
-## Key Architectural Upgrades in Blueprint v1.0
+## Evolutionary Build Strategy: 4-Layer Mammalian Brain & Readable Marmoset Language
+
+Rather than stopping at a flat 4-node star or jumping straight to a monolithic 30-region network, `Holofield` builds a **single homologous vertebrate-to-primate chassis ring by ring** (Cisek, 2019, *Phylogenetic Refinement*)—freezing verified inner loops before wrapping outer associative and social layers around them:
+
+- **Layer 0 (`SubcorticalCore`, `4` ganglia + `1` Holon, `~160 KiB`):** Colliculus orienting, MD/TRN top-`K` inhibitory gate, Basal action gate, and interoceptive sleep-pressure drive.
+- **Layer 1 (`EmbodiedMammal`, `7` ganglia + `2` Holons, `~310 KiB`):** Adds Ventral/Dorsal perception, a Cerebellar efference-copy forward predictor (generating real prediction-error surprise), and a Hippocampal `AutoMitosis` `Holon` tested in a 2D occluded virtual room.
+- **Layer 2 (`CommunicatingMarmoset`, `12` ganglia + `3` Holons, `~560 KiB`/brain):** Smooth primate cortex homologs (`granular_pfc_planner` in `h3`, `parietal_numeric_compute` in `S^7`/`su2`, `social_other_tracker`, `auditory_text_comprehension`, and `vocal_text_production` with antiphase turn-taking). Two independent Marmoset brains (`~1.12 MiB` combined—`< 20%` of RTX 3090 L2) converse strictly over a plain-text `SharedTextChannel` in **Compositional Micro-English**, kept human-readable and grounded via **(i) protected `AlphaEdit` lexical nullspace anchors (`0.0` cipher drift)**, **(ii) corollary-discharge self-comprehension loopback**, **(iii) predictive world-model verification**, and **(iv) an independent `HumanTranscriptJudge`**.
+- **Layer 3 (`CorticalColumnScaling`):** Horizontal cortical `Holosphere` and `MoRAM` L2 `Holon` expansion, plus optional *Plato's Key* Procrustes bridges to frozen host LLMs.
+
+---
+
+## Key Architectural Upgrades in Blueprint v1.1
 
 Before writing code, the original Phase 0 draft and Open-Spinor Addendum underwent a multi-disciplinary audit across differential geometry / spinor algebra, systems neuroscience / VSA capacity theory, and late-2026 neural architecture literature. Full derivations and failure-mode analyses live in [`BLUEPRINT.md`](BLUEPRINT.md):
 
@@ -65,7 +79,7 @@ Before writing code, the original Phase 0 draft and Open-Spinor Addendum underwe
 3. **Co-Prime Residue Clock (`RNS-FHRR`), `SU(2)^(M/2)` GHRR Wave Bus & Haar Routing:** Replaces the harmonically locked `1:6` integer clock (zero Vernier drift, 6-slot cap) with `L = 8` co-prime modular frequencies (`> 2.23e8` collision-free steps, zero phase diffusion), `M = 1024` non-commutative unitary modes (`8 KiB` FP32), DIWD unitary/dissipative decoupling, biphasic encode/retrieve separation (mitigating CA1-style echo loops), a TRN top-`K_active` inhibitory gate enforcing `SNR > 15`, and **Haar-calibrated hyperspherical routing temperature** `beta_h = D / sqrt(d_h)` (`haar_calibrate: bool = True` toggle for direct A/B ablation against `1 / sqrt(d_h)`).
 4. **Joint-Nullspace `Holon` Hubs & Zero Shared Post-Tap Norms:** Enforces isolated per-tap projections with zero shared post-edit LayerNorm/RMSNorm (preventing `arXiv:2606.26783` variance leakage), projects multi-tap consolidations onto the joint intersection nullspace (preventing `FedAlphaEdit` `arXiv:2610.11033` double collapse), and integrates `Solis` `Rank2CayleyContextSpinor`, `Plato's Key` Procrustes charts, and `Helion` `MoRAMBank` LRU tiers.
 5. **SHY-Compacted NREM & Resonator-Driven Shadow REM:** Adds spindle write-masking and Synaptic Homeostasis (SHY) SVD compaction before checking the `50%` `AutoMitosis` split threshold, and replaces blind low-damping REM drift with PGO-seeded Resonator factorization + theta-trough oblique pruning behind a 4-stage deterministic commit gate (`10/10` negative-oracle mutation kill rate, `0.0` drift on rejected proposals).
-6. **Pre-Registered Disjoint Falsification Gates:** Separates blind-router recall from oracle-tap tests, enforces zero train/eval template overlap (`assert_disjoint_splits()`), uses parameter- and FLOP-matched baselines, and specifies **`12` pre-registered deterministic Phase 0/1 proof gates (`test_01`–`test_12`)** before scaling.
+6. **Pre-Registered Disjoint Falsification Gates:** Separates blind-router recall from oracle-tap tests, enforces zero train/eval template overlap (`assert_disjoint_splits()`), uses parameter- and FLOP-matched baselines, and specifies **`13` pre-registered deterministic Phase 0/1 proof gates (`test_01`–`test_13`)** before scaling.
 
 ---
 
@@ -85,7 +99,7 @@ All future `Holofield` code is committed to be **100% clean-room original Python
 
 - **Geometric / Spinor Dynamics:** Lohe (2009), Miyato et al. (`AKOrN`, ICLR 2025, `arXiv:2410.13821`), Pasqualetti & Guo (`arXiv:2606.12059`), Yu (`DIWD`, `arXiv:2612.40287`), Boyer et al. (`D-LinOSS`, `arXiv:2505.12171`), Ruhe et al. (`CGENN`, NeurIPS 2023), Sheng et al. (`eSpinor`, `arXiv:2610.29111`), Villar et al. (NeurIPS 2021), Puny et al. (ICLR 2022).
 - **Looped & Multi-Cell Reasoning:** Hamdi & Sasano (`NNT`, `alphaxiv.org/abs/2612.nnt`), Zhu et al. (`arXiv:2612.25599`), Li et al. (`InfiLoop`, `arXiv:2610.11570`), Liang et al. (`arXiv:2609.33144`), Movahedi et al. (`FPRM`, `arXiv:2606.18206`).
-- **Systems Neuroscience & Holographic VSA:** Miller, Brincat, & Roy (*J. Neurosci.* 2026), Kozachkov et al. (*PNAS* 2023), Keller et al. (ICLR 2024), Schneider & Vinck (*Neuron* 2021), Colgin et al. (*Nature* 2009), Halassa & Kastner (*Nat. Neurosci.* 2017), Latchoumane et al. (*Neuron* 2017), Tononi & Cirelli (*Neuron* 2014), Poe (*J. Neurosci.* 2017), Plate (1995), Frady et al. (2020), Yeung et al. (`GHRR`, `arXiv:2405.09689`), Kymn et al. (`RNS-FHRR`, `arXiv:2406.18808`).
+- **Systems Neuroscience & Holographic VSA:** Cisek (*Atten. Percept. Psychophys.* 2019), Takahashi, Fenk, & Ghazanfar (*Curr. Biol.* 2013; *Science* 2015), Eliades & Wang (*Nature* 2008), Omer et al. (*Science* 2018), Lazaridou et al. (ICLR 2017), Lee et al. (EMNLP 2019), Miller, Brincat, & Roy (*J. Neurosci.* 2026), Kozachkov et al. (*PNAS* 2023), Keller et al. (ICLR 2024), Schneider & Vinck (*Neuron* 2021), Colgin et al. (*Nature* 2009), Halassa & Kastner (*Nat. Neurosci.* 2017), Latchoumane et al. (*Neuron* 2017), Tononi & Cirelli (*Neuron* 2014), Poe (*J. Neurosci.* 2017), Plate (1995), Frady et al. (2020), Yeung et al. (`GHRR`, `arXiv:2405.09689`), Kymn et al. (`RNS-FHRR`, `arXiv:2406.18808`).
 - **Continual Learning, Alignment & Verification:** Cheng et al. (*Plato's Key*, `arXiv:2612.33762`), Fang et al. (`AlphaEdit`, `arXiv:2410.02355`), Suresh & Hariharan (`arXiv:2606.26783`), Sugawara & Okada (`FedAlphaEdit`, `arXiv:2610.11033`), Behrouz et al. (`Titans`/`ATLAS`/`Nested Learning`/`Sleep`, `arXiv:2606.03979`), Dey et al. (`SHARP`, `arXiv:2606.00732`), `@tomdcore` (`Toolbloxindex/OpenStriker`, MIT), and Jordan / Anthropic (*Tools for a Golden Library*, Dec 2026).
 
 See [`NOTICE`](NOTICE) and [`BLUEPRINT.md`](BLUEPRINT.md) Part II for complete citations and links.
@@ -99,7 +113,7 @@ See [`NOTICE`](NOTICE) and [`BLUEPRINT.md`](BLUEPRINT.md) Part II for complete c
 | File | Description |
 | :--- | :--- |
 | [`MISSION.md`](MISSION.md) | Founding mission, household commitments, scientific self-improvement principles, and non-claims (aligned with `LocalRSI`). |
-| [`BLUEPRINT.md`](BLUEPRINT.md) | Full multi-disciplinary review of the starting design, verified 2025–Dec 2026 research synthesis, upgraded `v1.0` math/architecture spec, RTX 3090 vs. `6–8 GB` memory budget, and Phase 0–3 falsification gates. |
+| [`BLUEPRINT.md`](BLUEPRINT.md) | Full multi-disciplinary review of the starting design, verified 2025–Dec 2026 research synthesis, upgraded `v1.1` math/architecture & 4-layer Marmoset grounded-language spec, RTX 3090 vs. `6–8 GB` memory budget, and Phase 0–3 falsification gates. |
 | [`NOTICE`](NOTICE) | Apache-2.0 attribution and clean-room conceptual citations. |
 | [`LICENSE`](LICENSE) | Apache License, Version 2.0 (`Copyright 2026 Vibin6up`). |
 
