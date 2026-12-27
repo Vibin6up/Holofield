@@ -34,7 +34,7 @@ Given auxiliary gradient-activation cross-covariance $\mathbf{G}_{\text{aux}} = 
 
 ### 2.3 Symmetric $\mathfrak{su}(2)$ Splitting Matrix (`Splitting Steepest Descent` / `Firefly`)
 Grounded in Wu, Wang, & Liu (NeurIPS 2019, 2020): when an existing spinor $i^*$ is overloaded (negative minimum eigenvalue $\lambda_{\min}(\mathbf{S}_{i^*}) < -\tau_{\text{split}}$ of the second-order splitting matrix $\mathbf{S}_{i^*}$), split $i^* \to (i^*, i_{\text{new}})$ with halved outgoing weights ($\tfrac{1}{2}\mathbf{w}_{\text{out}, i^*}$) and symmetric tangent perturbations:
-$$q_{\pm}^{(0)} = \operatorname{cay}_{\mathrm{SU}(2)}\!\left(\pm \epsilon\,\mathbf{v}_{\min}\right)\, q_{i^*}^{(0)},$$
+$$q_{\pm}^{(0)} = \mathrm{cay}_{\mathrm{SU}(2)}\!\left(\pm \epsilon\,\mathbf{v}_{\min}\right)\, q_{i^*}^{(0)},$$
 preserving exact output as $\epsilon \to 0^+$ while achieving optimal $O(\epsilon^2)$ saddle escape.
 
 ### 2.4 Immature Hyper-Excitability & Constant-Fan-In `SRigL` REM Spine Pruning
@@ -48,10 +48,10 @@ preserving exact output as $\epsilon \to 0^+$ while achieving optimal $O(\epsilo
 Grounded in Pajevic, Basser, & Fields (2014), Fields (*Nat. Rev. Neurosci.* 2015), and **Pajevic, Plenz, Basser, & Fields (*eLife* 2023, `OMP-1`)**: in oscillatory networks, a small conduction-delay mismatch shifts phase by $\Delta\phi = \omega\tau \approx \pi$, turning constructive interference into destructive annihilation.
 
 - Assign each ganglion tract $g$ one learnable myelin thickness scalar $M_g \in [0, 1]$ (`< 256 B` total state):
-  $$\tau_g(M_g) = \frac{L_g}{v_{\min} + (v_{\max} - v_{\min})\,M_g}, \qquad R_{g,m}(M_g) = \operatorname{cay}_{\mathrm{SU}(2)}\!\left(-\frac{\omega_m \tau_g(M_g)}{2}\,\mathbf{e}_3\right) \in \mathrm{SU}(2),$$
+  $$\tau_g(M_g) = \frac{L_g}{v_{\min} + (v_{\max} - v_{\min})\,M_g}, \qquad R_{g,m}(M_g) = \mathrm{cay}_{\mathrm{SU}(2)}\!\left(-\frac{\omega_m \tau_g(M_g)}{2}\,\mathbf{e}_3\right) \in \mathrm{SU}(2),$$
   applied in-register (zero SFU, 1 scalar div) across the `512` `SU(2)` GHRR blocks of `HolographicWaveBus`.
 - **Local `OMP-1` Phase-Synchronization Update (Zero BPTT):** During Encode half-cycles ($\phi_{\text{slow}} \in [0, \pi)$), if ganglion $g$ participates in the TRN-gated active coalition $\mathcal{K}_{\text{active}}$ and arrives phase-lagged ($\Delta\phi_g < 0$) relative to the pooled coalition wave:
-  $$M_g \leftarrow \operatorname{clip}_{[0,1]}\!\left(M_g + \eta_{\text{myelin}}\,\mathbb{I}[g \in \mathcal{K}_{\text{active}}]\,\max(0, -\sin\Delta\phi_g) - \lambda_R(M_g - M_0)\right).$$
+  $$M_g \leftarrow \mathrm{clip}_{[0,1]}\!\left(M_g + \eta_{\text{myelin}}\,\mathbb{I}[g \in \mathcal{K}_{\text{active}}]\,\max(0, -\sin\Delta\phi_g) - \lambda_R(M_g - M_0)\right).$$
   Correlated lagging pathways myelinate automatically ($M_g \uparrow \implies \tau_g \downarrow$), locking phase coherence without BPTT while leaving uncorrelated tracts untouched.
 
 ---
@@ -61,7 +61,7 @@ Grounded in Pajevic, Basser, & Fields (2014), Fields (*Nat. Rev. Neurosci.* 2015
 Grounded in **Raghunathan et al. (Apr 2026, `NORACL`, `arXiv:2604.27031`)**, `FedAlphaEdit` (`arXiv:2610.11033`), Dual `GradMax`, and Li et al. (2017):
 
 1. **Dual Saturation Trigger (Post-SHY Only):** Spawn a daughter `Holon` channel during NREM *only* after SHY SVD compaction **and** only when *both* fire simultaneously:
-   - *Plasticity saturation:* $\operatorname{rank}(\mathbf{K}_{\text{joint}}) / d_k \ge 0.50$ (or `>= 0.85` pre-delete guard).
+   - *Plasticity saturation:* $\mathrm{rank}(\mathbf{K}_{\text{joint}}) / d_k \ge 0.50$ (or `>= 0.85` pre-delete guard).
    - *Representational saturation:* verified `SurpriseGate` conformal residual exceeds $\tau_{\text{ACI}}$.
 2. **Zero-Shock Joint-Nullspace `IMMATURE_NURSERY` Initialization:** New channel starts with $\Delta\mathbf{W}_{\text{out}}^{(0)} = \mathbf{0}$ (`0.0` Step-0 diff) and incoming subspace basis aligned to top right singular vectors of $\mathbf{G}_{\text{surprise}}\,\mathbf{P}_{\text{joint}}$, carrying a transient routing bonus $+\Delta\beta_{\text{nursery}} e^{-\text{age}/\tau_{\text{mat}}}$.
 3. **Bimodal REM Triage & Hard `4.00 MiB` `MoRAM` L2 Ceiling:**

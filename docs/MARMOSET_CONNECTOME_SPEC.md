@@ -75,7 +75,7 @@ Grounded in Jürgens (2009), Hage & Nieder (2016), Eliades & Wang (2008), Eliade
    - **`VAMN` (Volitional Prefrontal Plan):** `granular_pfc_planner` (`h3` subgoal) $\to$ `vocal_text_production` (`su2` GHRR thematic bundle including explicit **`WHO` receiver vocal label** per Oren et al., 2024), supporting **single-cycle rapid abort** whenever partner text arrives first (Pomberger et al., 2018).
 2. **Active Pre-Vocal Corollary Suppression + Error-Gain Correction:**
    One fast step *before* `PAG` gate release, `vocal_text_production` sends an efference copy $\hat{\mathbf{u}}_{\text{utt}}$ to `auditory_text_comprehension`, suppressing baseline self-activation (`0.25x` carrier baseline) while amplifying the **residual semantic error**:
-   $$\Delta \mathbf{e}_{\text{self}} = \operatorname{Decode}\!\left(\operatorname{Encode}\!\left(\hat{\mathbf{u}}_{\text{utt}}\right)\right) - \hat{\mathbf{u}}_{\text{utt}}.$$
+   $$\Delta \mathbf{e}_{\text{self}} = \mathrm{Decode}\!\left(\mathrm{Encode}\!\left(\hat{\mathbf{u}}_{\text{utt}}\right)\right) - \hat{\mathbf{u}}_{\text{utt}}.$$
    Feed $\Delta \mathbf{e}_{\text{self}}$ back into `vocal_text_production` for `1` corrective Cayley step prior to evaluating the `>= tau_self` self-comprehension release gate (active feedback control rather than passive rejection).
 
 ---
