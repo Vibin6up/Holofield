@@ -87,6 +87,8 @@ def _serialize_brain(brain: MarmosetBrain) -> Dict[str, object]:
             "sink_scores": _tensor_to_json(g.sink_scores),
             "j_sparse": _tensor_to_json(g.j_sparse),
             "w_out": _tensor_to_json(g.w_out),
+            "velocity": _tensor_to_json(g.velocity),
+            "grad_plasticity_boost": _tensor_to_json(g.grad_plasticity_boost),
             "cp_state": g.cp_state,
             "maturity": float(g.maturity),
         }
@@ -239,6 +241,14 @@ def _restore_brain(brain: MarmosetBrain, data: Dict[str, object]) -> None:
         with torch.no_grad():
             g.j_sparse.copy_(_tensor_from_json(gd["j_sparse"]))
             g.w_out.copy_(_tensor_from_json(gd["w_out"]))
+        if "velocity" in gd:
+            g.velocity.copy_(_tensor_from_json(gd["velocity"]))
+        else:
+            g.velocity.zero_()
+        if "grad_plasticity_boost" in gd:
+            g.grad_plasticity_boost.copy_(_tensor_from_json(gd["grad_plasticity_boost"]))
+        else:
+            g.grad_plasticity_boost.zero_()
         g.cp_state = gd["cp_state"]
         g.maturity = float(gd["maturity"])
 

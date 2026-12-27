@@ -65,6 +65,7 @@ class DualHemisphereController:
         cb_err: float,
         mean_uncertainty: float,
         surprise_spike: bool = False,
+        glial_ood_score: float = 0.0,
     ) -> Dict[str, float]:
         """Bridge Logic h3 -> SU(2) and compute callosal coherence + modulation factors."""
         with torch.no_grad():
@@ -85,6 +86,7 @@ class DualHemisphereController:
             0.78
             - 0.55 * float(cb_err)
             - 0.12 * min(2.0, max(0.0, float(mean_uncertainty)))
+            - 0.18 * min(1.5, max(0.0, float(glial_ood_score)))
             - (0.22 if surprise_spike else 0.0)
             + float(self.alpha_bias)
         )

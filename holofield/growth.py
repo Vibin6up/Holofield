@@ -110,8 +110,13 @@ def graduate_or_prune_immature_spinors(
     min_survival_credit: float = 0.40,
     theta_surv: float = 0.35,
     eps_idle: float = 0.05,
+    peak_boost: float = 1.5,
 ) -> Dict[str, object]:
-    """Close neurogenesis lifecycle: graduate high-survival immature slots or recycle idle ones."""
+    """Close neurogenesis lifecycle: graduate high-survival immature slots or recycle idle ones.
+
+    Assigns a fresh Trap-5 peak plasticity boost to newly graduated slots so they do
+    not stall on decayed mature learning tails.
+    """
     if sphere.cp_state == "PNN_LOCKED":
         return {"graduated": [], "pruned": [], "paused_idle": False, "skipped_locked": True}
     imm_mask = sphere.slot_state == SLOT_IMMATURE
@@ -130,6 +135,7 @@ def graduate_or_prune_immature_spinors(
             for slot in res["survive"]:
                 if float(sphere.slot_age[slot].item()) >= min_mature_age and float(sphere.nmda_survival[slot].item()) >= min_survival_credit:
                     sphere.slot_state[slot] = SLOT_MATURE
+                    sphere.grad_plasticity_boost[slot] = float(peak_boost)
                     if float(sphere.w_out[slot].abs().max().item()) < 1e-6:
                         sphere.w_out[slot].fill_(0.08)
                     graduated.append(slot)
@@ -138,6 +144,7 @@ def graduate_or_prune_immature_spinors(
                     sphere.slot_state[slot] = SLOT_DORMANT
                     sphere.slot_age[slot] = 0.0
                     sphere.nmda_survival[slot] = 0.0
+                    sphere.grad_plasticity_boost[slot] = 0.0
                     sphere.w_out[slot].zero_()
                     pruned.append(slot)
     return {
@@ -146,6 +153,25 @@ def graduate_or_prune_immature_spinors(
         "paused_idle": bool(res["paused_idle"]),
         "skipped_locked": False,
     }
+
+
+def apply_graduated_plasticity_step(
+    sphere: Holosphere,
+    grad_j: Tensor,
+    base_eta: float = 0.05,
+    decay: float = 0.85,
+) -> Dict[str, float]:
+    """Apply per-slot j_sparse update with Trap-5 fresh peak boost for newly graduated slots."""
+    eff_eta = CriticalPeriodController.plasticity_rate(sphere, base_eta=base_eta)
+    if eff_eta <= 0.0:
+        return {"max_mult": 0.0, "mean_boost": float(sphere.grad_plasticity_boost.mean().item())}
+    mult = sphere.slot_plasticity_multipliers(eff_eta)
+    with torch.no_grad():
+        sphere.j_sparse.sub_(mult.unsqueeze(-1).to(dtype=sphere.j_sparse.dtype) * grad_j.to(dtype=sphere.j_sparse.dtype))
+    max_mult = float(mult.max().item())
+    sphere.decay_graduated_plasticity(decay=decay)
+    mean_boost = float(sphere.grad_plasticity_boost.mean().item())
+    return {"max_mult": max_mult, "mean_boost": mean_boost}
 
 
 def directed_simplex_stats(src_idx: Tensor, n_nodes: int) -> Dict[str, int]:
@@ -299,6 +325,7 @@ __all__ = [
     "su2_symmetric_split",
     "immature_excitability_bonus",
     "graduate_or_prune_immature_spinors",
+    "apply_graduated_plasticity_step",
     "directed_simplex_stats",
     "srigl_rem_triage",
     "CriticalPeriodController",

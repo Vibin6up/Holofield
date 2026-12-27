@@ -1100,6 +1100,11 @@ class DualMarmosetWorld:
                     self.brain_a.hemispheres.creative_breakthroughs
                     + self.brain_b.hemispheres.creative_breakthroughs
                 ),
+                "integrator": self.brain_a.integrator,
+                "glial_tension_a": round(self.brain_a.mean_glial_tension, 3),
+                "glial_tension_b": round(self.brain_b.mean_glial_tension, 3),
+                "glial_ood_a": round(self.brain_a.glial_ood_score, 3),
+                "glial_ood_b": round(self.brain_b.glial_ood_score, 3),
             },
             "milestones": list(self.milestones[-16:]),
             "room": {

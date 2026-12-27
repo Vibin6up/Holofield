@@ -39,8 +39,11 @@ from torch import Tensor
 
 from holofield.frame_readout import EquivariantFrameReadout, FramePacket
 from holofield.spinor_math import (
+    baoab_step_s2,
+    baoab_step_su2,
     cayley_fiber_rotor,
     cayley_su2,
+    glial_unit_ball_project,
     mobius_retraction_sd,
     poincare_mobius_step,
     quat_conj,
@@ -49,6 +52,7 @@ from holofield.spinor_math import (
     random_unit_sd,
     random_unit_su2,
     tangent_project_sd,
+    wk_stiffening_factor,
 )
 
 ManifoldKind = Literal["su2", "s2", "sd", "h3"]
@@ -80,6 +84,12 @@ class HolosphereConfig:
     simplex_bias: float = 0.85
     hierarchy_h: float = 0.5
     role_tier: str = "periphery"
+    integrator: Literal["cayley", "baoab"] = "cayley"
+    baoab_mu: float = 6.0
+    baoab_alpha: float = 2.0
+    baoab_coriolis: float = 0.25
+    use_glial_projection: bool = False
+    wk_kappa: float = 0.0
     dtype: torch.dtype = torch.float32
 
     @property
@@ -271,11 +281,20 @@ class Holosphere(nn.Module):
             omega_freq = self.cfg.omega * (0.5 + torch.rand((n_max,), generator=gen, dtype=torch.float64))
             self.register_buffer("omega_vec", omega_freq.to(dtype=dt))
 
-        # Default live state
+        # Default live state + fixed-envelope BAOAB velocity & Trap-5 plasticity boost buffers
         init_state = self.sample_initial_state(batch_shape=(), generator=gen)
         self.register_buffer("state", init_state)
         self.register_buffer("last_anchor", init_state.clone())
         self.register_buffer("last_energy", torch.zeros((), dtype=dt))
+        self.register_buffer("velocity", torch.zeros((n_max, 3), dtype=dt))
+        self.register_buffer("grad_plasticity_boost", torch.zeros((n_max,), dtype=dt))
+
+        # Unsupervised physics telemetry (Glial Tension, WK gain, D'Alembert eq & fixed-point residuals)
+        self.last_glial_tension: float = 0.0
+        self.last_wk_gain: float = 1.0
+        self.last_eq_loss: float = 0.0
+        self.last_fp_loss: float = 0.0
+        self._last_step_velocity: Tensor | None = None
 
         # Equivariant frame readout sourced from sink spinors
         self.frame_readout = EquivariantFrameReadout(
@@ -358,17 +377,76 @@ class Holosphere(nn.Module):
         dynamic_drive: Tensor | None = None,
         beta_k: float = 0.0,
         include_fiber: bool = True,
+        velocity: Tensor | None = None,
+        wk_kappa_override: float | None = None,
+        use_glial_override: bool | None = None,
     ) -> Tuple[Tensor, Tensor]:
-        """Execute one zero-SFU geometric update step. Returns (next_state, energy)."""
+        """Execute one geometric update step (Cayley or critically damped BAOAB). Returns (next_state, energy)."""
         dt = self.cfg.dt
         gamma: float | Tensor = self.cfg.gamma if gamma_override is None else gamma_override
         gamma_is_zero = (not isinstance(gamma, Tensor)) and (gamma == 0.0)
         lam = self.cfg.lambda_anc if lambda_anc_override is None else lambda_anc_override
         eff_anc = self._streaming_anchor(anchor, dynamic_drive, beta_k)
         h_rec = self._gather_field(state, j_scale=j_scale)
-        h_tot = h_rec + lam * eff_anc
+
+        kappa_eff = self.cfg.wk_kappa if wk_kappa_override is None else float(wk_kappa_override)
+        if kappa_eff > 0.0:
+            g_wk, _ = wk_stiffening_factor(state, self.src_idx, active_mask=self.active_mask, kappa=kappa_eff)
+            h_rec = h_rec * g_wk.unsqueeze(-1).unsqueeze(-1)
+            self.last_wk_gain = float(g_wk.detach().mean().item())
+        else:
+            self.last_wk_gain = 1.0
+
+        h_raw = h_rec + lam * eff_anc
+        h_eff_proj, glial_tens = glial_unit_ball_project(h_raw)
+        self.last_glial_tension = float(glial_tens.detach().mean().item())
+        use_glial = self.cfg.use_glial_projection if use_glial_override is None else bool(use_glial_override)
+        h_tot = h_eff_proj if use_glial else h_raw
 
         energy = GenericLyapunovHalter.energy(state, eff_anc, h_rec, lam)
+
+        if self.cfg.integrator == "baoab" and self.cfg.manifold in ("s2", "su2"):
+            v_in = (
+                torch.zeros((*state.shape[:-1], 3), dtype=state.dtype, device=state.device)
+                if velocity is None
+                else velocity
+            )
+            alpha_scale = (gamma / max(1e-6, self.cfg.gamma))
+            alpha_eff = (
+                torch.clamp(self.cfg.baoab_alpha * alpha_scale, min=0.25)
+                if isinstance(alpha_scale, Tensor)
+                else max(0.25, self.cfg.baoab_alpha * float(alpha_scale))
+            )
+            if self.cfg.manifold == "su2":
+                fib_r = (
+                    cayley_fiber_rotor(((0.5 * dt) * self.omega_vec[..., 2:3]).squeeze(-1))
+                    if include_fiber
+                    else None
+                )
+                next_s, next_v, eq_res = baoab_step_su2(
+                    state,
+                    v_in,
+                    h_tot,
+                    dt=dt,
+                    mu=self.cfg.baoab_mu,
+                    alpha_c=alpha_eff,
+                    gamma_c=self.cfg.baoab_coriolis,
+                    fiber_rotor=fib_r,
+                )
+            else:
+                next_s, next_v, eq_res = baoab_step_s2(
+                    state,
+                    v_in,
+                    h_tot,
+                    dt=dt,
+                    mu=self.cfg.baoab_mu,
+                    alpha_c=alpha_eff,
+                    gamma_c=self.cfg.baoab_coriolis,
+                )
+            self._last_step_velocity = next_v
+            self.last_eq_loss = float(eq_res.detach().mean().item())
+            self.last_fp_loss = float(((next_s - state) ** 2).sum(dim=-1).detach().mean().item())
+            return next_s, energy
 
         if self.cfg.manifold == "su2":
             # Lie-algebra torque driving state toward h_tot without leaving S^3
@@ -388,6 +466,7 @@ class Holosphere(nn.Module):
                 if omega_override is not None:
                     fib_ang = fib_ang + (0.5 * dt * omega_override)
                 next_q = quat_mul(next_q, cayley_fiber_rotor(fib_ang.squeeze(-1)))
+            self.last_fp_loss = float(((next_q - state) ** 2).sum(dim=-1).detach().mean().item())
             return next_q, energy
 
         if self.cfg.manifold == "h3":
@@ -398,6 +477,7 @@ class Holosphere(nn.Module):
                 rot = torch.stack((-state[..., 1], state[..., 0], torch.zeros_like(state[..., 2])), dim=-1)
                 v = v + omega_override * rot
             next_y = poincare_mobius_step(state, v, c=self.cfg.curvature_c, dt=dt, max_sq=0.995)
+            self.last_fp_loss = float(((next_y - state) ** 2).sum(dim=-1).detach().mean().item())
             return next_y, energy
 
         # Generalized S^(D-1) (covers "s2" D=3 and "sd" D=8 / arbitrary D)
@@ -413,10 +493,52 @@ class Holosphere(nn.Module):
             skew[..., 1 : 2 * n_pairs : 2] = s_even[..., :n_pairs]
             # Scale step direction: gamma governs dissipative attraction, omega_val governs unitary rotation
             if gamma_is_zero:
-                return mobius_retraction_sd(state, skew, omega_val * dt), energy
-            h_eff = gamma * h_tan + omega_val * skew
-            return mobius_retraction_sd(state, h_eff, dt), energy
-        return mobius_retraction_sd(state, h_tan, gamma * dt), energy
+                next_s = mobius_retraction_sd(state, skew, omega_val * dt)
+            else:
+                h_eff = gamma * h_tan + omega_val * skew
+                next_s = mobius_retraction_sd(state, h_eff, dt)
+        else:
+            next_s = mobius_retraction_sd(state, h_tan, gamma * dt)
+        self.last_fp_loss = float(((next_s - state) ** 2).sum(dim=-1).detach().mean().item())
+        return next_s, energy
+
+    def step_baoab(
+        self,
+        state: Tensor,
+        velocity: Tensor,
+        anchor: Tensor,
+        gamma_override: float | Tensor | None = None,
+        j_scale: float = 1.0,
+        lambda_anc_override: float | None = None,
+        include_fiber: bool = True,
+        wk_kappa_override: float | None = None,
+        use_glial_override: bool | None = None,
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        """Explicit second-order BAOAB step returning (next_s, next_v, energy, eq_loss, fp_loss)."""
+        prev_int = self.cfg.integrator
+        self.cfg.integrator = "baoab"
+        try:
+            next_s, energy = self.step(
+                state=state,
+                anchor=anchor,
+                gamma_override=gamma_override,
+                j_scale=j_scale,
+                lambda_anc_override=lambda_anc_override,
+                include_fiber=include_fiber,
+                velocity=velocity,
+                wk_kappa_override=wk_kappa_override,
+                use_glial_override=use_glial_override,
+            )
+            next_v = (
+                self._last_step_velocity
+                if self._last_step_velocity is not None
+                else torch.zeros((*state.shape[:-1], 3), dtype=state.dtype, device=state.device)
+            )
+            eq_t = torch.tensor(self.last_eq_loss, dtype=state.dtype, device=state.device)
+            fp_t = ((next_s - state) ** 2).sum(dim=-1).mean()
+            return next_s, next_v, energy, eq_t, fp_t
+        finally:
+            self.cfg.integrator = prev_int
 
     def run_loops(
         self,
@@ -434,6 +556,11 @@ class Holosphere(nn.Module):
     ) -> Tuple[Tensor, list[float], int]:
         """Run K damped open-spinor loops; returns (final_state, energies, executed_steps)."""
         s = anchor.clone() if initial_state is None else initial_state.clone()
+        v: Tensor | None = (
+            torch.zeros((*s.shape[:-1], 3), dtype=s.dtype, device=s.device)
+            if (self.cfg.integrator == "baoab" and self.cfg.manifold in ("s2", "su2"))
+            else None
+        )
         energies: list[float] = []
         prev_e: Tensor | None = None
         ctx = torch.no_grad() if no_grad_loops else torch.enable_grad()
@@ -451,13 +578,105 @@ class Holosphere(nn.Module):
                     dynamic_drive=s if beta_k > 0.0 else None,
                     beta_k=beta_k,
                     include_fiber=include_fiber,
+                    velocity=v,
                 )
+                if v is not None and self._last_step_velocity is not None:
+                    v = self._last_step_velocity
                 energies.append(float(e.mean().item()))
                 executed = k + 1
                 if halter is not None and prev_e is not None and halter.should_halt(k, prev_e, e):
                     break
                 prev_e = e
         return s, energies, executed
+
+    def step_sequence_o1(
+        self,
+        anchor_t: Tensor,
+        prev_state: Tensor | None = None,
+        k_inner: int = 4,
+        streaming_beta: float = 0.0,
+        include_fiber: bool = True,
+    ) -> Tuple[Tensor, Tensor]:
+        """Single-token O(1) persistent-state step (resets BAOAB velocity at block entry)."""
+        init_s = anchor_t if prev_state is None else prev_state
+        v: Tensor | None = (
+            torch.zeros((*init_s.shape[:-1], 3), dtype=init_s.dtype, device=init_s.device)
+            if (self.cfg.integrator == "baoab" and self.cfg.manifold in ("s2", "su2"))
+            else None
+        )
+        s = init_s.clone()
+        for k in range(k_inner):
+            beta_k = streaming_beta * (1.0 - math.exp(-0.1 * k)) if streaming_beta > 0.0 else 0.0
+            s, _ = self.step(
+                state=s,
+                anchor=anchor_t,
+                dynamic_drive=s if beta_k > 0.0 else None,
+                beta_k=beta_k,
+                include_fiber=include_fiber,
+                velocity=v,
+            )
+            if v is not None and self._last_step_velocity is not None:
+                v = self._last_step_velocity
+        readout = self.readout_vector(s)
+        return s, readout
+
+    def run_sequence_parallel(
+        self,
+        anchors_seq: Tensor,
+        initial_state: Tensor | None = None,
+        k_inner: int = 4,
+        streaming_beta: float = 0.0,
+        include_fiber: bool = True,
+    ) -> Tuple[Tensor, Tensor]:
+        """Run full sequence (..., T, N_max, D) returning (states_seq, readouts_seq).
+
+        Matches sequential step_sequence_o1() calls identically (< 1e-5 float32 / < 1e-12 float64).
+        """
+        if anchors_seq.dim() == 3:
+            # (T, N_max, D)
+            t_len = int(anchors_seq.shape[0])
+            s_prev = initial_state
+            states = []
+            readouts = []
+            for t in range(t_len):
+                s_prev, r_t = self.step_sequence_o1(
+                    anchors_seq[t],
+                    prev_state=s_prev,
+                    k_inner=k_inner,
+                    streaming_beta=streaming_beta,
+                    include_fiber=include_fiber,
+                )
+                states.append(s_prev)
+                readouts.append(r_t)
+            return torch.stack(states, dim=0), torch.stack(readouts, dim=0)
+        if anchors_seq.dim() == 4:
+            # (B, T, N_max, D)
+            t_len = int(anchors_seq.shape[1])
+            s_prev = initial_state
+            states = []
+            readouts = []
+            for t in range(t_len):
+                s_prev, r_t = self.step_sequence_o1(
+                    anchors_seq[:, t],
+                    prev_state=s_prev,
+                    k_inner=k_inner,
+                    streaming_beta=streaming_beta,
+                    include_fiber=include_fiber,
+                )
+                states.append(s_prev)
+                readouts.append(r_t)
+            return torch.stack(states, dim=1), torch.stack(readouts, dim=1)
+        raise ValueError(f"Expected anchors_seq shape (T, N, D) or (B, T, N, D), got {tuple(anchors_seq.shape)}")
+
+    def slot_plasticity_multipliers(self, base_eta: float = 1.0) -> Tensor:
+        """Per-slot plasticity multipliers honoring Trap-5 fresh peak boost for graduated spinors."""
+        return (base_eta * (1.0 + self.grad_plasticity_boost)) * self.active_mask
+
+    def decay_graduated_plasticity(self, decay: float = 0.85, floor: float = 1e-3) -> None:
+        """Smoothly anneal Trap-5 graduated spinor plasticity boost back to baseline."""
+        with torch.no_grad():
+            self.grad_plasticity_boost.mul_(float(decay))
+            self.grad_plasticity_boost[self.grad_plasticity_boost < float(floor)] = 0.0
 
     def readout_vector(self, state: Tensor) -> Tensor:
         """Linear readout honoring Dual GradMax invariant (dormant slots contribute exactly 0.0)."""

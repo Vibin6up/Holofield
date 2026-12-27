@@ -158,6 +158,422 @@ void su2_ghrr_bind_decay_kernel(
     );
 }
 
+__device__ __forceinline__ float3 hopf_axis_dev(float4 q) {
+    float3 ax;
+    ax.x = 2.0f * (q.y * q.w + q.x * q.z);
+    ax.y = 2.0f * (q.z * q.w - q.x * q.y);
+    ax.z = q.x * q.x - q.y * q.y - q.z * q.z + q.w * q.w;
+    return ax;
+}
+
+__device__ __forceinline__ void su2_update_single(
+    float4& q,
+    float3& v,
+    const float4 h_tot,
+    float dt,
+    float gamma,
+    float baoab_mu,
+    float baoab_fric,
+    float baoab_coriolis,
+    int use_baoab,
+    int include_fiber,
+    float rf_w,
+    float rf_z
+) {
+    if (use_baoab) {
+        const float half_dt_mu = 0.5f * dt * baoab_mu;
+        const float quarter_dt = 0.25f * dt;
+        // B1
+        const float4 trq0 = qmul_conj_rhs(h_tot, q);
+        float vx = fmaf(half_dt_mu, trq0.y, v.x);
+        float vy = fmaf(half_dt_mu, trq0.z, v.y);
+        float vz = fmaf(half_dt_mu, trq0.w, v.z);
+        // A1
+        const float wx1 = quarter_dt * vx;
+        const float wy1 = quarter_dt * vy;
+        const float wz1 = quarter_dt * vz;
+        const float w2_1 = fmaf(wx1, wx1, fmaf(wy1, wy1, wz1 * wz1));
+        const float inv1 = 1.0f / (1.0f + w2_1);
+        const float4 r1 = make_float4((1.0f - w2_1) * inv1, 2.0f * wx1 * inv1, 2.0f * wy1 * inv1, 2.0f * wz1 * inv1);
+        const float4 q_mid = qmul(r1, q);
+        // O (Coriolis around Hopf axis + OU friction)
+        const float3 ax = hopf_axis_dev(q_mid);
+        const float qdot = fmaf(q_mid.x, h_tot.x, fmaf(q_mid.y, h_tot.y, fmaf(q_mid.z, h_tot.z, q_mid.w * h_tot.w)));
+        const float theta = dt * baoab_coriolis * qdot;
+        float s_th, c_th;
+        sincosf(theta, &s_th, &c_th);
+        const float adot = fmaf(ax.x, vx, fmaf(ax.y, vy, ax.z * vz));
+        const float cx = ax.y * vz - ax.z * vy;
+        const float cy = ax.z * vx - ax.x * vz;
+        const float cz = ax.x * vy - ax.y * vx;
+        const float omc = 1.0f - c_th;
+        vx = baoab_fric * fmaf(c_th, vx, fmaf(s_th, cx, omc * adot * ax.x));
+        vy = baoab_fric * fmaf(c_th, vy, fmaf(s_th, cy, omc * adot * ax.y));
+        vz = baoab_fric * fmaf(c_th, vz, fmaf(s_th, cz, omc * adot * ax.z));
+        // A2
+        const float wx2 = quarter_dt * vx;
+        const float wy2 = quarter_dt * vy;
+        const float wz2 = quarter_dt * vz;
+        const float w2_2 = fmaf(wx2, wx2, fmaf(wy2, wy2, wz2 * wz2));
+        const float inv2 = 1.0f / (1.0f + w2_2);
+        const float4 r2 = make_float4((1.0f - w2_2) * inv2, 2.0f * wx2 * inv2, 2.0f * wy2 * inv2, 2.0f * wz2 * inv2);
+        q = qmul(r2, q_mid);
+        if (include_fiber) {
+            q = make_float4(
+                q.x * rf_w - q.w * rf_z,
+                q.y * rf_w + q.z * rf_z,
+                q.z * rf_w - q.y * rf_z,
+                q.w * rf_w + q.x * rf_z
+            );
+        }
+        // B2
+        const float4 trq1 = qmul_conj_rhs(h_tot, q);
+        v.x = fmaf(half_dt_mu, trq1.y, vx);
+        v.y = fmaf(half_dt_mu, trq1.z, vy);
+        v.z = fmaf(half_dt_mu, trq1.w, vz);
+    } else {
+        const float half_dt_gamma = 0.5f * dt * gamma;
+        const float4 trq = qmul_conj_rhs(h_tot, q);
+        const float wx = half_dt_gamma * trq.y;
+        const float wy = half_dt_gamma * trq.z;
+        const float wz = half_dt_gamma * trq.w;
+        const float w2 = fmaf(wx, wx, fmaf(wy, wy, wz * wz));
+        const float inv_d = 1.0f / (1.0f + w2);
+        const float4 rotor_l = make_float4(
+            (1.0f - w2) * inv_d,
+            (2.0f * wx) * inv_d,
+            (2.0f * wy) * inv_d,
+            (2.0f * wz) * inv_d
+        );
+        q = qmul(rotor_l, q);
+        if (include_fiber) {
+            q = make_float4(
+                q.x * rf_w - q.w * rf_z,
+                q.y * rf_w + q.z * rf_z,
+                q.z * rf_w - q.y * rf_z,
+                q.w * rf_w + q.x * rf_z
+            );
+        }
+    }
+}
+
+// Kernel 3: Reset device-side Adaptive-K halt flags, executed-step counts, and BAOAB velocities.
+extern "C" __global__ __launch_bounds__(64)
+void su2_adaptive_clear_flags_kernel(
+    int32_t* __restrict__ d_halt_flags,
+    int32_t* __restrict__ d_exec_steps,
+    float4* __restrict__ v_buf,
+    int n_max
+) {
+    const int b = blockIdx.x;
+    const int i = threadIdx.x;
+    if (i == 0) {
+        d_halt_flags[b] = 0;
+        d_exec_steps[b] = 0;
+    }
+    if (i < n_max && v_buf != nullptr) {
+        v_buf[b * n_max + i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+}
+
+// Kernel 4: Branchless single-tick SU(2) Adaptive-K kernel for static CUDA Graph capture.
+// Top-of-kernel early return avoids host sync bubbles across all K ticks.
+extern "C" __global__ __launch_bounds__(64)
+void su2_adaptive_tick_kernel(
+    float4* __restrict__ s_buf,
+    float4* __restrict__ v_buf,
+    const float4* __restrict__ anc_buf,
+    const int64_t* __restrict__ src_idx,
+    const float* __restrict__ j_sparse,
+    const float* __restrict__ active_mask,
+    const float* __restrict__ omega_z,
+    int32_t* __restrict__ d_halt_flags,
+    int32_t* __restrict__ d_exec_steps,
+    int n_max,
+    int fan_in,
+    int tick_idx,
+    float dt,
+    float gamma,
+    float lambda_anc,
+    float j_scale,
+    float wk_kappa,
+    float fp_tol,
+    float baoab_mu,
+    float baoab_fric,
+    float baoab_coriolis,
+    int use_glial,
+    int use_baoab,
+    int include_fiber
+) {
+    const int b = blockIdx.x;
+    if (d_halt_flags[b] != 0) return;
+
+    __shared__ float4 s_q[64];
+    __shared__ float s_act[64];
+    __shared__ float s_red[64];
+
+    const int i = threadIdx.x;
+    const int offset = b * n_max + i;
+    float4 q = (i < n_max) ? s_buf[offset] : make_float4(1.0f, 0.0f, 0.0f, 0.0f);
+    const float act_i = (i < n_max) ? active_mask[i] : 0.0f;
+    if (i < n_max) {
+        s_q[i] = q;
+        s_act[i] = act_i;
+    }
+    __syncthreads();
+
+    float rx = 0.0f, ry = 0.0f, rz = 0.0f, rw = 0.0f;
+    float e_def_i = 0.0f;
+    float e_cnt_i = 0.0f;
+    const int row_base = i * fan_in;
+
+    if (i < n_max) {
+        for (int k = 0; k < fan_in; ++k) {
+            const int j = static_cast<int>(src_idx[row_base + k]);
+            const float aj = s_act[j];
+            const float coeff = (j_sparse[row_base + k] * j_scale) * aj;
+            const float4 qj = s_q[j];
+            rx = fmaf(coeff, qj.x, rx);
+            ry = fmaf(coeff, qj.y, ry);
+            rz = fmaf(coeff, qj.z, rz);
+            rw = fmaf(coeff, qj.w, rw);
+            if (wk_kappa > 0.0f) {
+                const float dx = q.x - qj.x;
+                const float dy = q.y - qj.y;
+                const float dz = q.z - qj.z;
+                const float dw = q.w - qj.w;
+                const float m = act_i * aj;
+                e_def_i = fmaf(m, fmaf(dx, dx, fmaf(dy, dy, fmaf(dz, dz, dw * dw))), e_def_i);
+                e_cnt_i += m;
+            }
+        }
+    }
+
+    float g_wk = 1.0f;
+    if (wk_kappa > 0.0f) {
+        s_red[i] = (i < n_max) ? e_def_i : 0.0f;
+        __syncthreads();
+        float tot_e = 0.0f;
+        if (i == 0) {
+            for (int t = 0; t < n_max; ++t) tot_e += s_red[t];
+            s_red[0] = tot_e;
+        }
+        __syncthreads();
+        tot_e = s_red[0];
+        s_red[i] = (i < n_max) ? e_cnt_i : 0.0f;
+        __syncthreads();
+        if (i == 0) {
+            float tot_c = 0.0f;
+            for (int t = 0; t < n_max; ++t) tot_c += s_red[t];
+            s_red[0] = (tot_c > 1.0f) ? tot_c : 1.0f;
+        }
+        __syncthreads();
+        g_wk = 1.0f + wk_kappa * (tot_e / s_red[0]);
+    }
+
+    float fp_i = 0.0f;
+    if (i < n_max) {
+        const float4 anc = anc_buf[offset];
+        float hx = fmaf(lambda_anc, anc.x, g_wk * rx);
+        float hy = fmaf(lambda_anc, anc.y, g_wk * ry);
+        float hz = fmaf(lambda_anc, anc.z, g_wk * rz);
+        float hw = fmaf(lambda_anc, anc.w, g_wk * rw);
+        if (use_glial) {
+            const float h2 = fmaf(hx, hx, fmaf(hy, hy, fmaf(hz, hz, hw * hw)));
+            const float inv_h = rsqrtf(h2 + 1.0f);
+            hx *= inv_h;
+            hy *= inv_h;
+            hz *= inv_h;
+            hw *= inv_h;
+        }
+        const float fib_t = 0.5f * dt * omega_z[i];
+        const float fib_t2 = fib_t * fib_t;
+        const float fib_inv = 1.0f / (1.0f + fib_t2);
+        const float rf_w = (1.0f - fib_t2) * fib_inv;
+        const float rf_z = (2.0f * fib_t) * fib_inv;
+
+        float4 q_old = q;
+        float3 v = make_float3(0.0f, 0.0f, 0.0f);
+        if (use_baoab && v_buf != nullptr) {
+            const float4 vf = v_buf[offset];
+            v = make_float3(vf.x, vf.y, vf.z);
+        }
+        su2_update_single(
+            q, v, make_float4(hx, hy, hz, hw),
+            dt, gamma, baoab_mu, baoab_fric, baoab_coriolis,
+            use_baoab, include_fiber, rf_w, rf_z
+        );
+        s_buf[offset] = q;
+        if (use_baoab && v_buf != nullptr) {
+            v_buf[offset] = make_float4(v.x, v.y, v.z, 0.0f);
+        }
+        const float dx = q.x - q_old.x;
+        const float dy = q.y - q_old.y;
+        const float dz = q.z - q_old.z;
+        const float dw = q.w - q_old.w;
+        fp_i = fmaf(dx, dx, fmaf(dy, dy, fmaf(dz, dz, dw * dw)));
+    }
+
+    s_red[i] = (i < n_max) ? fp_i : 0.0f;
+    __syncthreads();
+    if (i == 0) {
+        float max_fp = 0.0f;
+        for (int t = 0; t < n_max; ++t) {
+            if (s_red[t] > max_fp) max_fp = s_red[t];
+        }
+        d_exec_steps[b] = tick_idx + 1;
+        if (tick_idx >= 1 && fp_tol > 0.0f && max_fp <= fp_tol) {
+            d_halt_flags[b] = 1;
+        }
+    }
+}
+
+// Kernel 5: Single-launch SMEM-resident fused Adaptive-K loop (WK + Glial + Cayley/BAOAB).
+extern "C" __global__ __launch_bounds__(64)
+void su2_adaptive_fused_loops_kernel(
+    const float4* __restrict__ state_in,
+    const float4* __restrict__ anchor_in,
+    const int64_t* __restrict__ src_idx,
+    const float* __restrict__ j_sparse,
+    const float* __restrict__ active_mask,
+    const float* __restrict__ omega_z,
+    float4* __restrict__ state_out,
+    int32_t* __restrict__ d_exec_steps,
+    int n_max,
+    int fan_in,
+    int max_steps,
+    float dt,
+    float gamma,
+    float lambda_anc,
+    float j_scale,
+    float wk_kappa,
+    float fp_tol,
+    float baoab_mu,
+    float baoab_fric,
+    float baoab_coriolis,
+    int use_glial,
+    int use_baoab,
+    int include_fiber
+) {
+    __shared__ float4 s_q[64];
+    __shared__ float s_act[64];
+    __shared__ float s_red[64];
+    __shared__ int s_halt;
+
+    const int b = blockIdx.x;
+    const int i = threadIdx.x;
+    if (i >= n_max) return;
+
+    const int offset = b * n_max + i;
+    float4 q = state_in[offset];
+    const float4 anc = anchor_in[offset];
+    const float act_i = active_mask[i];
+    float3 v = make_float3(0.0f, 0.0f, 0.0f);
+    s_q[i] = q;
+    s_act[i] = act_i;
+    if (i == 0) s_halt = 0;
+    __syncthreads();
+
+    const float fib_t = 0.5f * dt * omega_z[i];
+    const float fib_t2 = fib_t * fib_t;
+    const float fib_inv = 1.0f / (1.0f + fib_t2);
+    const float rf_w = (1.0f - fib_t2) * fib_inv;
+    const float rf_z = (2.0f * fib_t) * fib_inv;
+    const int row_base = i * fan_in;
+
+    int executed = 0;
+    for (int step = 0; step < max_steps; ++step) {
+        if (s_halt != 0) break;
+
+        float rx = 0.0f, ry = 0.0f, rz = 0.0f, rw = 0.0f;
+        float e_def_i = 0.0f;
+        float e_cnt_i = 0.0f;
+        for (int k = 0; k < fan_in; ++k) {
+            const int j = static_cast<int>(src_idx[row_base + k]);
+            const float aj = s_act[j];
+            const float coeff = (j_sparse[row_base + k] * j_scale) * aj;
+            const float4 qj = s_q[j];
+            rx = fmaf(coeff, qj.x, rx);
+            ry = fmaf(coeff, qj.y, ry);
+            rz = fmaf(coeff, qj.z, rz);
+            rw = fmaf(coeff, qj.w, rw);
+            if (wk_kappa > 0.0f) {
+                const float dx = q.x - qj.x;
+                const float dy = q.y - qj.y;
+                const float dz = q.z - qj.z;
+                const float dw = q.w - qj.w;
+                const float m = act_i * aj;
+                e_def_i = fmaf(m, fmaf(dx, dx, fmaf(dy, dy, fmaf(dz, dz, dw * dw))), e_def_i);
+                e_cnt_i += m;
+            }
+        }
+
+        float g_wk = 1.0f;
+        if (wk_kappa > 0.0f) {
+            s_red[i] = e_def_i;
+            __syncthreads();
+            float tot_e = 0.0f;
+            if (i == 0) {
+                for (int t = 0; t < n_max; ++t) tot_e += s_red[t];
+                s_red[0] = tot_e;
+            }
+            __syncthreads();
+            tot_e = s_red[0];
+            s_red[i] = e_cnt_i;
+            __syncthreads();
+            if (i == 0) {
+                float tot_c = 0.0f;
+                for (int t = 0; t < n_max; ++t) tot_c += s_red[t];
+                s_red[0] = (tot_c > 1.0f) ? tot_c : 1.0f;
+            }
+            __syncthreads();
+            g_wk = 1.0f + wk_kappa * (tot_e / s_red[0]);
+        }
+
+        float hx = fmaf(lambda_anc, anc.x, g_wk * rx);
+        float hy = fmaf(lambda_anc, anc.y, g_wk * ry);
+        float hz = fmaf(lambda_anc, anc.z, g_wk * rz);
+        float hw = fmaf(lambda_anc, anc.w, g_wk * rw);
+        if (use_glial) {
+            const float h2 = fmaf(hx, hx, fmaf(hy, hy, fmaf(hz, hz, hw * hw)));
+            const float inv_h = rsqrtf(h2 + 1.0f);
+            hx *= inv_h;
+            hy *= inv_h;
+            hz *= inv_h;
+            hw *= inv_h;
+        }
+
+        const float4 q_old = q;
+        su2_update_single(
+            q, v, make_float4(hx, hy, hz, hw),
+            dt, gamma, baoab_mu, baoab_fric, baoab_coriolis,
+            use_baoab, include_fiber, rf_w, rf_z
+        );
+        const float dx = q.x - q_old.x;
+        const float dy = q.y - q_old.y;
+        const float dz = q.z - q_old.z;
+        const float dw = q.w - q_old.w;
+        s_q[i] = q;
+        s_red[i] = fmaf(dx, dx, fmaf(dy, dy, fmaf(dz, dz, dw * dw)));
+        __syncthreads();
+
+        executed = step + 1;
+        if (i == 0 && step >= 1 && fp_tol > 0.0f) {
+            float max_fp = 0.0f;
+            for (int t = 0; t < n_max; ++t) {
+                if (s_red[t] > max_fp) max_fp = s_red[t];
+            }
+            if (max_fp <= fp_tol) s_halt = 1;
+        }
+        __syncthreads();
+    }
+
+    state_out[offset] = q;
+    if (i == 0 && d_exec_steps != nullptr) {
+        d_exec_steps[b] = executed;
+    }
+}
+
 #ifdef HOLOFIELD_STANDALONE_CUBIN
 // Plain C ABI entrypoints (zero Python.h / PyBind11 required — callable via ctypes.CDLL)
 extern "C" int launch_su2_cayley_fused(
@@ -226,6 +642,143 @@ extern "C" int launch_su2_ghrr_bind_decay(
         n_blocks,
         gain,
         decay
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+extern "C" int launch_su2_adaptive_clear_flags(
+    int32_t* d_halt_flags,
+    int32_t* d_exec_steps,
+    float* v_buf,
+    int B,
+    int n_max,
+    cudaStream_t stream
+) {
+    if (n_max > 64 || B <= 0 || n_max <= 0) return -1;
+    dim3 grid(B);
+    dim3 block(n_max);
+    su2_adaptive_clear_flags_kernel<<<grid, block, 0, stream>>>(
+        d_halt_flags,
+        d_exec_steps,
+        reinterpret_cast<float4*>(v_buf),
+        n_max
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int launch_su2_adaptive_tick(
+    float* s_buf,
+    float* v_buf,
+    const float* anc_buf,
+    const int64_t* src_idx,
+    const float* j_sparse,
+    const float* active_mask,
+    const float* omega_z,
+    int32_t* d_halt_flags,
+    int32_t* d_exec_steps,
+    int B,
+    int n_max,
+    int fan_in,
+    int tick_idx,
+    float dt,
+    float gamma,
+    float lambda_anc,
+    float j_scale,
+    float wk_kappa,
+    float fp_tol,
+    float baoab_mu,
+    float baoab_fric,
+    float baoab_coriolis,
+    int use_glial,
+    int use_baoab,
+    int include_fiber,
+    cudaStream_t stream
+) {
+    if (n_max > 64 || B <= 0 || n_max <= 0) return -1;
+    dim3 grid(B);
+    dim3 block(n_max);
+    su2_adaptive_tick_kernel<<<grid, block, 0, stream>>>(
+        reinterpret_cast<float4*>(s_buf),
+        reinterpret_cast<float4*>(v_buf),
+        reinterpret_cast<const float4*>(anc_buf),
+        src_idx,
+        j_sparse,
+        active_mask,
+        omega_z,
+        d_halt_flags,
+        d_exec_steps,
+        n_max,
+        fan_in,
+        tick_idx,
+        dt,
+        gamma,
+        lambda_anc,
+        j_scale,
+        wk_kappa,
+        fp_tol,
+        baoab_mu,
+        baoab_fric,
+        baoab_coriolis,
+        use_glial,
+        use_baoab,
+        include_fiber
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int launch_su2_adaptive_fused(
+    const float* state_in,
+    const float* anchor_in,
+    const int64_t* src_idx,
+    const float* j_sparse,
+    const float* active_mask,
+    const float* omega_z,
+    float* state_out,
+    int32_t* d_exec_steps,
+    int B,
+    int n_max,
+    int fan_in,
+    int max_steps,
+    float dt,
+    float gamma,
+    float lambda_anc,
+    float j_scale,
+    float wk_kappa,
+    float fp_tol,
+    float baoab_mu,
+    float baoab_fric,
+    float baoab_coriolis,
+    int use_glial,
+    int use_baoab,
+    int include_fiber,
+    cudaStream_t stream
+) {
+    if (n_max > 64 || B <= 0 || n_max <= 0) return -1;
+    dim3 grid(B);
+    dim3 block(n_max);
+    su2_adaptive_fused_loops_kernel<<<grid, block, 0, stream>>>(
+        reinterpret_cast<const float4*>(state_in),
+        reinterpret_cast<const float4*>(anchor_in),
+        src_idx,
+        j_sparse,
+        active_mask,
+        omega_z,
+        reinterpret_cast<float4*>(state_out),
+        d_exec_steps,
+        n_max,
+        fan_in,
+        max_steps,
+        dt,
+        gamma,
+        lambda_anc,
+        j_scale,
+        wk_kappa,
+        fp_tol,
+        baoab_mu,
+        baoab_fric,
+        baoab_coriolis,
+        use_glial,
+        use_baoab,
+        include_fiber
     );
     return static_cast<int>(cudaGetLastError());
 }

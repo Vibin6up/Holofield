@@ -21,18 +21,28 @@ CPU-only environments (e.g., CUDA_VISIBLE_DEVICES="").
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import re
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
 import torch
 from torch import Tensor
 
-from holofield.spinor_math import cayley_fiber_rotor, cayley_su2, quat_conj, quat_im, quat_mul
+from holofield.spinor_math import (
+    baoab_step_su2,
+    cayley_fiber_rotor,
+    cayley_su2,
+    glial_unit_ball_project,
+    quat_conj,
+    quat_im,
+    quat_mul,
+    wk_stiffening_factor,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CUDA_SRC = Path(__file__).resolve().parent / "cuda" / "su2_cayley_kernel.cu"
@@ -119,6 +129,75 @@ def _load_cuda_ext():
             ctypes.c_void_p,
         ]
         lib.launch_su2_ghrr_bind_decay.restype = ctypes.c_int
+
+        lib.launch_su2_adaptive_clear_flags.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        lib.launch_su2_adaptive_clear_flags.restype = ctypes.c_int
+
+        lib.launch_su2_adaptive_tick.argtypes = [
+            ctypes.c_void_p,  # s_buf
+            ctypes.c_void_p,  # v_buf
+            ctypes.c_void_p,  # anc_buf
+            ctypes.c_void_p,  # src_idx
+            ctypes.c_void_p,  # j_sparse
+            ctypes.c_void_p,  # active_mask
+            ctypes.c_void_p,  # omega_z
+            ctypes.c_void_p,  # d_halt_flags
+            ctypes.c_void_p,  # d_exec_steps
+            ctypes.c_int,     # B
+            ctypes.c_int,     # n_max
+            ctypes.c_int,     # fan_in
+            ctypes.c_int,     # tick_idx
+            ctypes.c_float,   # dt
+            ctypes.c_float,   # gamma
+            ctypes.c_float,   # lambda_anc
+            ctypes.c_float,   # j_scale
+            ctypes.c_float,   # wk_kappa
+            ctypes.c_float,   # fp_tol
+            ctypes.c_float,   # baoab_mu
+            ctypes.c_float,   # baoab_fric
+            ctypes.c_float,   # baoab_coriolis
+            ctypes.c_int,     # use_glial
+            ctypes.c_int,     # use_baoab
+            ctypes.c_int,     # include_fiber
+            ctypes.c_void_p,  # stream
+        ]
+        lib.launch_su2_adaptive_tick.restype = ctypes.c_int
+
+        lib.launch_su2_adaptive_fused.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        lib.launch_su2_adaptive_fused.restype = ctypes.c_int
         _EXT_CACHE["ext"] = lib
         return lib
     except Exception as exc:
@@ -331,6 +410,309 @@ def su2_ghrr_bind_decay(
     return _su2_ghrr_bind_decay_ref(field, role, packet, gain, decay)
 
 
+def _su2_adaptive_fused_ref(
+    state: Tensor,
+    anchor: Tensor,
+    src_idx: Tensor,
+    j_sparse: Tensor,
+    active_mask: Tensor,
+    omega_z: Tensor,
+    max_steps: int,
+    dt: float,
+    gamma: float,
+    lambda_anc: float,
+    j_scale: float = 1.0,
+    wk_kappa: float = 0.0,
+    fp_tol: float = 0.0,
+    baoab_mu: float = 6.0,
+    baoab_alpha: float = 2.0,
+    baoab_coriolis: float = 0.25,
+    use_glial: bool = False,
+    use_baoab: bool = False,
+    include_fiber: bool = True,
+) -> Tuple[Tensor, Tensor]:
+    b_sz = int(state.shape[0])
+    q = state.clone()
+    v = torch.zeros((*q.shape[:-1], 3), dtype=q.dtype, device=q.device)
+    halted = torch.zeros((b_sz,), dtype=torch.bool, device=q.device)
+    exec_steps = torch.zeros((b_sz,), dtype=torch.int32, device=q.device)
+    j_eff = (j_sparse * j_scale) * active_mask[src_idx]
+    fib_r = cayley_fiber_rotor((0.5 * dt) * omega_z).unsqueeze(0) if include_fiber else None
+
+    for step in range(max_steps):
+        if bool(halted.all().item()):
+            break
+        q_old = q.clone()
+        gathered = q[:, src_idx, :]  # (B, N, F, 4)
+        h_rec = (gathered * j_eff.unsqueeze(0).unsqueeze(-1)).sum(dim=-2)
+        if wk_kappa > 0.0:
+            g_wk, _ = wk_stiffening_factor(q, src_idx, active_mask=active_mask, kappa=wk_kappa)
+            h_rec = h_rec * g_wk.unsqueeze(-1).unsqueeze(-1)
+        h_raw = h_rec + lambda_anc * anchor
+        if use_glial:
+            h_tot, _ = glial_unit_ball_project(h_raw)
+        else:
+            h_tot = h_raw
+
+        if use_baoab:
+            q_next, v_next, _ = baoab_step_su2(
+                q, v, h_tot, dt=dt, mu=baoab_mu, alpha_c=baoab_alpha, gamma_c=baoab_coriolis, fiber_rotor=fib_r
+            )
+        else:
+            torque = quat_im(quat_mul(h_tot, quat_conj(q)))
+            w = (0.5 * dt * gamma) * torque
+            q_next = quat_mul(cayley_su2(w), q)
+            if fib_r is not None:
+                q_next = quat_mul(q_next, fib_r)
+            v_next = v
+
+        active_b = ~halted
+        q = torch.where(active_b.view(-1, 1, 1), q_next, q)
+        v = torch.where(active_b.view(-1, 1, 1), v_next, v)
+        exec_steps = torch.where(active_b, torch.full_like(exec_steps, step + 1), exec_steps)
+        if step >= 1 and fp_tol > 0.0:
+            fp_max = ((q - q_old) ** 2).sum(dim=-1).max(dim=-1).values
+            halted = halted | (fp_max <= fp_tol)
+    return q, exec_steps
+
+
+def su2_adaptive_fused_loops(
+    state: Tensor,
+    anchor: Tensor,
+    src_idx: Tensor,
+    j_sparse: Tensor,
+    active_mask: Tensor,
+    omega_z: Tensor,
+    max_steps: int,
+    dt: float,
+    gamma: float,
+    lambda_anc: float,
+    j_scale: float = 1.0,
+    wk_kappa: float = 0.0,
+    fp_tol: float = 0.0,
+    baoab_mu: float = 6.0,
+    baoab_alpha: float = 2.0,
+    baoab_coriolis: float = 0.25,
+    use_glial: bool = False,
+    use_baoab: bool = False,
+    include_fiber: bool = True,
+    force_ref: bool = False,
+) -> Tuple[Tensor, Tensor]:
+    """Run up to max_steps fused Adaptive-K SU(2) loops with WK, Glial & Cayley/BAOAB."""
+    if (
+        not force_ref
+        and state.is_cuda
+        and state.dtype == torch.float32
+        and state.dim() == 3
+        and state.shape[2] == 4
+        and state.shape[1] <= 64
+    ):
+        ext = _load_cuda_ext()
+        if ext is not None:
+            s_c = state.contiguous()
+            a_c = anchor.contiguous()
+            src_c = src_idx.to(dtype=torch.int64).contiguous()
+            j_c = j_sparse.to(dtype=torch.float32).contiguous()
+            act_c = active_mask.to(dtype=torch.float32).contiguous()
+            om_c = omega_z.to(dtype=torch.float32).contiguous()
+            out = torch.empty_like(s_c)
+            exec_steps = torch.zeros((s_c.shape[0],), dtype=torch.int32, device=s_c.device)
+            baoab_fric = math.exp(-(2.0 * baoab_alpha + 0.5) * dt)
+            stream = torch.cuda.current_stream(s_c.device).cuda_stream
+            rc = ext.launch_su2_adaptive_fused(
+                s_c.data_ptr(),
+                a_c.data_ptr(),
+                src_c.data_ptr(),
+                j_c.data_ptr(),
+                act_c.data_ptr(),
+                om_c.data_ptr(),
+                out.data_ptr(),
+                exec_steps.data_ptr(),
+                int(s_c.shape[0]),
+                int(s_c.shape[1]),
+                int(src_c.shape[1]),
+                int(max_steps),
+                float(dt),
+                float(gamma),
+                float(lambda_anc),
+                float(j_scale),
+                float(wk_kappa),
+                float(fp_tol),
+                float(baoab_mu),
+                float(baoab_fric),
+                float(baoab_coriolis),
+                1 if use_glial else 0,
+                1 if use_baoab else 0,
+                1 if include_fiber else 0,
+                ctypes.c_void_p(stream),
+            )
+            if rc != 0:
+                raise RuntimeError(f"launch_su2_adaptive_fused failed with CUDA error {rc}")
+            return out, exec_steps
+    return _su2_adaptive_fused_ref(
+        state, anchor, src_idx, j_sparse, active_mask, omega_z,
+        max_steps, dt, gamma, lambda_anc, j_scale, wk_kappa, fp_tol,
+        baoab_mu, baoab_alpha, baoab_coriolis, use_glial, use_baoab, include_fiber,
+    )
+
+
+class StaticCUDAGraphPhysicsRunner:
+    """Zero-allocation static CUDA Graph runner with branchless device-side d_halt_flags.
+
+    Pre-allocates s_buf, v_buf, anc_buf, d_halt_flags, and d_exec_steps once, then
+    captures clear_flags + max_steps * adaptive_tick into a single torch.cuda.CUDAGraph.
+    Falls back transparently to the exact reference loop on CPU.
+    """
+
+    def __init__(
+        self,
+        batch_size: int,
+        src_idx: Tensor,
+        j_sparse: Tensor,
+        active_mask: Tensor,
+        omega_z: Tensor,
+        max_steps: int = 16,
+        dt: float = 0.1,
+        gamma: float = 0.25,
+        lambda_anc: float = 0.65,
+        j_scale: float = 1.0,
+        wk_kappa: float = 0.12,
+        fp_tol: float = 1e-6,
+        baoab_mu: float = 6.0,
+        baoab_alpha: float = 2.0,
+        baoab_coriolis: float = 0.25,
+        use_glial: bool = True,
+        use_baoab: bool = True,
+        include_fiber: bool = False,
+        device: torch.device | str = "cuda",
+    ) -> None:
+        self.batch_size = int(batch_size)
+        self.n_max = int(src_idx.shape[0])
+        self.fan_in = int(src_idx.shape[1])
+        self.max_steps = int(max_steps)
+        self.dt = float(dt)
+        self.gamma = float(gamma)
+        self.lambda_anc = float(lambda_anc)
+        self.j_scale = float(j_scale)
+        self.wk_kappa = float(wk_kappa)
+        self.fp_tol = float(fp_tol)
+        self.baoab_mu = float(baoab_mu)
+        self.baoab_alpha = float(baoab_alpha)
+        self.baoab_fric = math.exp(-(2.0 * self.baoab_alpha + 0.5) * self.dt)
+        self.baoab_coriolis = float(baoab_coriolis)
+        self.use_glial = bool(use_glial)
+        self.use_baoab = bool(use_baoab)
+        self.include_fiber = bool(include_fiber)
+
+        use_cuda = torch.cuda.is_available() and str(device).startswith("cuda")
+        self.device = torch.device(device if use_cuda else "cpu")
+        self.src_idx = src_idx.to(device=self.device, dtype=torch.int64).contiguous()
+        self.j_sparse = j_sparse.to(device=self.device, dtype=torch.float32).contiguous()
+        self.active_mask = active_mask.to(device=self.device, dtype=torch.float32).contiguous()
+        self.omega_z = omega_z.to(device=self.device, dtype=torch.float32).contiguous()
+
+        self.s_buf = torch.zeros((self.batch_size, self.n_max, 4), dtype=torch.float32, device=self.device)
+        self.s_buf[..., 0] = 1.0
+        self.v_buf = torch.zeros((self.batch_size, self.n_max, 4), dtype=torch.float32, device=self.device)
+        self.anc_buf = self.s_buf.clone()
+        self.d_halt_flags = torch.zeros((self.batch_size,), dtype=torch.int32, device=self.device)
+        self.d_exec_steps = torch.zeros((self.batch_size,), dtype=torch.int32, device=self.device)
+
+        self._ext = _load_cuda_ext() if (use_cuda and self.n_max <= 64) else None
+        self.graph: torch.cuda.CUDAGraph | None = None
+        self.graphed = False
+
+        if self._ext is not None:
+            self._capture_graph()
+
+    def _enqueue_ticks(self, stream_ptr: int) -> None:
+        assert self._ext is not None
+        rc = self._ext.launch_su2_adaptive_clear_flags(
+            self.d_halt_flags.data_ptr(),
+            self.d_exec_steps.data_ptr(),
+            self.v_buf.data_ptr(),
+            self.batch_size,
+            self.n_max,
+            ctypes.c_void_p(stream_ptr),
+        )
+        if rc != 0:
+            raise RuntimeError(f"launch_su2_adaptive_clear_flags failed with CUDA error {rc}")
+        for k in range(self.max_steps):
+            rc = self._ext.launch_su2_adaptive_tick(
+                self.s_buf.data_ptr(),
+                self.v_buf.data_ptr(),
+                self.anc_buf.data_ptr(),
+                self.src_idx.data_ptr(),
+                self.j_sparse.data_ptr(),
+                self.active_mask.data_ptr(),
+                self.omega_z.data_ptr(),
+                self.d_halt_flags.data_ptr(),
+                self.d_exec_steps.data_ptr(),
+                self.batch_size,
+                self.n_max,
+                self.fan_in,
+                k,
+                self.dt,
+                self.gamma,
+                self.lambda_anc,
+                self.j_scale,
+                self.wk_kappa,
+                self.fp_tol,
+                self.baoab_mu,
+                self.baoab_fric,
+                self.baoab_coriolis,
+                1 if self.use_glial else 0,
+                1 if self.use_baoab else 0,
+                1 if self.include_fiber else 0,
+                ctypes.c_void_p(stream_ptr),
+            )
+            if rc != 0:
+                raise RuntimeError(f"launch_su2_adaptive_tick failed at tick {k} with CUDA error {rc}")
+
+    def _capture_graph(self) -> None:
+        s_warm = torch.cuda.Stream(device=self.device)
+        s_warm.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(s_warm):
+            self._enqueue_ticks(s_warm.cuda_stream)
+        torch.cuda.current_stream(self.device).wait_stream(s_warm)
+        torch.cuda.synchronize(self.device)
+
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g, stream=s_warm):
+            self._enqueue_ticks(s_warm.cuda_stream)
+        self.graph = g
+        self.graphed = True
+
+    def run(self, state_in: Tensor, anchor_in: Tensor) -> Tuple[Tensor, Tensor]:
+        """Execute graph (or CPU fallback) returning (final_state, exec_steps)."""
+        if self.graphed and self.graph is not None:
+            self.s_buf.copy_(state_in.to(device=self.device, dtype=torch.float32))
+            self.anc_buf.copy_(anchor_in.to(device=self.device, dtype=torch.float32))
+            self.graph.replay()
+            return self.s_buf.clone(), self.d_exec_steps.clone()
+        return _su2_adaptive_fused_ref(
+            state_in.to(device=self.device, dtype=torch.float32),
+            anchor_in.to(device=self.device, dtype=torch.float32),
+            self.src_idx,
+            self.j_sparse,
+            self.active_mask,
+            self.omega_z,
+            self.max_steps,
+            self.dt,
+            self.gamma,
+            self.lambda_anc,
+            self.j_scale,
+            self.wk_kappa,
+            self.fp_tol,
+            self.baoab_mu,
+            self.baoab_alpha,
+            self.baoab_coriolis,
+            self.use_glial,
+            self.use_baoab,
+            self.include_fiber,
+        )
+
+
 def cuda_ext_status() -> Dict[str, object]:
     ext = _load_cuda_ext()
     return {
@@ -344,5 +726,7 @@ __all__ = [
     "compile_and_audit_sm86_kernels",
     "su2_cayley_fused_loops",
     "su2_ghrr_bind_decay",
+    "su2_adaptive_fused_loops",
+    "StaticCUDAGraphPhysicsRunner",
     "cuda_ext_status",
 ]

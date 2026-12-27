@@ -3,15 +3,15 @@
 **Brain-inspired modular neural architecture uniting specialized [Helion](https://github.com/Vibin6up/Helion) S² / `SU(2)` / `S^(D-1)` spinor `Holospheres` with orthogonal [Solis](https://github.com/Vibin6up/Solis) memory `Holons` through a shared holographic wave field—enabling natural temporal ordering, zero-forgetting cross-modal binding, and self-paced Wake/NREM/REM consolidation on consumer GPUs.**
 
 > [!TIP]
-> **Project Status: PHASE 3C 4-ROOM & DUAL-HEMISPHERE (`62/62` Tests Passing on CPU & RTX 3090 CUDA, 4-Room Cooperative World, `Logic h3 <-> Creative SU(2)` Callosal Bridge, `B=4,096` Multi-Gen GPU Evolution, `139.5x` `SM_86` CUDA Speedup, Lean `v4.14.0` Proofs) — `v2.3.2`.**
-> All clean-room modules in `holofield/` (`spinor_math`, `frame_readout`, `holosphere`, `wave_bus`, `holon`, `evidence_ledger`, `checkpoint`, `cuda_kernels`, `gpu_batched_world`, `hemispheres`, `growth`, `neuromodulation`, `verify`, `sleep_controller`, `connectome`, `grounded_language`, `developmental_agent`, `marmoset_world`, and `observatory`) pass **`62/62` deterministic proof & falsification tests** on both CPU-only and RTX 3090 CUDA, backed by **4 self-contained Lean `v4.14.0` formal proof modules** (`lean/HolofieldInvariants/`, zero Mathlib, zero `sorry`), plus an interactive zoom/pan desktop & mobile Observatory with **4-room cooperative puzzles**, **dual-hemisphere `Logic`/`Creative` callosal control**, **dynamic spoken vocabulary**, **human epistemic vigilance**, **neurogenesis graduation**, and **`--pragmatic-only` mode**.
+> **Project Status: PHASE 3D SPINORFLOW PHYSICS & KERNELS (`70/70` Tests Passing on CPU & RTX 3090 CUDA, `BAOAB` + `Glial` + `WK` + `SM_86` Static CUDA Graph `Adaptive-K` `0 B` Spills, `W8A8 INT8` Lossless Quantization, Trap-5 Plasticity, `O(1)` Equivalence, Lean `v4.14.0` Proofs) — `v2.4.0`.**
+> All clean-room modules in `holofield/` (`spinor_math`, `frame_readout`, `holosphere`, `wave_bus`, `holon`, `evidence_ledger`, `checkpoint`, `cuda_kernels`, `quantization`, `gpu_batched_world`, `hemispheres`, `growth`, `neuromodulation`, `verify`, `sleep_controller`, `connectome`, `grounded_language`, `developmental_agent`, `marmoset_world`, and `observatory`) pass **`70/70` deterministic proof & falsification tests** on both CPU-only and RTX 3090 CUDA, backed by **4 self-contained Lean `v4.14.0` formal proof modules** (`lean/HolofieldInvariants/`, zero Mathlib, zero `sorry`), plus an interactive zoom/pan desktop & mobile Observatory with **4-room cooperative puzzles**, **dual-hemisphere `Logic`/`Creative` callosal control**, **live `Glial Tension` OOD sensing**, **dynamic spoken vocabulary**, **human epistemic vigilance**, **neurogenesis graduation**, and **`--pragmatic-only` mode**.
 
 ---
 
 ## Watch Both Marmoset Brains Live (Observatory Quickstart)
 
 ```bash
-# 1. Run all 62 proof & falsification gates (Phase 0 + 1B + 1C + 2A + 2B CUDA/Lean + 3A/3B/3C)
+# 1. Run all 70 proof & falsification gates (Phase 0 + 1B + 1C + 2A + 2B CUDA/Lean + 3A/3B/3C/3D)
 python3 -m unittest discover -s tests -v
 
 # 2. Live multi-pane Terminal TUI (Rich): firing ganglia, myelin bars, 2D room & dialogue
@@ -33,6 +33,9 @@ PYTHONPATH=. python3 benchmarks/bench_temporal_seating.py --quick
 # 7. Phase 2B RTX 3090 CUDA SM_86 kernel audit, B=4,096 GPU world & Lean SPEC_LOCK
 PYTHONPATH=. python3 benchmarks/bench_phase2b_gpu_and_lean.py
 (cd lean/HolofieldInvariants && lake build)
+
+# 8. Phase 3D SpinorFlow physics, SM_86 Adaptive-K CUDA Graph, W8A8 & Trap-5 benchmark
+python3 benchmarks/bench_phase3d_spinorflow_physics.py
 ```
 
 **Verified Quick Benchmark (`RTX 3090` + CPU, December 27, 2026):**
@@ -44,6 +47,11 @@ PYTHONPATH=. python3 benchmarks/bench_phase2b_gpu_and_lean.py
 - **Phase 2B Fused `SM_86` `SU(2)` CUDA (`4,096 × 32 × 32` loops, RTX 3090):** **`0.113 ms`** vs `15.781 ms` PyTorch (**`139.46x` speedup**, **`37.1B` spin-steps/sec**, `57` regs, `1,280 B` SMEM, **`0 B` spills**, `max_parity_diff=1.01e-06`)
 - **Phase 2B `B = 4,096` GPU Batched Marmoset World (`120` ticks, `210.44 MiB` peak VRAM):** **`919,315` room-steps/sec**, contingent **`78.69%`** mean (**`97.46%`** best room, `24,641` doors opened) vs yoked **`25.46%`** (`+53.2 pp` causal gap)
 - **Phase 3C `B = 4,096` 4-Room Multi-Gen GPU Evolution (`3` gens × `40` ticks, `217.41 MiB` peak VRAM, RTX 3090):** **`757,525` room-steps/sec**, contingent **`56.07% → 74.99% → 97.55%`** mean (`7,093` doors, `3,119` switches in Gen 3) vs yoked **`44.29%`** (**`+53.26 pp` causal gap**), safe champion import (`100%` best acc, preserves custom taught word columns)
+- **Phase 3D SpinorFlow 6-Point Physics, Kernel, Quantization & Plasticity (RTX 3090):**
+  - Critically damped `BAOAB` (`mu = 6.0`, Levi-Civita parallel transport) + `WK` stiffening + `Glial` unit-ball projection: `fp_loss` `0.004354 (K=8) -> 0.003017 (K=16)`, `eq_loss` `0.34545 -> 0.20660`, Lyapunov **`lambda_L = -0.0554`**, two-sided `Glial Tension` OOD/contradiction sensor wired to `DualHemisphereController` & Observatory
+  - `SM_86` `5/5` kernels compiled with **`0 B` spill stores / `0 B` spill loads**; Static CUDA Graph branchless `Adaptive-K` (`int32 d_halt_flags`, `B=1,024`): `32.0 -> 24.32` mean ticks (`0.266 -> 0.244 ms`, **`1.09×` speedup**, `0` host syncs, `< 1e-4` parity vs ref)
+  - Symmetric per-tensor **`W8A8 INT8`** quantization: `3.98×` compression, `0.999962` cosine similarity, `0.009108` max readout error, `0.0 pp` Top-1 vocal drift on grounded Marmoset contexts
+  - **Trap-5** fresh peak plasticity boost (`2.50×` on newly graduated spinors) & parallel-vs.-sequential **`O(1)` equivalence** (`0.0` state/readout diff)
 - **Lean `v4.14.0` (`lean/HolofieldInvariants/`):** `4/4` modules compiled offline (zero Mathlib, zero `sorry`, `SPEC_LOCK.json` verified)
 
 ---

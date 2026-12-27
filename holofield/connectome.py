@@ -168,12 +168,18 @@ class MarmosetBrain:
         seed: int = 101,
         spatial_dim: int = 2,
         d_holon: int = 32,
+        integrator: Literal["cayley", "baoab"] = "baoab",
+        use_glial: bool = True,
+        wk_kappa: float = 0.12,
         dtype: torch.dtype = torch.float32,
     ) -> None:
         self.name = name
         self.layer = layer
         self.seed = seed
         self.d_holon = d_holon
+        self.integrator = integrator
+        self.use_glial = use_glial
+        self.wk_kappa = float(wk_kappa)
         self.dtype = dtype
 
         self.specs: List[GanglionSpec] = [g for g in MARMOSET_GANGLIA if g.layer <= layer]
@@ -183,6 +189,9 @@ class MarmosetBrain:
 
         for idx, spec in enumerate(self.specs):
             gamma_g, j_g = murray_chaudhuri_params(spec.hierarchy_h)
+            g_integrator: Literal["cayley", "baoab"] = (
+                integrator if spec.manifold in ("su2", "s2") else "cayley"
+            )
             cfg = HolosphereConfig(
                 name=spec.name,
                 manifold=spec.manifold,
@@ -197,6 +206,9 @@ class MarmosetBrain:
                 j_scale=j_g,
                 hierarchy_h=spec.hierarchy_h,
                 role_tier=spec.role_tier,
+                integrator=g_integrator,
+                use_glial_projection=use_glial,
+                wk_kappa=float(wk_kappa),
                 dtype=dtype,
             )
             self.ganglia[spec.name] = Holosphere(config=cfg, seed=seed * 31 + idx)
@@ -247,6 +259,10 @@ class MarmosetBrain:
         self.last_src_tag: str = "SELF_PERCEPT"
         self.partner_reliability: float = 0.85
         self.human_reliability: float = 0.80
+        self.mean_glial_tension: float = 0.0
+        self.glial_baseline: float = 0.0
+        self.glial_ood_score: float = 0.0
+        self._glial_init: bool = False
         self.hemispheres = DualHemisphereController()
 
         # Layer-0 verification convenience
@@ -293,6 +309,7 @@ class MarmosetBrain:
 
         # Run lightweight single damped update per ganglion modulated by late-Wake A1R adenosine
         # and optional Gao (2020) task-adaptive timescale stretching on rich_club_core ganglia
+        tens_acc = 0.0
         for idx, spec in enumerate(self.specs):
             g = self.ganglia[spec.name]
             j_mult, gamma_mult = self.sleep.astro.a1r_modulation(idx)
@@ -302,17 +319,32 @@ class MarmosetBrain:
                     gamma_val: float = float(g.dynamic_gamma(wm_hold, a1r_gamma_mult=gamma_mult).item())
                 else:
                     gamma_val = g.cfg.gamma * gamma_mult
+                v_in = g.velocity if (g.cfg.integrator == "baoab" and g.cfg.manifold in ("su2", "s2")) else None
                 next_s, _ = g.step(
                     state=g.state,
                     anchor=g.last_anchor,
                     gamma_override=gamma_val,
                     j_scale=j_mult,
+                    velocity=v_in,
                 )
                 g.state.copy_(next_s)
+                if v_in is not None and g._last_step_velocity is not None:
+                    g.velocity.copy_(g._last_step_velocity)
+            tens_acc += g.last_glial_tension
             # Combine TRN winner gain + salience for visual firing intensity in [0.05, 1.0]
             boost = 0.45 if spec.name in winners else 0.0
             fire = max(0.05, min(1.0, 0.25 + 0.55 * s_val + boost * min(1.0, gains.get(spec.name, 0.5))))
             self.last_firing[spec.name] = fire
+
+        # Two-sided Glial Tension OOD/contradiction sensor (zero extra parameters)
+        mean_tens = tens_acc / float(max(1, len(self.specs)))
+        self.mean_glial_tension = mean_tens
+        if not self._glial_init:
+            self.glial_baseline = mean_tens
+            self._glial_init = True
+        else:
+            self.glial_baseline = 0.95 * self.glial_baseline + 0.05 * mean_tens
+        self.glial_ood_score = abs(mean_tens - self.glial_baseline)
 
         # Baldassano (2017) executive event-boundary monitoring stamped with RNS wave phase
         exec_name = "granular_pfc_planner" if "granular_pfc_planner" in self.ganglia else "trn_thalamic_gate"
@@ -362,6 +394,7 @@ class MarmosetBrain:
                     "mature": mature_n,
                     "immature": immature_n,
                     "dormant": dormant_n,
+                    "glial_tension": round(float(g.last_glial_tension), 3),
                 }
             )
         holon_out = {
@@ -392,6 +425,8 @@ class MarmosetBrain:
             "last_vigilance": round(self.last_vigilance, 3),
             "partner_reliability": round(self.partner_reliability, 3),
             "human_reliability": round(self.human_reliability, 3),
+            "mean_glial_tension": round(self.mean_glial_tension, 3),
+            "glial_ood_score": round(self.glial_ood_score, 3),
             "hemispheres": self.hemispheres.snapshot(),
             "active_bytes": self.active_core_bytes,
             "ganglia": ganglia_out,

@@ -261,6 +261,131 @@ def haar_temperature(d_h: int, sphere_dim: int, haar_calibrate: bool = True) -> 
     return 1.0 / math.sqrt(float(d_h))
 
 
+def glial_unit_ball_project(h_raw: Tensor, eps: float = 0.0) -> Tuple[Tensor, Tensor]:
+    """Project raw effective field onto the open unit ball (replaces LayerNorm).
+
+    Returns (h_eff, tension) where ||h_eff||_2 < 1 strictly and tension is the
+    mean raw field norm across channels — an unsupervised OOD/contradiction sensor.
+    """
+    h_sq = (h_raw * h_raw).sum(dim=-1, keepdim=True)
+    h_eff = h_raw / torch.sqrt(h_sq + 1.0 + eps)
+    tension = torch.sqrt(h_sq.clamp_min(1e-12)).squeeze(-1).mean(dim=-1)
+    return h_eff, tension
+
+
+def wk_stiffening_factor(
+    state: Tensor,
+    src_idx: Tensor,
+    active_mask: Tensor | None = None,
+    kappa: float = 0.12,
+) -> Tuple[Tensor, Tensor]:
+    """Zero-parameter Woinowsky-Krieger nonlinear deformation stiffening.
+
+    Computes E_def = mean(||s_i - s_j||_2^2) over graph neighbors j in src_idx[i]
+    (optionally masked to active slots) and returns (g_wk = 1 + kappa * E_def, E_def).
+    """
+    neigh = state[..., src_idx, :]
+    diff_sq = ((state.unsqueeze(-2) - neigh) ** 2).sum(dim=-1)
+    if active_mask is not None:
+        edge_mask = (active_mask.unsqueeze(-1) * active_mask[src_idx]).to(dtype=diff_sq.dtype)
+        denom = edge_mask.sum().clamp_min(1.0)
+        e_def = (diff_sq * edge_mask).sum(dim=(-2, -1)) / denom
+    else:
+        e_def = diff_sq.mean(dim=(-2, -1))
+    g_wk = 1.0 + float(kappa) * e_def
+    return g_wk, e_def
+
+
+def baoab_step_s2(
+    s: Tensor,
+    v: Tensor,
+    h_eff: Tensor,
+    dt: float,
+    mu: float = 6.0,
+    alpha_c: float | Tensor = 2.0,
+    gamma_c: float = 0.25,
+) -> Tuple[Tensor, Tensor, Tensor]:
+    """Critically damped second-order B -> A -> O -> A -> B integrator on S^2.
+
+    Uses exact Cayley rotations with Levi-Civita parallel transport of tangent
+    velocity v in T_s S^2, energy-conserving Coriolis swirl, and OU friction.
+    Returns (s_next, v_next, eq_res) where eq_res is the D'Alembert equilibrium residual.
+    """
+    half_dt_mu = 0.5 * dt * mu
+    quarter_dt = 0.25 * dt
+    # B1
+    v1 = tangent_project_sd(s, v) + half_dt_mu * torch.linalg.cross(s, h_eff, dim=-1)
+    # A1 (with Levi-Civita parallel transport)
+    q1 = cayley_su2(quarter_dt * v1)
+    s_mid = quat_apply_vec(q1, s)
+    v1_mid = tangent_project_sd(s_mid, quat_apply_vec(q1, v1))
+    # O (Coriolis swirl + Ornstein-Uhlenbeck friction)
+    theta = (dt * gamma_c) * (s_mid * h_eff).sum(dim=-1, keepdim=True)
+    fric_arg = -(2.0 * alpha_c + 0.5) * dt
+    fric = torch.exp(fric_arg) if isinstance(fric_arg, Tensor) else math.exp(fric_arg)
+    v2 = fric * (
+        torch.cos(theta) * v1_mid
+        + torch.sin(theta) * torch.linalg.cross(s_mid, v1_mid, dim=-1)
+    )
+    # A2 (with Levi-Civita parallel transport)
+    q2 = cayley_su2(quarter_dt * v2)
+    s_next = quat_apply_vec(q2, s_mid)
+    v2_next = tangent_project_sd(s_next, quat_apply_vec(q2, v2))
+    # B2
+    torque_next = torch.linalg.cross(s_next, h_eff, dim=-1)
+    v_next = v2_next + half_dt_mu * torque_next
+    eq_res = (torque_next * torque_next).sum(dim=-1) + (1.0 / mu) * (v_next * v_next).sum(dim=-1)
+    return s_next, v_next, eq_res
+
+
+def baoab_step_su2(
+    q: Tensor,
+    v: Tensor,
+    h_eff: Tensor,
+    dt: float,
+    mu: float = 6.0,
+    alpha_c: float | Tensor = 2.0,
+    gamma_c: float = 0.25,
+    fiber_rotor: Tensor | None = None,
+) -> Tuple[Tensor, Tensor, Tensor]:
+    """Critically damped second-order B -> A -> O -> A -> B integrator on SU(2) ~= S^3.
+
+    Tracks left-trivialized angular velocity v in su(2) ~= R^3, using exact Cayley
+    geodesic steps, Rodrigues Coriolis rotation around the Hopf axis pi(q_mid),
+    and optional right U(1) Hopf fiber precession.
+    Returns (q_next, v_next, eq_res).
+    """
+    half_dt_mu = 0.5 * dt * mu
+    quarter_dt = 0.25 * dt
+    # B1
+    trq0 = quat_im(quat_mul(h_eff, quat_conj(q)))
+    v1 = v + half_dt_mu * trq0
+    # A1
+    q_mid = quat_mul(cayley_su2(quarter_dt * v1), q)
+    # O (Coriolis swirl around Hopf axis + OU friction)
+    axis = hopf_project_s2(q_mid)
+    theta = (dt * gamma_c) * (q_mid * h_eff).sum(dim=-1, keepdim=True)
+    c_th = torch.cos(theta)
+    s_th = torch.sin(theta)
+    v_rot = (
+        c_th * v1
+        + s_th * torch.linalg.cross(axis, v1, dim=-1)
+        + (1.0 - c_th) * (axis * v1).sum(dim=-1, keepdim=True) * axis
+    )
+    fric_arg = -(2.0 * alpha_c + 0.5) * dt
+    fric = torch.exp(fric_arg) if isinstance(fric_arg, Tensor) else math.exp(fric_arg)
+    v2 = fric * v_rot
+    # A2 (+ optional right U(1) Hopf fiber precession)
+    q_next = quat_mul(cayley_su2(quarter_dt * v2), q_mid)
+    if fiber_rotor is not None:
+        q_next = quat_mul(q_next, fiber_rotor)
+    # B2
+    trq_next = quat_im(quat_mul(h_eff, quat_conj(q_next)))
+    v_next = v2 + half_dt_mu * trq_next
+    eq_res = (trq_next * trq_next).sum(dim=-1) + (1.0 / mu) * (v_next * v_next).sum(dim=-1)
+    return q_next, v_next, eq_res
+
+
 __all__ = [
     "quat_conj",
     "quat_im",
@@ -283,4 +408,8 @@ __all__ = [
     "random_unit_su2",
     "random_unit_sd",
     "haar_temperature",
+    "glial_unit_ball_project",
+    "wk_stiffening_factor",
+    "baoab_step_s2",
+    "baoab_step_su2",
 ]

@@ -784,6 +784,7 @@ class AutonomousMarmosetAgent:
                 cb_err=self.last_cb_err_norm,
                 mean_uncertainty=mean_unc,
                 surprise_spike=(self.last_cb_err_norm > 0.55),
+                glial_ood_score=self.brain.glial_ood_score,
             )
         self.extract_neural_vocal_features()
         return ctx, obs, targets
@@ -802,7 +803,7 @@ class AutonomousMarmosetAgent:
             return "", []
 
         self.vocal_habituation.mul_(0.55)
-        self.vocal_habituation.clamp_(0.0, 1.4)
+        self.vocal_habituation.clamp_(0.0, 2.4)
         vocab = list(unlocked_words_for_stage(stage))
         for cw in self.custom_word_defs:
             if cw not in vocab:
@@ -836,7 +837,13 @@ class AutonomousMarmosetAgent:
         chosen = _sample_words(logits_full - hab_scale * self.vocal_habituation)
         if max_arity >= 3 and self.recent_utterances and " ".join(chosen) == self.recent_utterances[-1]:
             # Stronger short-term depression re-sample to avoid exact back-to-back self-repeat
-            chosen = _sample_words(logits_full - 0.78 * self.vocal_habituation)
+            chosen = _sample_words(logits_full - 1.45 * self.vocal_habituation)
+            if (
+                " ".join(chosen) == self.recent_utterances[-1]
+                and len(self.recent_utterances) >= 2
+                and self.recent_utterances[-1] == self.recent_utterances[-2]
+            ):
+                chosen = _sample_words(logits_full - 2.35 * self.vocal_habituation)
 
         # 1-step RSA brevity pruning when partner already expects the bare noun
         if len(chosen) >= 2 and "blue" in chosen and "key" in chosen and self.belief.known_door_color is None:
@@ -921,7 +928,16 @@ class AutonomousMarmosetAgent:
         self.w_vocal.clamp_(-3.5, 3.5)
         col_norms = self.w_vocal.norm(dim=0, keepdim=True).clamp_min(2.6)
         self.w_vocal.mul_(2.6 / col_norms)
-        self.w_neural_vocal = self.w_neural_vocal + (0.45 * self.eta_vocal * eff_rpe) * n_elig
+        # Trap-5 fresh peak plasticity boost for newly graduated nursery spinors
+        max_boost = 0.0
+        for gn in ("vocal_text_production", "granular_pfc_planner"):
+            g = self.brain.ganglia.get(gn)
+            if g is not None:
+                b_val = float(g.grad_plasticity_boost.max().item())
+                if b_val > max_boost:
+                    max_boost = b_val
+        neural_vocal_mult = min(2.25, 1.0 + 0.5 * max_boost)
+        self.w_neural_vocal = self.w_neural_vocal + (0.45 * self.eta_vocal * neural_vocal_mult * eff_rpe) * n_elig
         self.w_neural_vocal.clamp_(-2.5, 2.5)
         n_col_norms = self.w_neural_vocal.norm(dim=0, keepdim=True).clamp_min(2.2)
         self.w_neural_vocal.mul_(2.2 / n_col_norms)
@@ -939,6 +955,8 @@ class AutonomousMarmosetAgent:
                     if bool(imm.any().item()):
                         with torch.no_grad():
                             g.nmda_survival[imm] += 0.06 * eff_rpe
+                    if float(g.grad_plasticity_boost.max().item()) > 0.0:
+                        g.decay_graduated_plasticity(decay=0.92)
         return elig_norm
 
     def decode_partner_utterance(
