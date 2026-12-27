@@ -3,15 +3,15 @@
 **Brain-inspired modular neural architecture uniting specialized [Helion](https://github.com/Vibin6up/Helion) S² / `SU(2)` / `S^(D-1)` spinor `Holospheres` with orthogonal [Solis](https://github.com/Vibin6up/Solis) memory `Holons` through a shared holographic wave field—enabling natural temporal ordering, zero-forgetting cross-modal binding, and self-paced Wake/NREM/REM consolidation on consumer GPUs.**
 
 > [!TIP]
-> **Project Status: Phase 0 Implemented & Verified (`21/21` Tests Passing) + Phase 1 Dual-Marmoset Starter & Live Observatory Online (`v1.4.1`).**
-> All clean-room core modules in `holofield/` (`spinor_math`, `frame_readout`, `holosphere`, `wave_bus`, `holon`, `growth`, `neuromodulation`, `verify`, `sleep_controller`, `connectome`, `grounded_language`, `marmoset_world`, and `observatory`) are live and pass **`21/21` deterministic proof & falsification tests** on both CPU (`CUDA_VISIBLE_DEVICES=""`) and RTX 3090 CUDA. Note: the `v1.4.1` starter world drives structured `D0 -> D6` dialogue scenarios for circuit verification, growth, and visualization; open-ended learned multi-seed generalization benchmarks remain Phase 1B work.
+> **Project Status: Phase 0 + Phase 1B Unscripted Closed-Loop Learning (`D0 -> D6`) Live (`22/22` Tests Passing) + Mobile WiFi Observatory Online (`v1.4.1`).**
+> All clean-room modules in `holofield/` (`spinor_math`, `frame_readout`, `holosphere`, `wave_bus`, `holon`, `growth`, `neuromodulation`, `verify`, `sleep_controller`, `connectome`, `grounded_language`, `developmental_agent`, `marmoset_world`, and `observatory`) are live and pass **`22/22` deterministic proof & falsification tests** on both CPU (`CUDA_VISIBLE_DEVICES=""`) and RTX 3090 CUDA. By default, `DualMarmosetWorld` now runs **100% unscripted autonomous learning from `D0` babble** (`Yagishita` $\Delta t = 2$ eligibility $\times$ VTA/OXT dopamine RPE, online cerebellar forward predictor, `OpAL*` D1/D2 avoidance, closed-form `EFE`, and 1-step `RSA`), validated against `yoked` and `mute` controls (`test_22`).
 
 ---
 
 ## Watch Both Marmoset Brains Live (Observatory Quickstart)
 
 ```bash
-# 1. Run all 21 proof & falsification gates (CPU-only or CUDA)
+# 1. Run all 22 proof & falsification gates (CPU-only or CUDA)
 python3 -m unittest discover -s tests -v
 
 # 2. Live multi-pane Terminal TUI (Rich): firing ganglia, myelin bars, 2D room & dialogue

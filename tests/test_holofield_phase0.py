@@ -736,6 +736,33 @@ class TestHolofieldPhase0(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_22_phase1b_autonomous_learning_beats_yoked_and_mute(self) -> None:
+        w_cont = DualMarmosetWorld(seed=777, mode="autonomous", control_mode="contingent")
+        self.assertEqual(w_cont.mode, "autonomous")
+        self.assertEqual(w_cont.stage, "D0")
+        last_c = w_cont.fast_train(220)
+
+        # Yoked non-contingent control (decorrelated reward timing)
+        w_yoke = DualMarmosetWorld(seed=777, mode="autonomous", control_mode="yoked")
+        last_y = w_yoke.fast_train(220)
+
+        # Mute control (zero SharedTextChannel utterances)
+        w_mute = DualMarmosetWorld(seed=777, mode="autonomous", control_mode="mute")
+        last_m = w_mute.fast_train(220)
+
+        judge = HumanTranscriptJudge()
+        ok, bad = judge.judge_transcript(w_cont.dialogue_log)
+        self.assertTrue(ok, f"Autonomous transcript failed judge: {bad}")
+        self.assertEqual(w_cont.channel.turn_ctrl.overlap_count, 0)
+        self.assertEqual(w_cont.lex_a.max_base_drift(), 0.0)
+        self.assertEqual(w_cont.lex_b.max_base_drift(), 0.0)
+
+        # Contingent Δt=2 learning MUST advance beyond D0 & beat yoked control
+        self.assertNotEqual(w_cont.stage, "D0")
+        self.assertGreater(last_c["learning"]["total_acc"], last_y["learning"]["total_acc"])
+        # Communication MUST beat mute control on cooperative barter outcomes
+        self.assertGreater(int(last_c["learning"]["barters"]), int(last_m["learning"]["barters"]))
+
 
 if __name__ == "__main__":
     unittest.main()

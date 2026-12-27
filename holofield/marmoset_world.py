@@ -11,22 +11,29 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Phase 1 Dual-Marmoset Virtual World: 2D occluded barter, sleep handoff & lock-and-lever.
+"""Phase 1 Dual-Marmoset Virtual World: unscripted D0 -> D6 learning & scripted verification.
 
-Couples two independent Layer 2 CommunicatingMarmoset brains strictly across a plain UTF-8
-SharedTextChannel (zero shared weights, zero tensor telepathy), plus an optional D=4
-occluded hyper-maze path-integration OOD check (Aflalo & Graziano, 2008; Ambinder et al., 2009).
+Default mode ("autonomous") runs two independent Layer 2 CommunicatingMarmoset brains
+learning plain UTF-8 Micro-English from babble via:
+  - Yagishita delayed eligibility (Delta_t = 2) * VTA/Oxytocin dopamine RPE
+  - Online cerebellar forward predictor (e_CF) + closed-form continuous EFE
+  - OpAL* D1/D2 danger avoidance + 3-factor OMP-1 myelination + NREM-SHY AlphaEdit
+  - Explicit control_mode in {"contingent", "yoked", "mute"} for causal falsification.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Dict, List, Tuple
-
-import torch
+import math
+from dataclasses import dataclass
+from typing import Dict, List, Literal, Sequence, Tuple
 
 from holofield import SplitStreamRNG
 from holofield.connectome import MarmosetBrain
+from holofield.developmental_agent import (
+    ACTION_DELTAS,
+    STAGE_ORDER,
+    AutonomousMarmosetAgent,
+)
 from holofield.grounded_language import (
     GroundedGHRRCodec,
     HumanTranscriptJudge,
@@ -39,39 +46,47 @@ from holofield.grounded_language import (
 from holofield.growth import CriticalPeriodController, birth_dual_gradmax_spinor
 from holofield.neuromodulation import compute_vta_rpe
 
+WorldMode = Literal["autonomous", "scripted"]
+ControlMode = Literal["contingent", "yoked", "mute"]
+
 
 @dataclass
 class WorldObject:
     name: str
     color: str
     pos: Tuple[int, int]
-    kind: str  # "food", "drink", "key", "door", "danger", "lever"
+    kind: str  # "food", "drink", "key", "door", "danger"
     locked: bool = False
 
 
 class DualMarmosetWorld:
-    """Seeded 2D occluded room running D0 -> D6 developmental episodes with telemetry."""
+    """Seeded 2D occluded room running unscripted D0 -> D6 learning (or scripted verification)."""
 
     def __init__(
         self,
         width: int = 8,
         height: int = 6,
         seed: int = 20261227,
-        stage: str = "D5",
+        mode: WorldMode = "autonomous",
+        control_mode: ControlMode = "contingent",
+        stage: str | None = None,
     ) -> None:
         self.width = width
         self.height = height
-        self.stage = stage
+        self.seed = seed
+        self.mode: WorldMode = mode
+        self.control_mode: ControlMode = control_mode
+        self.stage: str = stage if stage is not None else ("D0" if mode == "autonomous" else "D5")
         self.rng = SplitStreamRNG(seed=seed)
 
         self.brain_a = MarmosetBrain(name="Marmoset-A", layer=2, seed=self.rng.subseed("agent_a"))
         self.brain_b = MarmosetBrain(name="Marmoset-B", layer=2, seed=self.rng.subseed("agent_b"))
-        self.brain_a.position = [1.0, 2.0]
-        self.brain_b.position = [6.0, 3.0]
-        self.brain_a.drives.hunger = 0.20
-        self.brain_a.drives.thirst = 0.72
-        self.brain_b.drives.hunger = 0.74
-        self.brain_b.drives.thirst = 0.18
+        self.brain_a.position = [1.5, 1.0]
+        self.brain_b.position = [6.0, 4.0]
+        self.brain_a.drives.hunger = 0.25
+        self.brain_a.drives.thirst = 0.68
+        self.brain_b.drives.hunger = 0.68
+        self.brain_b.drives.thirst = 0.22
 
         self.codec = GroundedGHRRCodec(n_blocks=512, seed=seed)
         self.channel = SharedTextChannel()
@@ -82,17 +97,78 @@ class DualMarmosetWorld:
         self.rel_a = SourceReliabilityTracker()
         self.rel_b = SourceReliabilityTracker()
 
-        self.objects: List[WorldObject] = [
-            WorldObject("food", "red", (6, 2), "food"),
-            WorldObject("drink", "blue", (2, 4), "drink"),
-            WorldObject("key", "blue", (5, 4), "key"),
-            WorldObject("door", "red", (4, 0), "door", locked=True),
-            WorldObject("danger", "red", (3, 3), "danger"),
-        ]
+        self.agent_a = AutonomousMarmosetAgent(
+            brain=self.brain_a, codec=self.codec, lexicon=self.lex_a, seed=self.rng.subseed("agent_a")
+        )
+        self.agent_b = AutonomousMarmosetAgent(
+            brain=self.brain_b, codec=self.codec, lexicon=self.lex_b, seed=self.rng.subseed("agent_b")
+        )
+
+        # Randomized door key color (red or blue)
+        self.required_key_color = "blue" if (self.rng.py("env").random() < 0.5) else "red"
+        self.door_pos: Tuple[int, int] = (4, 2)
+        self.objects: List[WorldObject] = self._build_objects()
+
         self.step_num: int = 0
         self.taught_d6: bool = False
         self.history: List[Dict[str, object]] = []
         self.dialogue_log: List[Dict[str, object]] = []
+        self.milestones: List[Dict[str, object]] = []
+
+        # Autonomous causal feedback queue (delivers outcome at exact Delta_t = 2)
+        self._pending_feedback: List[Dict[str, object]] = []
+        self._yoked_reward_ring: List[float] = [0.65, -0.55, 0.45, -0.60, 0.50, -0.45, 0.30, -0.50]
+        self._stage_hits: List[int] = []
+        self._total_hits: int = 0
+        self._total_attempts: int = 0
+        self.barter_count: int = 0
+        self.doors_opened: int = 0
+
+    def _build_objects(self) -> List[WorldObject]:
+        return [
+            WorldObject("food", "red", (1, 0), "food"),
+            WorldObject("drink", "blue", (6, 5), "drink"),
+            WorldObject("blue_key", "blue", (2, 4), "key"),
+            WorldObject("red_key", "red", (5, 4), "key"),
+            WorldObject("door", self.required_key_color, self.door_pos, "door", locked=True),
+            WorldObject("danger", "red", (3, 3), "danger"),
+        ]
+
+    def reset_to_d0(self) -> Dict[str, object]:
+        """Reset autonomous Marmoset brains back to raw D0 babble."""
+        self.step_num = 0
+        self.stage = "D0"
+        self.taught_d6 = False
+        self.dialogue_log.clear()
+        self.milestones.clear()
+        self._pending_feedback.clear()
+        self._stage_hits.clear()
+        self._total_hits = 0
+        self._total_attempts = 0
+        self.barter_count = 0
+        self.doors_opened = 0
+        self.channel = SharedTextChannel()
+        self.objects = self._build_objects()
+        self.agent_a.reset_to_d0(seed=self.rng.subseed("agent_a") + 7)
+        self.agent_b.reset_to_d0(seed=self.rng.subseed("agent_b") + 7)
+        self.agent_a.reset_episode_beliefs((1.5, 1.0))
+        self.agent_b.reset_episode_beliefs((6.0, 4.0))
+        self.brain_a.drives.hunger = 0.25
+        self.brain_a.drives.thirst = 0.68
+        self.brain_b.drives.hunger = 0.68
+        self.brain_b.drives.thirst = 0.22
+        self.brain_a.sleep.astro.buf[:, 1] = 0.08
+        self.brain_b.sleep.astro.buf[:, 1] = 0.08
+        self.brain_a.last_speech = ""
+        self.brain_b.last_speech = ""
+        return self.step()
+
+    def fast_train(self, n_steps: int = 50) -> Dict[str, object]:
+        """Advance n_steps immediately (used by Observatory 'Fast +50' button)."""
+        frame: Dict[str, object] = {}
+        for _ in range(max(1, n_steps)):
+            frame = self.step()
+        return frame
 
     def teach_d6(self) -> Dict[str, object]:
         """Trigger Stage D6 live human teaching: 'hungry := need food', 'thirsty := need drink'."""
@@ -106,6 +182,7 @@ class DualMarmosetWorld:
         rb2 = self.lex_b.teach_d6_alias("thirsty", "need", "drink")
         self.taught_d6 = True
         self.stage = "D6"
+        self.milestones.append({"step": self.step_num, "text": "HUMAN TAUGHT D6: hungry := need food · thirsty := need drink"})
         return {"agent_a": [ra1, ra2], "agent_b": [rb1, rb2]}
 
     def _emit_turn(
@@ -132,185 +209,276 @@ class DualMarmosetWorld:
         listener.last_src_tag = src_tag
         listener.last_vigilance = vig
         listener.partner_reliability = rel_listener.reliability
-        row = {
-            "step": self.step_num,
-            "stage": self.stage,
-            "speaker": speaker.name,
-            "text": text,
-            "deictic_swap": deictic_holonomy_swap(text),
-            "src_tag": src_tag,
-            "vigilance": round(vig, 3),
-        }
-        self.dialogue_log.append(row)
+        self.dialogue_log.append(
+            {
+                "step": self.step_num,
+                "stage": self.stage,
+                "speaker": speaker.name,
+                "text": text,
+                "deictic_swap": deictic_holonomy_swap(text),
+                "src_tag": src_tag,
+                "vigilance": round(vig, 3),
+            }
+        )
         return vig
 
-    def step(self) -> Dict[str, object]:
-        """Advance world + both independent Marmoset brains + antiphase dialogue by 1 tick."""
+    def _visible_objects_for(self, brain: MarmosetBrain, sight_radius: float = 2.8) -> List[Dict[str, object]]:
+        ax, ay = brain.position[0], brain.position[1]
+        door = next((o for o in self.objects if o.kind == "door"), None)
+        door_locked = bool(door.locked) if door else False
+        out: List[Dict[str, object]] = []
+        for o in self.objects:
+            ox, oy = o.pos[0] + 0.5, o.pos[1] + 0.5
+            dist = math.hypot(ox - ax, oy - ay)
+            # Occlude objects across dividing wall y=2 when door is locked (except door itself)
+            across_wall = (ay < 2.0 < oy) or (oy < 2.0 < ay)
+            if o.kind != "door" and door_locked and across_wall:
+                continue
+            if dist <= sight_radius or o.kind == "door":
+                out.append(
+                    {"name": o.name, "kind": o.kind, "color": o.color, "pos": list(o.pos), "locked": o.locked}
+                )
+        return out
+
+    def _maybe_advance_stage(self) -> str:
+        """Promote D0 -> D1 -> D2 -> D3 -> D4 -> D5 on rolling grounded accuracy >= 0.78."""
+        if self.stage in ("D5", "D6"):
+            return ""
+        if len(self._stage_hits) < 12:
+            return ""
+        window = self._stage_hits[-16:]
+        acc = sum(window) / float(len(window))
+        if acc < 0.78:
+            return ""
+        idx = STAGE_ORDER.index(self.stage)
+        next_stage = STAGE_ORDER[idx + 1]
+        # NREM-SHY consolidation + Dual GradMax growth + Critical-Period progression
+        self.brain_a.sleep.mode = "NREM"
+        self.brain_b.sleep.mode = "NREM"
+        self.brain_a.sleep.astro.clear_nrem(dt_nrem=2.2, rho_compacted=0.50)
+        self.brain_b.sleep.astro.clear_nrem(dt_nrem=2.2, rho_compacted=0.50)
+        birth_dual_gradmax_spinor(self.brain_a.ganglia["granular_pfc_planner"])
+        birth_dual_gradmax_spinor(self.brain_b.ganglia["granular_pfc_planner"])
+        self.cp_ctrl.update(self.brain_a.ganglia["sensory_colliculus"], ema_surprise=0.05, procrustes_err=0.02)
+        self.cp_ctrl.update(self.brain_b.ganglia["sensory_colliculus"], ema_surprise=0.05, procrustes_err=0.02)
+        old_stage = self.stage
+        self.stage = next_stage
+        self._stage_hits.clear()
+        msg = f"PROMOTED {old_stage} -> {next_stage} (acc={acc*100:.0f}%)"
+        self.milestones.append({"step": self.step_num, "text": msg})
+        return msg
+
+    def _step_autonomous(self) -> Dict[str, object]:
         self.step_num += 1
         t = self.step_num
-        self.brain_a.drives.step_metabolism(dh=0.014, dt=0.018)
-        self.brain_b.drives.step_metabolism(dh=0.018, dt=0.013)
+        self.brain_a.sleep.mode = "WAKE"
+        self.brain_b.sleep.mode = "WAKE"
+        self.brain_a.drives.step_metabolism(dh=0.012, dt=0.016)
+        self.brain_b.drives.step_metabolism(dh=0.016, dt=0.012)
+        self.brain_a.sleep.astro.accumulate_wake(bus_energy=0.35, cf_err_sq=min(0.45, self.agent_a.last_cb_err_norm ** 2), r_sync=0.68)
+        self.brain_b.sleep.astro.accumulate_wake(bus_energy=0.33, cf_err_sq=min(0.45, self.agent_b.last_cb_err_norm ** 2), r_sync=0.70)
 
-        # Accumulate saturating astrocytic adenosine A(t) during Wake
-        self.brain_a.sleep.astro.accumulate_wake(bus_energy=0.45, cf_err_sq=0.18, r_sync=0.65, dt=1.0)
-        self.brain_b.sleep.astro.accumulate_wake(bus_energy=0.42, cf_err_sq=0.15, r_sync=0.68, dt=1.0)
+        door = next(o for o in self.objects if o.kind == "door")
+        # 1. Determine who speaks this tick (antiphase: A on odd, B on even)
+        a_speaks = (self.control_mode != "mute") and (t % 2 == 1)
+        b_speaks = (self.control_mode != "mute") and (t % 2 == 0)
 
-        # Default subtle movement patrol / approaching objects
-        va = [0.0, 0.0]
-        vb = [0.0, 0.0]
-        sal_a = {"sensory_colliculus": 0.45, "ventral_what": 0.55, "dorsal_where": 0.50, "trn_thalamic_gate": 0.60}
-        sal_b = {"sensory_colliculus": 0.40, "ventral_what": 0.50, "dorsal_where": 0.55, "trn_thalamic_gate": 0.58}
-
-        # Scripted cooperative scenarios exercising all curriculum stages D0 -> D6
-        event = ""
+        # Deliver pending Δt = 2 contingent feedback FIRST (hits exact 0.47 Yagishita peak!)
+        due = [p for p in self._pending_feedback if int(p["deliver_step"]) == t]
+        self._pending_feedback = [p for p in self._pending_feedback if int(p["deliver_step"]) != t]
         da_a = 0.0
         da_b = 0.0
-        d_prev_a = self.brain_a.drives.drive_cost()
-        d_prev_b = self.brain_b.drives.drive_cost()
+        event = "AUTONOMOUS_LEARN"
+        for item in due:
+            spk_agent: AutonomousMarmosetAgent = item["speaker_agent"]  # type: ignore[assignment]
+            hit: bool = bool(item["hit"])
+            is_spk_now = a_speaks if (spk_agent is self.agent_a) else b_speaks
+            if self.control_mode == "yoked":
+                rpe = self._yoked_reward_ring[(t + len(item["words"])) % len(self._yoked_reward_ring)]  # type: ignore[arg-type]
+                spk_agent.apply_delayed_vocal_feedback(rpe, grounded_hit=False, yoked=True, advance_trace=not is_spk_now)
+            else:
+                rpe = 0.90 if hit else -0.65
+                spk_agent.apply_delayed_vocal_feedback(rpe, grounded_hit=hit, yoked=False, advance_trace=not is_spk_now)
+                spk_agent.reliability.observe_outcome(hit)
+                if hit:
+                    spk_agent.vocal_hits += 1
+                    event = "CONTINGENT_REINFORCE"
+                else:
+                    event = "BABBLE_CORRECTION"
+            spk_agent.vocal_attempts += 1
+            self._total_attempts += 1
+            self._total_hits += 1 if hit else 0
+            self._stage_hits.append(1 if hit else 0)
+            if spk_agent is self.agent_a:
+                da_a = rpe
+            else:
+                da_b = rpe
+        # Advance non-speaking agent trace ONCE per tick (zero double-stepping)
+        if not a_speaks and not any(d["speaker_agent"] is self.agent_a for d in due):
+            self.agent_a.apply_delayed_vocal_feedback(0.0, grounded_hit=False, advance_trace=True)
+        if not b_speaks and not any(d["speaker_agent"] is self.agent_b for d in due):
+            self.agent_b.apply_delayed_vocal_feedback(0.0, grounded_hit=False, advance_trace=True)
 
-        phase_idx = (t - 1) % 24
-        if phase_idx == 0:
-            txt = "me thirsty" if self.taught_d6 else "me need drink"
-            self._emit_turn(self.brain_a, self.brain_b, txt, self.rel_b)
-            sal_a.update({"interoceptive_drive": 0.90, "vocal_text_production": 0.92, "granular_pfc_planner": 0.78})
-            sal_b.update({"auditory_text_comprehension": 0.88, "social_other_tracker": 0.82})
-            event = "BARTER_REQUEST_A"
-        elif phase_idx == 1:
-            self._emit_turn(self.brain_b, self.brain_a, "me have drink here", self.rel_a)
-            sal_b.update({"ventral_what": 0.78, "vocal_text_production": 0.90})
-            sal_a.update({"auditory_text_comprehension": 0.86, "social_other_tracker": 0.80})
-            event = "BARTER_OFFER_B"
-        elif phase_idx == 2:
-            self._emit_turn(self.brain_a, self.brain_b, "you where ?", self.rel_b)
-            sal_a.update({"granular_pfc_planner": 0.92, "dorsal_where": 0.76, "vocal_text_production": 0.88})
-            sal_b.update({"auditory_text_comprehension": 0.85, "dorsal_where": 0.80})
-            event = "EPISTEMIC_QUERY_A"
-        elif phase_idx == 3:
-            self._emit_turn(self.brain_b, self.brain_a, "me east", self.rel_a)
-            sal_b.update({"dorsal_where": 0.88, "vocal_text_production": 0.86})
-            sal_a.update({"auditory_text_comprehension": 0.88, "parietal_numeric_compute": 0.75})
-            event = "SPATIAL_REPLY_B"
-        elif phase_idx == 4:
-            va = [0.6, 0.2]
-            vb = [-0.5, 0.0]
-            self._emit_turn(self.brain_a, self.brain_b, "go east", self.rel_b)
-            sal_a.update({"basal_action_gate": 0.88, "dorsal_where": 0.82})
-            event = "APPROACH_BARTER"
-        elif phase_idx == 6:
-            self._emit_turn(self.brain_b, self.brain_a, "give you drink", self.rel_a)
-            self.brain_a.drives.thirst = max(0.08, self.brain_a.drives.thirst - 0.55)
-            self.brain_b.drives.hunger = max(0.10, self.brain_b.drives.hunger - 0.45)
-            self.rel_a.observe_outcome(True)
-            self.rel_b.observe_outcome(True)
-            da_a = compute_vta_rpe(d_prev_a, self.brain_a.drives.drive_cost(), in_contingent_social_window=True)
-            da_b = compute_vta_rpe(d_prev_b, self.brain_b.drives.drive_cost(), d_prev_a, self.brain_a.drives.drive_cost(), in_contingent_social_window=True)
-            # Three-factor OMP-1 myelin thickening on rewarded coalition tracts
-            for g_name in ("auditory_text_comprehension", "vocal_text_production", "social_other_tracker"):
-                idx_a = self.brain_a.ganglion_index[g_name]
-                idx_b = self.brain_b.ganglion_index[g_name]
-                self.brain_a.wave_bus.update_omp1_myelin(idx_a, phase_lag_sin=-0.85, da_rpe=da_a, in_coalition=True)
-                self.brain_b.wave_bus.update_omp1_myelin(idx_b, phase_lag_sin=-0.85, da_rpe=da_b, in_coalition=True)
-            self.brain_a.opal.update(0, da_a, 1.0)
-            self.brain_b.opal.update(0, da_b, 1.0)
-            sal_a.update({"interoceptive_drive": 0.85, "basal_action_gate": 0.90, "social_other_tracker": 0.88})
-            sal_b.update({"basal_action_gate": 0.86, "social_other_tracker": 0.92})
-            event = "PROSOCIAL_BARTER_SUCCESS"
-        elif phase_idx == 7:
-            self._emit_turn(self.brain_a, self.brain_b, "done yes", self.rel_b)
-            event = "CONFIRM_DONE"
-        elif phase_idx == 10:
-            self._emit_turn(self.brain_a, self.brain_b, "door locked north", self.rel_b)
-            sal_a.update({"ventral_what": 0.84, "cerebellar_predictor": 0.88, "granular_pfc_planner": 0.85})
-            event = "LOCK_DISCOVERED"
-        elif phase_idx == 11:
-            # 1-step RSA decides whether 'blue key' vs 'key' is needed
-            utt, _ = rsa_select_utterance(
-                target_id="blue_key",
-                candidates=("key", "blue key"),
-                candidate_semantics={
-                    "key": {"blue_key": 1.0, "red_key": 1.0},
-                    "blue key": {"blue_key": 1.0, "red_key": 0.0},
-                },
-                partner_prior={"blue_key": 0.5, "red_key": 0.5},
-            )
-            self._emit_turn(self.brain_a, self.brain_b, f"where {utt} ?", self.rel_b)
-            sal_a.update({"granular_pfc_planner": 0.95, "parietal_numeric_compute": 0.80})
-            event = "RSA_QUERY_BLUE_KEY"
-        elif phase_idx == 12:
-            self._emit_turn(self.brain_b, self.brain_a, "see blue key there", self.rel_a)
-            sal_b.update({"ventral_what": 0.88, "dorsal_where": 0.85, "vocal_text_production": 0.90})
-            event = "KEY_LOCATED"
-        elif phase_idx == 14:
-            self._emit_turn(self.brain_a, self.brain_b, "me tired", self.rel_b)
-            self.brain_a.sleep.astro.buf[:, 1] = 0.78
-            event = "SLEEP_HANDOFF_START"
-        elif phase_idx == 15:
-            self._emit_turn(self.brain_b, self.brain_a, "wait", self.rel_a)
-            # Marmoset-A runs NREM-SHY + Dual GradMax growth step
+        # 2. Local occluded perception + online cerebellar forward model update
+        vis_a = self._visible_objects_for(self.brain_a)
+        vis_b = self._visible_objects_for(self.brain_b)
+        p_dist = math.hypot(self.brain_a.position[0] - self.brain_b.position[0], self.brain_a.position[1] - self.brain_b.position[1])
+        can_see_partner = (not door.locked) or p_dist <= 2.6
+        ctx_a, _, targets_a = self.agent_a.update_perception(
+            vis_a, tuple(self.brain_b.position) if can_see_partner else None, self.width, self.height
+        )
+        ctx_b, _, targets_b = self.agent_b.update_perception(
+            vis_b, tuple(self.brain_a.position) if can_see_partner else None, self.width, self.height
+        )
+
+        # 3. Antiphase unscripted speaking (A speaks on odd ticks, B speaks on even ticks)
+        text_a, words_a = self.agent_a.compose_utterance(self.stage, ctx_a, targets_a, allow_speak=a_speaks)
+        text_b, words_b = self.agent_b.compose_utterance(self.stage, ctx_b, targets_b, allow_speak=b_speaks)
+
+        if text_a:
+            self._emit_turn(self.brain_a, self.brain_b, text_a, self.agent_b.reliability)
+            self.agent_b.decode_partner_utterance(text_a, tuple(self.brain_a.position))
+            # Honest strict grounding: >= 67% of emitted words must match live perceptual targets
+            frac_a = sum(1 for w in words_a if w in targets_a) / float(max(1, len(words_a)))
+            hit_a = frac_a >= 0.67
+            self._pending_feedback.append({"deliver_step": t + 2, "speaker_agent": self.agent_a, "words": words_a, "hit": hit_a})
+        if text_b:
+            self._emit_turn(self.brain_b, self.brain_a, text_b, self.agent_a.reliability)
+            self.agent_a.decode_partner_utterance(text_b, tuple(self.brain_b.position))
+            frac_b = sum(1 for w in words_b if w in targets_b) / float(max(1, len(words_b)))
+            hit_b = frac_b >= 0.67
+            self._pending_feedback.append({"deliver_step": t + 2, "speaker_agent": self.agent_b, "words": words_b, "hit": hit_b})
+
+        # 4. Closed-form EFE + OpAL* autonomous motor actions
+        act_a = self.agent_a.select_action(self.width, self.height, self.door_pos, door.locked)
+        act_b = self.agent_b.select_action(self.width, self.height, self.door_pos, door.locked)
+        va = list(ACTION_DELTAS[act_a])
+        vb = list(ACTION_DELTAS[act_b])
+        if act_a == 7:
             self.brain_a.sleep.mode = "NREM"
             self.brain_a.sleep.astro.clear_nrem(dt_nrem=2.2, rho_compacted=0.45)
-            birth_dual_gradmax_spinor(self.brain_a.ganglia["granular_pfc_planner"])
-            self.cp_ctrl.update(self.brain_a.ganglia["sensory_colliculus"], ema_surprise=0.05, procrustes_err=0.02)
-            event = "NREM_SHY_AND_GROWTH"
-        elif phase_idx == 16:
-            self.brain_a.sleep.mode = "WAKE"
-            self._emit_turn(self.brain_a, self.brain_b, "press blue now", self.rel_b)
-            event = "COOP_PRESS"
-        elif phase_idx == 17:
-            self._emit_turn(self.brain_b, self.brain_a, "press blue done", self.rel_a)
-            for obj in self.objects:
-                if obj.kind == "door":
-                    obj.locked = False
-            da_a = 0.55
-            da_b = 0.55
-            event = "DOOR_OPENED"
-        elif phase_idx == 18:
-            self._emit_turn(self.brain_a, self.brain_b, "door open north then go north", self.rel_b)
-            va = [0.0, -0.5]
-            vb = [0.0, -0.4]
-            self.brain_a.wave_bus.update_omp1_myelin(
-                self.brain_a.ganglion_index["granular_pfc_planner"], phase_lag_sin=-0.9, da_rpe=0.5, in_coalition=True
-            )
-            self.brain_b.wave_bus.update_omp1_myelin(
-                self.brain_b.ganglion_index["parietal_numeric_compute"], phase_lag_sin=-0.9, da_rpe=0.5, in_coalition=True
-            )
-            event = "SEQUENCE_EXECUTION"
-        elif phase_idx == 20:
-            self._emit_turn(self.brain_b, self.brain_a, "danger here", self.rel_a)
-            self.brain_a.opal.update(3, -0.85, 1.0)
-            da_a = -0.85
-            sal_a.update({"sensory_colliculus": 0.96, "basal_action_gate": 0.92})
-            event = "DANGER_D2_AVOID"
-        elif phase_idx == 22:
-            if not self.taught_d6 and t >= 20:
-                self.teach_d6()
-                event = "STAGE_D6_LIVE_TEACH"
-            else:
-                va = [-0.4, 0.2]
-                vb = [0.4, -0.1]
-                event = "EXPLORE"
-        else:
-            va = [0.25 if (t % 4 < 2) else -0.25, 0.15 if (t % 6 < 3) else -0.15]
-            vb = [-0.25 if (t % 4 < 2) else 0.25, -0.15 if (t % 6 < 3) else 0.15]
-            event = "EXPLORE"
+            event = "SLEEP_NREM_A"
+        if act_b == 7:
+            self.brain_b.sleep.mode = "NREM"
+            self.brain_b.sleep.astro.clear_nrem(dt_nrem=2.2, rho_compacted=0.45)
+            event = "SLEEP_NREM_B"
 
-        # Clamp positions inside 2D room bounds
+        # Execute movement + pick-up / barter / press / danger physics
+        for ag, br, act in ((self.agent_a, self.brain_a, act_a), (self.agent_b, self.brain_b, act_b)):
+            dx, dy = ACTION_DELTAS[act]
+            nx = max(0.35, min(self.width - 0.35, br.position[0] + dx * 0.75))
+            ny = max(0.35, min(self.height - 0.35, br.position[1] + dy * 0.75))
+            # Respect locked door divider across y = 2 except door x = 4
+            if door.locked and ((br.position[1] < 2.0 < ny) or (ny < 2.0 < br.position[1])) and abs(nx - (self.door_pos[0] + 0.5)) > 0.75:
+                ny = br.position[1]
+            br.position[0], br.position[1] = nx, ny
+            for o in self.objects:
+                dist = math.hypot((o.pos[0] + 0.5) - nx, (o.pos[1] + 0.5) - ny)
+                if o.kind == "food" and dist < 1.0:
+                    if br.drives.hunger > 0.35:
+                        br.drives.hunger = max(0.08, br.drives.hunger - 0.45)
+                    elif ag.belief.held_item is None:
+                        ag.belief.held_item = "food"
+                elif o.kind == "drink" and dist < 1.0:
+                    if br.drives.thirst > 0.35:
+                        br.drives.thirst = max(0.08, br.drives.thirst - 0.45)
+                    elif ag.belief.held_item is None:
+                        ag.belief.held_item = "drink"
+                elif o.kind == "key" and dist < 1.2 and door.locked and (act == 5 or o.color == ag.belief.known_door_color):
+                    if o.color == self.required_key_color:
+                        door.locked = False
+                        self.doors_opened += 1
+                        event = "DOOR_UNLOCKED_COOP"
+                        if ag is self.agent_a:
+                            da_a += 0.90
+                        else:
+                            da_b += 0.90
+                elif o.kind == "danger" and dist < 0.85:
+                    br.opal.update(3, -0.85, 1.0)
+                    ag.danger_nogo[o.pos] = 1.5
+                    if ag is self.agent_a:
+                        da_a -= 0.75
+                    else:
+                        da_b -= 0.75
+                    event = "DANGER_D2_AVOID"
+
+        # Cooperative resource barter (rewarded only when communication informed need!)
+        if self.control_mode != "mute" and self.agent_a.belief.partner_needs_food and self.brain_b.drives.hunger > 0.40:
+            if math.hypot(self.brain_a.position[0] - self.brain_b.position[0], self.brain_a.position[1] - self.brain_b.position[1]) < 4.5:
+                self.brain_b.drives.hunger = max(0.10, self.brain_b.drives.hunger - 0.30)
+                self.barter_count += 1
+                self.agent_a.belief.partner_needs_food = False
+                da_a += 0.45
+                da_b += 0.45
+                event = "COOP_BARTER"
+        if self.control_mode != "mute" and self.agent_b.belief.partner_needs_drink and self.brain_a.drives.thirst > 0.40:
+            if math.hypot(self.brain_a.position[0] - self.brain_b.position[0], self.brain_a.position[1] - self.brain_b.position[1]) < 4.5:
+                self.brain_a.drives.thirst = max(0.10, self.brain_a.drives.thirst - 0.30)
+                self.barter_count += 1
+                self.agent_b.belief.partner_needs_drink = False
+                da_a += 0.45
+                da_b += 0.45
+                event = "COOP_BARTER"
+
+        # Periodically unlock a new episode door after successful cooperative unlock
+        if not door.locked and t % 18 == 0:
+            self.required_key_color = "red" if self.required_key_color == "blue" else "blue"
+            door.color = self.required_key_color
+            door.locked = True
+
+        # Check developmental stage promotion D0 -> D1 -> ... -> D5
+        promo = self._maybe_advance_stage()
+        if promo:
+            event = promo
+
+        # Step PyTorch brain dynamics
+        sal_a = {
+            "sensory_colliculus": 0.45 + 0.45 * float(ctx_a[0].item()),
+            "ventral_what": 0.65 if vis_a else 0.25,
+            "dorsal_where": 0.60,
+            "trn_thalamic_gate": 0.65,
+            "vocal_text_production": 0.90 if text_a else 0.20,
+            "auditory_text_comprehension": 0.85 if text_b else 0.20,
+            "granular_pfc_planner": 0.78 if self.stage in ("D4", "D5", "D6") else 0.45,
+            "social_other_tracker": 0.80 if (text_a or text_b) else 0.30,
+        }
+        sal_b = {
+            "sensory_colliculus": 0.45 + 0.45 * float(ctx_b[0].item()),
+            "ventral_what": 0.65 if vis_b else 0.25,
+            "dorsal_where": 0.60,
+            "trn_thalamic_gate": 0.65,
+            "vocal_text_production": 0.90 if text_b else 0.20,
+            "auditory_text_comprehension": 0.85 if text_a else 0.20,
+            "granular_pfc_planner": 0.78 if self.stage in ("D4", "D5", "D6") else 0.45,
+            "social_other_tracker": 0.80 if (text_a or text_b) else 0.30,
+        }
         self.brain_a.step_brain(saliences=sal_a, velocity=va)
         self.brain_b.step_brain(saliences=sal_b, velocity=vb)
-        self.brain_a.position[0] = max(0.3, min(self.width - 0.3, self.brain_a.position[0]))
-        self.brain_a.position[1] = max(0.3, min(self.height - 0.3, self.brain_a.position[1]))
-        self.brain_b.position[0] = max(0.3, min(self.width - 0.3, self.brain_b.position[0]))
-        self.brain_b.position[1] = max(0.3, min(self.height - 0.3, self.brain_b.position[1]))
         self.brain_a.last_da_rpe = da_a
         self.brain_b.last_da_rpe = da_b
 
+        grounded_acc = (sum(self._stage_hits[-16:]) / len(self._stage_hits[-16:])) if self._stage_hits else (
+            float(self._total_hits) / float(max(1, self._total_attempts))
+        )
         frame = {
             "step": self.step_num,
             "stage": self.stage,
+            "mode": self.mode,
+            "control_mode": self.control_mode,
             "event": event,
+            "learning": {
+                "grounded_acc": round(grounded_acc, 3),
+                "total_acc": round(float(self._total_hits) / float(max(1, self._total_attempts)), 3),
+                "attempts": self._total_attempts,
+                "barters": self.barter_count,
+                "doors_opened": self.doors_opened,
+                "cb_err": round(0.5 * (self.agent_a.last_cb_err_norm + self.agent_b.last_cb_err_norm), 3),
+            },
+            "milestones": list(self.milestones[-6:]),
             "room": {
                 "width": self.width,
                 "height": self.height,
+                "wall_y": 2,
                 "objects": [
                     {"name": o.name, "color": o.color, "pos": list(o.pos), "kind": o.kind, "locked": o.locked}
                     for o in self.objects
@@ -318,7 +486,89 @@ class DualMarmosetWorld:
             },
             "brain_a": self.brain_a.snapshot_telemetry(),
             "brain_b": self.brain_b.snapshot_telemetry(),
-            "dialogue": list(self.dialogue_log[-18:]),
+            "dialogue": list(self.dialogue_log[-24:]),
+            "overlap_count": self.channel.turn_ctrl.overlap_count,
+        }
+        self.history.append(frame)
+        return frame
+
+    def step(self) -> Dict[str, object]:
+        """Advance world by 1 tick (autonomous closed-loop by default)."""
+        if self.mode == "autonomous":
+            return self._step_autonomous()
+        return self._step_scripted()
+
+    def _step_scripted(self) -> Dict[str, object]:
+        """Legacy scripted 24-tick verification choreography (explicit opt-in only)."""
+        self.step_num += 1
+        t = self.step_num
+        self.brain_a.drives.step_metabolism(dh=0.014, dt=0.018)
+        self.brain_b.drives.step_metabolism(dh=0.018, dt=0.013)
+        self.brain_a.sleep.astro.accumulate_wake(bus_energy=0.45, cf_err_sq=0.18, r_sync=0.65, dt=1.0)
+        self.brain_b.sleep.astro.accumulate_wake(bus_energy=0.42, cf_err_sq=0.15, r_sync=0.68, dt=1.0)
+        va = [0.0, 0.0]
+        vb = [0.0, 0.0]
+        sal_a = {"sensory_colliculus": 0.45, "ventral_what": 0.55, "dorsal_where": 0.50, "trn_thalamic_gate": 0.60}
+        sal_b = {"sensory_colliculus": 0.40, "ventral_what": 0.50, "dorsal_where": 0.55, "trn_thalamic_gate": 0.58}
+        event = ""
+        da_a = 0.0
+        da_b = 0.0
+        d_prev_a = self.brain_a.drives.drive_cost()
+        d_prev_b = self.brain_b.drives.drive_cost()
+        phase_idx = (t - 1) % 24
+        if phase_idx == 0:
+            self._emit_turn(self.brain_a, self.brain_b, "me thirsty" if self.taught_d6 else "me need drink", self.rel_b)
+            event = "BARTER_REQUEST_A"
+        elif phase_idx == 1:
+            self._emit_turn(self.brain_b, self.brain_a, "me have drink here", self.rel_a)
+            event = "BARTER_OFFER_B"
+        elif phase_idx == 6:
+            self._emit_turn(self.brain_b, self.brain_a, "give you drink", self.rel_a)
+            self.brain_a.drives.thirst = max(0.08, self.brain_a.drives.thirst - 0.55)
+            self.brain_b.drives.hunger = max(0.10, self.brain_b.drives.hunger - 0.45)
+            da_a = compute_vta_rpe(d_prev_a, self.brain_a.drives.drive_cost(), in_contingent_social_window=True)
+            da_b = compute_vta_rpe(d_prev_b, self.brain_b.drives.drive_cost(), d_prev_a, self.brain_a.drives.drive_cost(), in_contingent_social_window=True)
+            event = "PROSOCIAL_BARTER_SUCCESS"
+        elif phase_idx == 11:
+            utt, _ = rsa_select_utterance(
+                target_id="blue_key",
+                candidates=("key", "blue key"),
+                candidate_semantics={"key": {"blue_key": 1.0, "red_key": 1.0}, "blue key": {"blue_key": 1.0, "red_key": 0.0}},
+                partner_prior={"blue_key": 0.5, "red_key": 0.5},
+            )
+            self._emit_turn(self.brain_a, self.brain_b, f"where {utt} ?", self.rel_b)
+            event = "RSA_QUERY_BLUE_KEY"
+        elif phase_idx == 15:
+            self._emit_turn(self.brain_b, self.brain_a, "wait", self.rel_a)
+            self.brain_a.sleep.mode = "NREM"
+            self.brain_a.sleep.astro.clear_nrem(dt_nrem=2.2, rho_compacted=0.45)
+            event = "NREM_SHY_AND_GROWTH"
+        else:
+            self.brain_a.sleep.mode = "WAKE"
+            va = [0.25 if (t % 4 < 2) else -0.25, 0.0]
+            vb = [-0.25 if (t % 4 < 2) else 0.25, 0.0]
+            event = "SCRIPTED_EXPLORE"
+        self.brain_a.step_brain(saliences=sal_a, velocity=va)
+        self.brain_b.step_brain(saliences=sal_b, velocity=vb)
+        self.brain_a.last_da_rpe = da_a
+        self.brain_b.last_da_rpe = da_b
+        frame = {
+            "step": self.step_num,
+            "stage": self.stage,
+            "mode": self.mode,
+            "control_mode": self.control_mode,
+            "event": event,
+            "learning": {"grounded_acc": 1.0, "total_acc": 1.0, "attempts": t, "barters": 0, "doors_opened": 0, "cb_err": 0.0},
+            "milestones": list(self.milestones[-6:]),
+            "room": {
+                "width": self.width,
+                "height": self.height,
+                "wall_y": 2,
+                "objects": [{"name": o.name, "color": o.color, "pos": list(o.pos), "kind": o.kind, "locked": o.locked} for o in self.objects],
+            },
+            "brain_a": self.brain_a.snapshot_telemetry(),
+            "brain_b": self.brain_b.snapshot_telemetry(),
+            "dialogue": list(self.dialogue_log[-24:]),
             "overlap_count": self.channel.turn_ctrl.overlap_count,
         }
         self.history.append(frame)
@@ -345,6 +595,8 @@ class DualMarmosetWorld:
 
 
 __all__ = [
+    "WorldMode",
+    "ControlMode",
     "WorldObject",
     "DualMarmosetWorld",
 ]

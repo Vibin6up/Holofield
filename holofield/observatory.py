@@ -235,6 +235,7 @@ _WEB_HTML = """<!doctype html>
   .bubble-row.b .bubble { background:rgba(232,121,249,0.12); border-color:rgba(232,121,249,0.45); border-bottom-right-radius:4px; }
   .bubble-meta { font-size:10px; color:var(--muted); margin-top:2px; padding:0 4px; }
   .bubble-row.b .bubble-meta { text-align:right; }
+  .milestone-pill { align-self:center; font-size:10.5px; font-weight:700; color:#fbbf24; background:rgba(251,191,36,0.12); border:1px solid rgba(251,191,36,0.45); border-radius:999px; padding:2px 10px; }
   .mini-btn { min-height:28px; padding:2px 9px; border-radius:999px; border:1px solid #334155; background:#0f172a; color:var(--muted); font-family:inherit; font-size:10px; cursor:pointer; }
   .mini-btn.on { color:var(--a); border-color:rgba(52,211,153,0.5); }
   .stats-list { max-height:260px; overflow-y:auto; font-size:12px; line-height:1.5; }
@@ -275,8 +276,10 @@ _WEB_HTML = """<!doctype html>
     <div class="controls">
       <button onclick="act('toggle')" id="btnToggle">Pause</button>
       <button onclick="act('step')">Step +1</button>
+      <button onclick="act('fast50')">Fast +50</button>
       <button onclick="cycleSpeed()" id="btnSpeed">1x</button>
       <button onclick="act('teach')">Teach D6</button>
+      <button onclick="act('reset')">Reset D0</button>
     </div>
   </div>
   <nav class="tabs">
@@ -412,6 +415,13 @@ function drawRoom(frame) {
   ctx.strokeStyle = '#1f2937';
   for (let x = 0; x <= rw; x++) { ctx.beginPath(); ctx.moveTo(x*W/rw,0); ctx.lineTo(x*W/rw,H); ctx.stroke(); }
   for (let y = 0; y <= rh; y++) { ctx.beginPath(); ctx.moveTo(0,y*H/rh); ctx.lineTo(W,y*H/rh); ctx.stroke(); }
+  if (typeof frame.room.wall_y === 'number') {
+    const wy = frame.room.wall_y * H / rh;
+    ctx.strokeStyle = '#475569'; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.moveTo(0, wy); ctx.lineTo(3.8 * W / rw, wy); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(5.2 * W / rw, wy); ctx.lineTo(W, wy); ctx.stroke();
+    ctx.lineWidth = 1;
+  }
   const col = {food:'#22c55e', drink:'#38bdf8', key:'#60a5fa', door:'#f87171', danger:'#ef4444'};
   frame.room.objects.forEach(o => {
     const x = (o.pos[0]+0.5)*W/rw, y = (o.pos[1]+0.5)*H/rh;
@@ -463,7 +473,10 @@ async function poll() {
     if (!r.ok) return;
     const frame = await r.json();
     if (!frame || !frame.step) return;
-    document.getElementById('meta').textContent = `Step ${frame.step} · ${frame.stage} · ${frame.event} · Overlaps ${frame.overlap_count}`;
+    const lrn = frame.learning || {};
+    const modeLbl = (frame.mode || 'autonomous').toUpperCase();
+    const gPct = Math.round((lrn.grounded_acc || 0) * 100);
+    document.getElementById('meta').textContent = `LIVE ${modeLbl} · Step ${frame.step} · ${frame.stage} · Grounded ${gPct}% · Barters ${lrn.barters || 0} · Doors ${lrn.doors_opened || 0} · CB-Err ${(lrn.cb_err || 0).toFixed(2)}`;
     document.getElementById('infoA').textContent = `${frame.brain_a.sleep_mode} · DA ${frame.brain_a.da_rpe.toFixed(2)} · ~${Math.round(frame.brain_a.active_bytes/1024)} KiB`;
     document.getElementById('infoB').textContent = `${frame.brain_b.sleep_mode} · DA ${frame.brain_b.da_rpe.toFixed(2)} · ~${Math.round(frame.brain_b.active_bytes/1024)} KiB`;
     document.getElementById('waveInfo').textContent = frame.brain_a.phase;
@@ -475,15 +488,24 @@ async function poll() {
     renderBars('barsB', frame.brain_b, '#e879f9');
     const logEl = document.getElementById('log');
     const dRows = frame.dialogue || [];
-    const newKey = dRows.length ? (dRows[dRows.length-1].step + ':' + dRows[dRows.length-1].text) : '';
+    const msRows = frame.milestones || [];
+    const newKey = (dRows.length ? (dRows[dRows.length-1].step + ':' + dRows[dRows.length-1].text) : '') + '|' + msRows.length;
     if (newKey !== lastMsgKey) {
       lastMsgKey = newKey;
-      logEl.innerHTML = dRows.map(m => {
+      const items = [];
+      dRows.forEach(m => items.push({kind:'msg', step:m.step, data:m}));
+      msRows.forEach(m => items.push({kind:'ms', step:m.step, data:m}));
+      items.sort((x, y) => x.step - y.step);
+      logEl.innerHTML = items.map(it => {
+        if (it.kind === 'ms') {
+          return `<div class="milestone-pill">[${String(it.step).padStart(3,'0')}] ${escapeHtml(it.data.text)}</div>`;
+        }
+        const m = it.data;
         const isA = m.speaker.includes('A');
         const swap = m.deictic_swap && m.deictic_swap !== m.text ? ` · swap: "${escapeHtml(m.deictic_swap)}"` : '';
         return `<div class="bubble-row ${isA ? 'a' : 'b'}">
           <div class="bubble">${escapeHtml(m.text)}</div>
-          <div class="bubble-meta">[${String(m.step).padStart(3,'0')}] ${escapeHtml(m.speaker)} · vig=${m.vigilance}${swap}</div>
+          <div class="bubble-meta">[${String(m.step).padStart(3,'0')}] ${escapeHtml(m.speaker)} · ${m.stage} · vig=${m.vigilance}${swap}</div>
         </div>`;
       }).join('');
       if (autoScroll) logEl.scrollTop = logEl.scrollHeight;
@@ -571,6 +593,10 @@ def create_web_server(
                 state_flag["paused"] = not state_flag["paused"]
             elif "cmd=step" in self.path:
                 bus.publish(world.step())
+            elif "cmd=fast50" in self.path:
+                bus.publish(world.fast_train(50))
+            elif "cmd=reset" in self.path:
+                bus.publish(world.reset_to_d0())
             elif "cmd=teach" in self.path:
                 world.teach_d6()
                 bus.publish(world.step())
