@@ -539,30 +539,131 @@ function resetMapView() {
     drawBus(lastFrame);
   });
 })();
+const HEMI_POS = {
+  granular_pfc_planner: [0.26, 0.25],
+  parietal_numeric_compute: [0.14, 0.42],
+  dorsal_where: [0.35, 0.43],
+  ventral_what: [0.15, 0.64],
+  sensory_colliculus: [0.35, 0.69],
+  cerebellar_predictor: [0.24, 0.85],
+  trn_thalamic_gate: [0.50, 0.52],
+  social_other_tracker: [0.74, 0.25],
+  auditory_text_comprehension: [0.65, 0.43],
+  vocal_text_production: [0.86, 0.42],
+  basal_action_gate: [0.84, 0.66],
+  interoceptive_drive: [0.70, 0.84]
+};
+function _roundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
 function drawBrain(id, b, accent) {
   const {ctx, W, H} = prepCanvas(id, 460, 320, true);
   if (!b || !b.ganglia) return;
   const scale = Math.max(0.52, Math.min(W / 460, H / 320, 1.0));
+  const hemi = b.hemispheres || { alpha_logic: 0.65, callosal_coherence: 0.70, dominant: 'LOGIC' };
+  const aL = Math.max(0.15, Math.min(0.85, Number(hemi.alpha_logic ?? 0.65)));
+  const aR = 1.0 - aL;
+  const coh = Math.max(0.0, Math.min(1.0, Number(hemi.callosal_coherence ?? 0.70)));
+  const dom = hemi.dominant || 'LOGIC';
+
+  // Left (LOGIC h3) & Right (CREATIVE SU2) hemisphere lobe backdrops
+  const padY = 20, lobeH = H - padY - 6, lobeW = W * 0.44;
+  _roundRect(ctx, W * 0.03, padY, lobeW, lobeH, 14);
+  ctx.fillStyle = `rgba(56,189,248,${(0.04 + 0.12 * aL).toFixed(3)})`;
+  ctx.fill();
+  ctx.strokeStyle = dom === 'LOGIC' ? `rgba(56,189,248,${(0.45 + 0.40 * aL).toFixed(3)})` : 'rgba(56,189,248,0.25)';
+  ctx.lineWidth = dom === 'LOGIC' ? 1.8 : 1.0;
+  ctx.stroke();
+
+  _roundRect(ctx, W * 0.53, padY, lobeW, lobeH, 14);
+  ctx.fillStyle = `rgba(192,132,252,${(0.04 + 0.12 * aR).toFixed(3)})`;
+  ctx.fill();
+  ctx.strokeStyle = dom === 'CREATIVE' ? `rgba(192,132,252,${(0.45 + 0.40 * aR).toFixed(3)})` : 'rgba(192,132,252,0.25)';
+  ctx.lineWidth = dom === 'CREATIVE' ? 1.8 : 1.0;
+  ctx.stroke();
+
+  // Midline fissure
+  ctx.save();
+  ctx.setLineDash([4, 4]);
+  ctx.strokeStyle = 'rgba(148,163,184,0.28)';
+  ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(W * 0.50, padY + 4); ctx.lineTo(W * 0.50, H - 8); ctx.stroke();
+  ctx.restore();
+
+  // Hemisphere header labels
+  const hdrPx = Math.max(8.5, Math.round(10 * scale));
+  ctx.font = `bold ${hdrPx}px monospace`;
+  ctx.textAlign = 'left';
+  ctx.fillStyle = dom === 'LOGIC' ? '#7dd3fc' : 'rgba(125,211,252,0.65)';
+  ctx.fillText(`L · LOGIC (h3) ${Math.round(aL * 100)}%`, W * 0.05, 13);
+  ctx.textAlign = 'right';
+  ctx.fillStyle = dom === 'CREATIVE' ? '#e9d5ff' : 'rgba(216,180,254,0.65)';
+  ctx.fillText(`R · CREATIVE (SU2) ${Math.round(aR * 100)}%`, W * 0.95, 13);
+
+  const posOf = g => {
+    const p = HEMI_POS[g.name];
+    return p ? [p[0] * W, p[1] * H] : [g.x * W, g.y * H];
+  };
   const gs = b.ganglia;
+  const byName = {};
+  gs.forEach(g => { byName[g.name] = g; });
+
+  // Corpus Callosum arch bridge (PFC h3 <-> Social SU2)
+  if (byName.granular_pfc_planner && byName.social_other_tracker) {
+    const [lx, ly] = posOf(byName.granular_pfc_planner);
+    const [rx, ry] = posOf(byName.social_other_tracker);
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(lx, ly);
+    ctx.quadraticCurveTo(W * 0.50, Math.min(ly, ry) - 22 * scale, rx, ry);
+    ctx.strokeStyle = `rgba(251,191,36,${(0.28 + 0.62 * coh).toFixed(3)})`;
+    ctx.lineWidth = (1.6 + 4.0 * coh) * scale;
+    ctx.stroke();
+    ctx.restore();
+    ctx.textAlign = 'center';
+    ctx.font = `bold ${Math.max(8, hdrPx - 1)}px monospace`;
+    ctx.fillStyle = '#fde68a';
+    ctx.fillText(`Callosum ${coh.toFixed(2)}`, W * 0.50, 13);
+  }
+
+  // Myelinated core-periphery tracts
   const core = gs.filter(g => g.role_tier !== 'periphery');
   gs.forEach(g => {
+    const [gx, gy] = posOf(g);
     core.forEach(t => {
       if (t.name === g.name) return;
+      const [tx, ty] = posOf(t);
       ctx.beginPath();
-      ctx.moveTo(g.x * W, g.y * H);
-      ctx.lineTo(t.x * W, t.y * H);
+      ctx.moveTo(gx, gy);
+      ctx.lineTo(tx, ty);
       ctx.strokeStyle = accent;
-      ctx.globalAlpha = 0.08 + 0.36 * g.myelin;
-      ctx.lineWidth = (0.8 + 3.4 * g.myelin) * scale;
+      ctx.globalAlpha = 0.08 + 0.34 * g.myelin;
+      ctx.lineWidth = (0.7 + 3.0 * g.myelin) * scale;
       ctx.stroke();
     });
   });
   ctx.globalAlpha = 1.0;
-  const fontPx = Math.max(8.5, Math.round(11 * scale));
+
+  // Ganglia nodes
+  const fontPx = Math.max(8.0, Math.round(10.5 * scale));
   gs.forEach(g => {
-    const x = g.x * W, y = g.y * H, r = (9.5 + 10 * g.firing) * scale;
+    const [x, y] = posOf(g);
+    const r = (9.0 + 9.5 * g.firing) * scale;
+    const isLeft = (HEMI_POS[g.name] ? HEMI_POS[g.name][0] : g.x) < 0.48;
+    const isMid = g.name === 'trn_thalamic_gate';
+    const lobeTint = isMid ? '#fbbf24' : (isLeft ? '#38bdf8' : '#c084fc');
     const grd = ctx.createRadialGradient(x, y, 1.5, x, y, r * 1.9);
-    grd.addColorStop(0, g.trn_winner ? accent : '#38bdf8');
+    grd.addColorStop(0, g.trn_winner ? accent : lobeTint);
     grd.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = grd;
     ctx.beginPath(); ctx.arc(x, y, r * 1.9, 0, Math.PI * 2); ctx.fill();
@@ -570,17 +671,17 @@ function drawBrain(id, b, accent) {
     ctx.fillStyle = g.trn_winner ? accent : '#1e293b';
     ctx.fill();
     ctx.lineWidth = (g.cp_state === 'PNN_LOCKED' ? 2.6 : 1.4) * scale;
-    ctx.strokeStyle = g.cp_state === 'PNN_LOCKED' ? '#fbbf24' : '#cbd5e1';
+    ctx.strokeStyle = g.cp_state === 'PNN_LOCKED' ? '#fbbf24' : lobeTint;
     ctx.stroke();
     ctx.fillStyle = '#e2e8f0';
     ctx.font = `bold ${fontPx}px monospace`;
     ctx.textAlign = 'center';
-    const ly = Math.min(H - 4, y + r * 0.72 + fontPx + 1);
-    const lx = Math.max(24, Math.min(W - 24, x));
+    const ly = Math.min(H - 5, y + r * 0.72 + fontPx + 1);
+    const lx = Math.max(26, Math.min(W - 26, x));
     ctx.fillText(SHORT[g.name] || g.name.slice(0, 10), lx, ly);
     if (g.immature > 0) {
       ctx.fillStyle = '#fbbf24';
-      ctx.fillText('+' + g.immature, Math.min(W - 10, x + r + 2), Math.max(fontPx, y - r * 0.35));
+      ctx.fillText('+' + g.immature, Math.min(W - 10, x + r + 2), Math.max(padY + fontPx, y - r * 0.35));
     }
   });
 }
