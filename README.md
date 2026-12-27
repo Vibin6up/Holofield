@@ -3,8 +3,8 @@
 **Brain-inspired modular neural architecture uniting specialized [Helion](https://github.com/Vibin6up/Helion) S² / `SU(2)` / `S^(D-1)` spinor `Holospheres` with orthogonal [Solis](https://github.com/Vibin6up/Solis) memory `Holons` through a shared holographic wave field—enabling natural temporal ordering, zero-forgetting cross-modal binding, and self-paced Wake/NREM/REM consolidation on consumer GPUs.**
 
 > [!IMPORTANT]
-> **Project Status: Complete Pre-Implementation Design Suite (`v1.2`).**
-> This repository currently holds the Apache-2.0 foundation, founding mission, master engineering blueprint ([`BLUEPRINT.md`](BLUEPRINT.md)), and three deep-dive technical specifications covering the **Common Marmoset Connectome**, the **Locked 32-Word Developmental Language Curriculum (`D0 -> D6`)**, and **Lifetime Neural Growth & Morphogenesis**. **No `Holofield` runtime modules or empirical benchmark results exist yet.** All cited quantitative results below belong strictly to the pinned upstream foundations (`Vibin6up/Solis` and `Vibin6up/Helion`); all `Holofield` Phase 0–3 gates are pre-registered falsification targets.
+> **Project Status: Complete Pre-Implementation Design Suite (`v1.3`).**
+> This repository currently holds the Apache-2.0 foundation, founding mission, master engineering blueprint ([`BLUEPRINT.md`](BLUEPRINT.md)), and four deep-dive technical specifications covering the **Common Marmoset Connectome**, the **Locked 32-Word Developmental Language Curriculum (`D0 -> D6`)**, **Lifetime Neural Growth & Morphogenesis**, and **Three-Factor Neuromodulatory Reward & Zero-BPTT Local Credit**. **No `Holofield` runtime modules or empirical benchmark results exist yet.** All cited quantitative results below belong strictly to the pinned upstream foundations (`Vibin6up/Solis` and `Vibin6up/Helion`); all `Holofield` Phase 0–3 gates are pre-registered falsification targets.
 
 ---
 
@@ -79,7 +79,7 @@ Separate **Hunger**, **Thirst**, and **Sleep-Pressure** meters drive reciprocal 
 
 ---
 
-## Key Architectural Upgrades in Blueprint v1.2
+## Key Architectural Upgrades in Blueprint v1.3
 
 Before writing code, the original Phase 0 draft and Open-Spinor Addendum underwent a multi-disciplinary audit across differential geometry / spinor algebra, systems neuroscience / VSA capacity theory, and late-2026 neural architecture literature. Full derivations and failure-mode analyses live in [`BLUEPRINT.md`](BLUEPRINT.md):
 
@@ -88,7 +88,7 @@ Before writing code, the original Phase 0 draft and Open-Spinor Addendum underwe
 3. **Co-Prime Residue Clock (`RNS-FHRR`), `SU(2)^(M/2)` GHRR Wave Bus & Haar Routing:** Replaces the harmonically locked `1:6` integer clock (zero Vernier drift, 6-slot cap) with `L = 8` co-prime modular frequencies (`> 2.23e8` collision-free steps, zero phase diffusion), `M = 1024` non-commutative unitary modes (`8 KiB` FP32), DIWD unitary/dissipative decoupling, biphasic encode/retrieve separation (mitigating CA1-style echo loops), a TRN top-`K_active` inhibitory gate enforcing `SNR > 15`, and **Haar-calibrated hyperspherical routing temperature** `beta_h = D / sqrt(d_h)` (`haar_calibrate: bool = True` toggle for direct A/B ablation against `1 / sqrt(d_h)`).
 4. **Joint-Nullspace `Holon` Hubs & Zero Shared Post-Tap Norms:** Enforces isolated per-tap projections with zero shared post-edit LayerNorm/RMSNorm (preventing `arXiv:2606.26783` variance leakage), projects multi-tap consolidations onto the joint intersection nullspace (preventing `FedAlphaEdit` `arXiv:2610.11033` double collapse), and integrates `Solis` `Rank2CayleyContextSpinor`, `Plato's Key` Procrustes charts, and `Helion` `MoRAMBank` LRU tiers.
 5. **SHY-Compacted NREM & Resonator-Driven Shadow REM:** Adds spindle write-masking and Synaptic Homeostasis (SHY) SVD compaction before checking the `50%` `AutoMitosis` split threshold, and replaces blind low-damping REM drift with PGO-seeded Resonator factorization + theta-trough oblique pruning behind a 4-stage deterministic commit gate (`10/10` negative-oracle mutation kill rate, `0.0` drift on rejected proposals).
-6. **Lifetime Neural Growth & Pre-Registered Disjoint Falsification Gates:** Integrates Marmoset connectome physics (`hierarchy_h`, bow-tie core-periphery, `Murray–Chaudhuri` timescales, `SLN` spectrolaminar waves, dual `PVMN+VAMN` PAG vocal gate), lifetime morphogenesis (hierarchical critical-period/PNN closure, **Dual `GradMax`** zero-shock unit-sphere birth, `SRigL` REM spine triage, `< 256 B` `OMP-1` wave-bus myelination, and `NORACL` `AutoMitosis`), disjoint splits (`assert_disjoint_splits()`), and **`15` pre-registered deterministic Phase 0/1 proof gates (`test_01`–`test_15`)**.
+6. **Lifetime Neural Growth, Three-Factor Neuromodulation & Disjoint Falsification Gates:** Integrates Marmoset connectome physics (`hierarchy_h`, bow-tie core-periphery, `Murray–Chaudhuri` timescales, `SLN` spectrolaminar waves, dual `PVMN+VAMN` PAG vocal gate), lifetime morphogenesis (hierarchical critical-period/PNN closure, **Dual `GradMax`** zero-shock unit-sphere birth, `SRigL` REM spine triage, `< 256 B` `OMP-1` wave-bus myelination, and `NORACL` `AutoMitosis`), **three-factor neuromodulatory reward** (Yagishita delayed band-pass eligibility, Keramati–Gutkin + oxytocin-VTA HRL, `OpAL*` D1/D2 striatal opponency, Tashiro cohort-competitive survival, and zero-BPTT `JFB` + `e-prop`/`G3F` credit in `< 2.5 KiB`), disjoint splits (`assert_disjoint_splits()`), and **`16` pre-registered deterministic Phase 0/1 proof gates (`test_01`–`test_16`)**.
 
 ---
 
@@ -122,10 +122,11 @@ See [`NOTICE`](NOTICE) and [`BLUEPRINT.md`](BLUEPRINT.md) Part II for complete c
 | File | Description |
 | :--- | :--- |
 | [`MISSION.md`](MISSION.md) | Founding mission, household commitments, scientific self-improvement principles, and non-claims (aligned with `LocalRSI`). |
-| [`BLUEPRINT.md`](BLUEPRINT.md) | Master `v1.2` engineering blueprint: 12-finding audit, 2025–Dec 2026 research synthesis, math/architecture specs, CPU-first vs. GPU profiles, and `15` pre-registered proof gates. |
+| [`BLUEPRINT.md`](BLUEPRINT.md) | Master `v1.3` engineering blueprint: 12-finding audit, 2025–Dec 2026 research synthesis, math/architecture specs, CPU-first vs. GPU profiles, and `16` pre-registered proof gates. |
 | [`docs/MARMOSET_CONNECTOME_SPEC.md`](docs/MARMOSET_CONNECTOME_SPEC.md) | *Callithrix jacchus* `12`-ganglion `ConnectomeSpec`, Bow-Tie core-periphery law, `Murray–Chaudhuri` timescales, `SLN` spectrolaminar waves, and dual `PVMN+VAMN` PAG vocal gate. |
 | [`docs/DEVELOPMENTAL_LANGUAGE_CURRICULUM.md`](docs/DEVELOPMENTAL_LANGUAGE_CURRICULUM.md) | Locked `32`-word `uint32` seed lexicon, Hunger/Thirst/Sleep drives, and 7-stage developmental curriculum (`D0 -> D5` + `D6` live taught `hungry`/`thirsty`). |
 | [`docs/NEURAL_GROWTH_AND_MORPHOGENESIS.md`](docs/NEURAL_GROWTH_AND_MORPHOGENESIS.md) | Critical-period cascading / PNN lock, Dual `GradMax` unit-sphere birth, `SRigL` REM spine triage, `< 256 B` `OMP-1` myelination, and `NORACL` `AutoMitosis`. |
+| [`docs/NEUROMODULATION_AND_LOCAL_CREDIT.md`](docs/NEUROMODULATION_AND_LOCAL_CREDIT.md) | Three-factor Yagishita eligibility, multi-drive HRL + oxytocin-VTA reward, `OpAL*` D1/D2 gate, Tashiro NMDA survival, and zero-BPTT `JFB` + `e-prop`/`G3F` credit. |
 | [`NOTICE`](NOTICE) | Apache-2.0 attribution and clean-room conceptual citations. |
 | [`LICENSE`](LICENSE) | Apache License, Version 2.0 (`Copyright 2026 Vibin6up`). |
 

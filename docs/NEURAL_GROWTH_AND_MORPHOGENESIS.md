@@ -53,6 +53,7 @@ Grounded in Pajevic, Basser, & Fields (2014), Fields (*Nat. Rev. Neurosci.* 2015
 - **Local `OMP-1` Phase-Synchronization Update (Zero BPTT):** During Encode half-cycles ($\phi_{\text{slow}} \in [0, \pi)$), if ganglion $g$ participates in the TRN-gated active coalition $\mathcal{K}_{\text{active}}$ and arrives phase-lagged ($\Delta\phi_g < 0$) relative to the pooled coalition wave:
   $$M_g \leftarrow \mathrm{clip}_{[0,1]}\!\left(M_g + \eta_{\text{myelin}}\,\mathbb{I}[g \in \mathcal{K}_{\text{active}}]\,\max(0, -\sin\Delta\phi_g) - \lambda_R(M_g - M_0)\right).$$
   Correlated lagging pathways myelinate automatically ($M_g \uparrow \implies \tau_g \downarrow$), locking phase coherence without BPTT while leaving uncorrelated tracts untouched.
+  *(**v1.3 Three-Factor Upgrade:** see [`NEUROMODULATION_AND_LOCAL_CREDIT.md`](NEUROMODULATION_AND_LOCAL_CREDIT.md) §4.1 — `OMP-1` thickening is gated by Yagishita-delayed $\max(0, \delta_t^{\mathrm{DA}})$ (`6 B/tract` = `72 B` across 12 ganglia) so unrewarded repetitive tics never thicken myelin.)*
 
 ---
 
@@ -67,6 +68,7 @@ Grounded in **Raghunathan et al. (Apr 2026, `NORACL`, `arXiv:2604.27031`)**, `Fe
 3. **Bimodal REM Triage & Hard `4.00 MiB` `MoRAM` L2 Ceiling:**
    - *Prune:* Unverified/contradictory nursery traces failing the 4-stage REM commit gate (`test_06`) are deleted in place via `0.85` rank-guarded oblique `forget_episode()`, recycling empty slots.
    - *Stabilize & Lock:* Verified traces graduate to frozen `MATURE_ANCHOR` keys ($\mathbf{K}_\tau \leftarrow [\mathbf{K}_\tau, \mathbf{k}_{\text{verified}}]$) bound to a readable Micro-English gloss (`test_13`).
+   - *(**v1.3 Survival Upgrade:** see [`NEUROMODULATION_AND_LOCAL_CREDIT.md`](NEUROMODULATION_AND_LOCAL_CREDIT.md) §4.2 — newborn spinors and `IMMATURE_NURSERY` channels accumulate Yagishita-delayed NMDA coincidence credit $S_u(t)$ and undergo **Tashiro (2006) cohort-competitive REM triage** with quiescent-period idle protection.)*
    - *Hard Memory Guarantee:* Active GPU L2 memory remains strictly capped at **`128 KiB` centroids + `<= 256 x 16 KiB` LRU hot channels = `~4.14 MiB <= 4.25 MiB`**, spilling cold mature channels to `0o600` NVMe storage.
 
 ---
