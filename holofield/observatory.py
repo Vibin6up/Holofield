@@ -247,31 +247,51 @@ _WEB_HTML = """<!doctype html>
   .mini-btn.on { color:var(--a); border-color:rgba(52,211,153,0.5); }
   .stats-list { max-height:260px; overflow-y:auto; font-size:12px; line-height:1.5; }
   .stat-item { border-bottom:1px solid #182235; padding:6px 2px; }
+  #room { cursor:grab; touch-action:none; }
+  #room.dragging { cursor:grabbing; }
+  .map-tools { display:inline-flex; align-items:center; gap:4px; }
+  .map-tools .mini-btn { min-height:22px; padding:1px 7px; font-size:10px; line-height:1.2; }
   @media (min-width: 901px) {
+    body { height:100vh; display:flex; flex-direction:column; overflow:hidden; }
+    header { flex:0 0 auto; padding:8px 12px; }
     .dashboard {
-      grid-template-columns: minmax(340px, 32%) repeat(2, minmax(0, 1fr));
-      grid-template-rows: auto auto;
-      align-items: stretch;
+      flex:1 1 auto;
+      min-height:0;
+      grid-template-columns:minmax(340px, 31%) repeat(2, minmax(0, 1fr));
+      grid-template-rows:minmax(0, 1.05fr) minmax(0, 0.95fr);
+      gap:10px;
+      padding:10px;
+      align-items:stretch;
     }
     .panel-chat {
-      grid-column: 1;
-      grid-row: 1 / 3;
-      position: sticky;
-      top: 74px;
-      height: calc(100vh - 88px);
-      display: flex;
-      flex-direction: column;
+      grid-column:1;
+      grid-row:1 / 3;
+      position:static;
+      height:100%;
+      min-height:0;
+      display:flex;
+      flex-direction:column;
     }
     .panel-chat .chat-scroll {
-      flex: 1 1 auto;
-      height: auto;
-      min-height: 0;
+      flex:1 1 auto;
+      height:auto;
+      min-height:0;
     }
-    .panel-room    { grid-column: 2; grid-row: 1; }
-    .panel-stats   { grid-column: 3; grid-row: 1; }
-    .panel-brain-a { grid-column: 2; grid-row: 2; }
-    .panel-brain-b { grid-column: 3; grid-row: 2; }
-    .stats-list    { max-height: 360px; }
+    .panel-room, .panel-stats, .panel-brain-a, .panel-brain-b {
+      min-height:0;
+      display:flex;
+      flex-direction:column;
+      overflow:hidden;
+    }
+    .panel-room    { grid-column:2; grid-row:1; }
+    .panel-stats   { grid-column:3; grid-row:1; }
+    .panel-brain-a { grid-column:2; grid-row:2; }
+    .panel-brain-b { grid-column:3; grid-row:2; }
+    .panel-room #room { flex:1 1 auto; min-height:0; width:100%; height:100%; }
+    .panel-room #bus { flex:0 0 54px; height:54px; width:100%; margin-top:6px !important; }
+    .panel-brain canvas { flex:1 1 auto; min-height:0; width:100%; height:100%; }
+    .panel-brain .bars { flex:0 0 auto; margin-top:6px; font-size:10.5px; }
+    .panel-stats .stats-list { flex:1 1 auto; min-height:0; max-height:none; overflow-y:auto; }
   }
   @media (max-width: 900px) {
     header { padding:7px 10px; }
@@ -333,9 +353,17 @@ _WEB_HTML = """<!doctype html>
     <div class="chat-status" id="chatStatus"></div>
   </section>
   <section class="card panel-room">
-    <h2><span>2D Room &amp; Wave Bus</span><span id="waveInfo"></span></h2>
+    <h2>
+      <span>2D Room &amp; Wave Bus</span>
+      <span class="map-tools">
+        <button class="mini-btn" onclick="zoomMap(1/1.25)" title="Zoom out">−</button>
+        <button class="mini-btn" id="btnMapReset" onclick="resetMapView()" title="Reset view (double-click map)">1.0x</button>
+        <button class="mini-btn" onclick="zoomMap(1.25)" title="Zoom in">+</button>
+        <span id="waveInfo"></span>
+      </span>
+    </h2>
     <canvas id="room" width="360" height="240"></canvas>
-    <canvas id="bus" width="360" height="92" style="margin-top:8px;"></canvas>
+    <canvas id="bus" width="360" height="54" style="margin-top:8px;"></canvas>
   </section>
   <section class="card panel-brain panel-brain-a">
     <h2><span style="color:var(--a)">Marmoset-A · 12 Ganglia</span><span id="infoA"></span></h2>
@@ -424,21 +452,96 @@ function cycleSpeed() {
   document.getElementById('btnSpeed').textContent = s.label;
   act('speed', s.val);
 }
-function prepCanvas(id, baseW, baseH) {
+function prepCanvas(id, baseW, baseH, fitBox) {
   const c = document.getElementById(id);
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  if (c.width !== Math.round(baseW * dpr) || c.height !== Math.round(baseH * dpr)) {
-    c.width = Math.round(baseW * dpr);
-    c.height = Math.round(baseH * dpr);
+  let W = baseW, H = baseH;
+  if (fitBox && c.clientWidth > 20 && c.clientHeight > 20) {
+    W = c.clientWidth;
+    H = c.clientHeight;
+  }
+  const bw = Math.round(W * dpr), bh = Math.round(H * dpr);
+  if (c.width !== bw || c.height !== bh) {
+    c.width = bw;
+    c.height = bh;
   }
   const ctx = c.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, baseW, baseH);
-  return {ctx, W: baseW, H: baseH};
+  ctx.clearRect(0, 0, W, H);
+  return {ctx, W, H};
 }
+const mapCam = { zoom: 1.0, panX: 0, panY: 0, dragging: false, lastX: 0, lastY: 0 };
+let lastFrame = null;
+function updateMapResetLabel() {
+  const el = document.getElementById('btnMapReset');
+  if (el) el.textContent = mapCam.zoom.toFixed(1) + 'x';
+}
+function zoomMap(factor, anchorX, anchorY) {
+  const c = document.getElementById('room');
+  const W = c.clientWidth || 360, H = c.clientHeight || 240;
+  const ax = typeof anchorX === 'number' ? anchorX : W / 2;
+  const ay = typeof anchorY === 'number' ? anchorY : H / 2;
+  const oldZ = mapCam.zoom;
+  const newZ = Math.max(0.5, Math.min(4.0, oldZ * factor));
+  const ratio = newZ / oldZ;
+  mapCam.panX = (ax - W / 2) - ratio * ((ax - W / 2) - mapCam.panX);
+  mapCam.panY = (ay - H / 2) - ratio * ((ay - H / 2) - mapCam.panY);
+  mapCam.zoom = newZ;
+  updateMapResetLabel();
+  if (lastFrame) drawRoom(lastFrame);
+}
+function resetMapView() {
+  mapCam.zoom = 1.0;
+  mapCam.panX = 0;
+  mapCam.panY = 0;
+  updateMapResetLabel();
+  if (lastFrame) drawRoom(lastFrame);
+}
+(function initMapControls() {
+  const c = document.getElementById('room');
+  if (!c) return;
+  c.addEventListener('wheel', e => {
+    e.preventDefault();
+    const rect = c.getBoundingClientRect();
+    zoomMap(e.deltaY < 0 ? 1.15 : 1 / 1.15, e.clientX - rect.left, e.clientY - rect.top);
+  }, { passive: false });
+  c.addEventListener('pointerdown', e => {
+    mapCam.dragging = true;
+    mapCam.lastX = e.clientX;
+    mapCam.lastY = e.clientY;
+    c.classList.add('dragging');
+    if (c.setPointerCapture) c.setPointerCapture(e.pointerId);
+  });
+  c.addEventListener('pointermove', e => {
+    if (!mapCam.dragging) return;
+    mapCam.panX += e.clientX - mapCam.lastX;
+    mapCam.panY += e.clientY - mapCam.lastY;
+    mapCam.lastX = e.clientX;
+    mapCam.lastY = e.clientY;
+    if (lastFrame) drawRoom(lastFrame);
+  });
+  const endDrag = e => {
+    mapCam.dragging = false;
+    c.classList.remove('dragging');
+    if (c.releasePointerCapture && e && e.pointerId != null) {
+      try { c.releasePointerCapture(e.pointerId); } catch (_) {}
+    }
+  };
+  c.addEventListener('pointerup', endDrag);
+  c.addEventListener('pointercancel', endDrag);
+  c.addEventListener('dblclick', () => resetMapView());
+  window.addEventListener('resize', () => {
+    if (!lastFrame) return;
+    drawBrain('brainA', lastFrame.brain_a, '#34d399');
+    drawBrain('brainB', lastFrame.brain_b, '#e879f9');
+    drawRoom(lastFrame);
+    drawBus(lastFrame);
+  });
+})();
 function drawBrain(id, b, accent) {
-  const {ctx, W, H} = prepCanvas(id, 460, 320);
+  const {ctx, W, H} = prepCanvas(id, 460, 320, true);
   if (!b || !b.ganglia) return;
+  const scale = Math.max(0.52, Math.min(W / 460, H / 320, 1.0));
   const gs = b.ganglia;
   const core = gs.filter(g => g.role_tier !== 'periphery');
   gs.forEach(g => {
@@ -449,14 +552,15 @@ function drawBrain(id, b, accent) {
       ctx.lineTo(t.x * W, t.y * H);
       ctx.strokeStyle = accent;
       ctx.globalAlpha = 0.08 + 0.36 * g.myelin;
-      ctx.lineWidth = 0.8 + 3.4 * g.myelin;
+      ctx.lineWidth = (0.8 + 3.4 * g.myelin) * scale;
       ctx.stroke();
     });
   });
   ctx.globalAlpha = 1.0;
+  const fontPx = Math.max(8.5, Math.round(11 * scale));
   gs.forEach(g => {
-    const x = g.x * W, y = g.y * H, r = 10 + 11 * g.firing;
-    const grd = ctx.createRadialGradient(x, y, 2, x, y, r * 1.9);
+    const x = g.x * W, y = g.y * H, r = (9.5 + 10 * g.firing) * scale;
+    const grd = ctx.createRadialGradient(x, y, 1.5, x, y, r * 1.9);
     grd.addColorStop(0, g.trn_winner ? accent : '#38bdf8');
     grd.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = grd;
@@ -464,66 +568,91 @@ function drawBrain(id, b, accent) {
     ctx.beginPath(); ctx.arc(x, y, r * 0.72, 0, Math.PI * 2);
     ctx.fillStyle = g.trn_winner ? accent : '#1e293b';
     ctx.fill();
-    ctx.lineWidth = g.cp_state === 'PNN_LOCKED' ? 3 : 1.5;
+    ctx.lineWidth = (g.cp_state === 'PNN_LOCKED' ? 2.6 : 1.4) * scale;
     ctx.strokeStyle = g.cp_state === 'PNN_LOCKED' ? '#fbbf24' : '#cbd5e1';
     ctx.stroke();
     ctx.fillStyle = '#e2e8f0';
-    ctx.font = 'bold 11px monospace';
+    ctx.font = `bold ${fontPx}px monospace`;
     ctx.textAlign = 'center';
-    ctx.fillText(SHORT[g.name] || g.name.slice(0, 10), x, y + r * 0.72 + 13);
+    const ly = Math.min(H - 4, y + r * 0.72 + fontPx + 1);
+    const lx = Math.max(24, Math.min(W - 24, x));
+    ctx.fillText(SHORT[g.name] || g.name.slice(0, 10), lx, ly);
     if (g.immature > 0) {
       ctx.fillStyle = '#fbbf24';
-      ctx.fillText('+' + g.immature, x + r, y - r * 0.4);
+      ctx.fillText('+' + g.immature, Math.min(W - 10, x + r + 2), Math.max(fontPx, y - r * 0.35));
     }
   });
 }
 function drawRoom(frame) {
-  const {ctx, W, H} = prepCanvas('room', 360, 240);
+  const {ctx, W, H} = prepCanvas('room', 360, 240, true);
   const rw = frame.room.width, rh = frame.room.height;
+  const cell = Math.max(10, Math.min((W - 24) / rw, (H - 24) / rh));
+  const mapW = cell * rw, mapH = cell * rh;
+  const ox0 = (W - mapW) / 2, oy0 = (H - mapH) / 2;
+  ctx.save();
+  ctx.translate(W / 2 + mapCam.panX, H / 2 + mapCam.panY);
+  ctx.scale(mapCam.zoom, mapCam.zoom);
+  ctx.translate(-W / 2, -H / 2);
   ctx.strokeStyle = '#1f2937';
-  for (let x = 0; x <= rw; x++) { ctx.beginPath(); ctx.moveTo(x*W/rw,0); ctx.lineTo(x*W/rw,H); ctx.stroke(); }
-  for (let y = 0; y <= rh; y++) { ctx.beginPath(); ctx.moveTo(0,y*H/rh); ctx.lineTo(W,y*H/rh); ctx.stroke(); }
-  if (typeof frame.room.wall_y === 'number') {
-    const wy = frame.room.wall_y * H / rh;
-    ctx.strokeStyle = '#475569'; ctx.lineWidth = 4;
-    ctx.beginPath(); ctx.moveTo(0, wy); ctx.lineTo(3.8 * W / rw, wy); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(5.2 * W / rw, wy); ctx.lineTo(W, wy); ctx.stroke();
-    ctx.lineWidth = 1;
+  ctx.lineWidth = 1 / Math.max(1, mapCam.zoom * 0.5);
+  for (let x = 0; x <= rw; x++) {
+    ctx.beginPath(); ctx.moveTo(ox0 + x * cell, oy0); ctx.lineTo(ox0 + x * cell, oy0 + mapH); ctx.stroke();
   }
-  const col = {food:'#22c55e', drink:'#38bdf8', key:'#60a5fa', door:'#f87171', danger:'#ef4444'};
+  for (let y = 0; y <= rh; y++) {
+    ctx.beginPath(); ctx.moveTo(ox0, oy0 + y * cell); ctx.lineTo(ox0 + mapW, oy0 + y * cell); ctx.stroke();
+  }
+  ctx.strokeStyle = '#334155'; ctx.lineWidth = 1.5;
+  ctx.strokeRect(ox0, oy0, mapW, mapH);
+  if (typeof frame.room.wall_y === 'number') {
+    const wy = oy0 + frame.room.wall_y * cell;
+    ctx.strokeStyle = '#475569'; ctx.lineWidth = Math.max(2.5, cell * 0.10);
+    ctx.beginPath(); ctx.moveTo(ox0, wy); ctx.lineTo(ox0 + 3.8 * cell, wy); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(ox0 + 5.2 * cell, wy); ctx.lineTo(ox0 + mapW, wy); ctx.stroke();
+  }
+  const objR = Math.max(6, cell * 0.24);
+  const lblPx = Math.max(8, Math.round(cell * 0.26));
+  const col = {food:'#22c55e', drink:'#38bdf8', danger:'#ef4444'};
   frame.room.objects.forEach(o => {
-    const x = (o.pos[0]+0.5)*W/rw, y = (o.pos[1]+0.5)*H/rh;
-    ctx.fillStyle = (o.kind==='door' && !o.locked) ? '#4ade80' : (col[o.kind]||'#eab308');
-    ctx.beginPath(); ctx.arc(x, y, 10, 0, Math.PI*2); ctx.fill();
-    ctx.fillStyle = '#e5e7eb'; ctx.font = 'bold 11px monospace'; ctx.textAlign='center';
-    ctx.fillText(o.name, x, y + 20);
+    const x = ox0 + (o.pos[0] + 0.5) * cell, y = oy0 + (o.pos[1] + 0.5) * cell;
+    let fill = col[o.kind] || '#eab308';
+    if (o.kind === 'door') fill = o.locked ? (o.color === 'red' ? '#f87171' : '#60a5fa') : '#4ade80';
+    else if (o.kind === 'key') fill = o.color === 'red' ? '#f87171' : '#60a5fa';
+    ctx.fillStyle = fill;
+    ctx.beginPath(); ctx.arc(x, y, objR, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#e5e7eb'; ctx.font = `bold ${lblPx}px monospace`; ctx.textAlign = 'center';
+    ctx.fillText(o.name, x, y + objR + lblPx);
   });
+  const agR = Math.max(8, cell * 0.30);
   [[frame.brain_a, '#34d399', 'A'], [frame.brain_b, '#e879f9', 'B']].forEach(([b, clr, lbl]) => {
-    const x = b.position[0]*W/rw, y = b.position[1]*H/rh;
-    ctx.fillStyle = clr; ctx.beginPath(); ctx.arc(x, y, 13, 0, Math.PI*2); ctx.fill();
-    ctx.fillStyle = '#090d16'; ctx.font = 'bold 13px monospace'; ctx.textAlign='center'; ctx.fillText(lbl, x, y+4.5);
+    const x = ox0 + b.position[0] * cell, y = oy0 + b.position[1] * cell;
+    ctx.fillStyle = clr; ctx.beginPath(); ctx.arc(x, y, agR, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#090d16'; ctx.font = `bold ${Math.round(agR * 1.15)}px monospace`; ctx.textAlign = 'center';
+    ctx.fillText(lbl, x, y + agR * 0.38);
     if (b.last_speech) {
-      ctx.font = 'bold 11px monospace';
-      const tw = Math.min(200, ctx.measureText(b.last_speech).width + 14);
-      const bx = Math.max(4, Math.min(W - tw - 4, x - tw/2)), by = Math.max(4, y - 36);
-      ctx.fillStyle = '#0f172a'; ctx.strokeStyle = clr; ctx.lineWidth = 1.2;
-      ctx.fillRect(bx, by, tw, 20); ctx.strokeRect(bx, by, tw, 20);
-      ctx.fillStyle = '#f8fafc'; ctx.fillText(b.last_speech, bx + tw/2, by + 13.5);
+      ctx.font = `bold ${lblPx}px monospace`;
+      const tw = Math.min(mapW * 0.9, ctx.measureText(b.last_speech).width + 12);
+      const bh = lblPx + 8;
+      const bx = x - tw / 2, by = y - agR - bh - 4;
+      ctx.fillStyle = 'rgba(15,23,42,0.92)'; ctx.strokeStyle = clr; ctx.lineWidth = 1.2;
+      ctx.fillRect(bx, by, tw, bh); ctx.strokeRect(bx, by, tw, bh);
+      ctx.fillStyle = '#f8fafc'; ctx.fillText(b.last_speech, bx + tw / 2, by + bh - 5);
     }
   });
+  ctx.restore();
 }
 function drawBus(frame) {
-  const {ctx, W, H} = prepCanvas('bus', 360, 92);
+  const {ctx, W, H} = prepCanvas('bus', 360, 54, true);
   const t = frame.step * 0.45, R = frame.brain_a.order_r || 0.6;
+  const amp = Math.max(6, H * 0.20 + H * 0.14 * R);
   ctx.strokeStyle = frame.brain_a.phase === 'ENCODE' ? '#38bdf8' : '#a78bfa';
-  ctx.lineWidth = 2.2; ctx.beginPath();
+  ctx.lineWidth = 2.0; ctx.beginPath();
   for (let x = 0; x < W; x++) {
-    const y = H/2 + Math.sin(x * 0.045 + t) * (15 + 18 * R) * Math.sin(x * 0.012);
+    const y = H * 0.58 + Math.sin(x * 0.045 + t) * amp * Math.sin(x * 0.012);
     if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
   }
   ctx.stroke();
-  ctx.fillStyle = '#94a3b8'; ctx.font = 'bold 11px monospace';
-  ctx.fillText(`WaveBus M=1024 | ${frame.brain_a.phase} | R_sync=${R.toFixed(2)}`, 10, 17);
+  ctx.fillStyle = '#94a3b8'; ctx.font = 'bold 10px monospace';
+  ctx.fillText(`WaveBus M=1024 | ${frame.brain_a.phase} | R_sync=${R.toFixed(2)}`, 8, 13);
 }
 function renderBars(id, b, accent) {
   const d = b.drives;
@@ -541,6 +670,7 @@ async function poll() {
     if (!r.ok) return;
     const frame = await r.json();
     if (!frame || !frame.step) return;
+    lastFrame = frame;
     const lrn = frame.learning || {};
     const modeLbl = (frame.mode || 'autonomous').toUpperCase();
     const gPct = Math.round((lrn.grounded_acc || 0) * 100);
