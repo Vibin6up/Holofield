@@ -307,6 +307,13 @@ class MarmosetBrain:
         self.last_phase = self.wave_bus.clock.phase_name
         self.wave_bus.clock.tick()
 
+        # Real bidirectional corpus-callosum anchor coupling (Logic H^3 <-> Creative SU(2))
+        if "granular_pfc_planner" in self.ganglia and "social_other_tracker" in self.ganglia:
+            self.hemispheres.couple_hemispheres(
+                self.ganglia["granular_pfc_planner"],
+                self.ganglia["social_other_tracker"],
+            )
+
         # Run lightweight single damped update per ganglion modulated by late-Wake A1R adenosine
         # and optional Gao (2020) task-adaptive timescale stretching on rich_club_core ganglia
         tens_acc = 0.0

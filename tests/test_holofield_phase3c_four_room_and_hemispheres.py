@@ -264,6 +264,61 @@ class TestPhase3CFourRoomAndHemispheres(unittest.TestCase):
             }
             self.assertIn(w._quadrant_of(sw.pos[0] + 0.5, sw.pos[1] + 0.5), occ)
 
+    def test_p3c_10_callosum_fiber_invariance_and_bidirectional_sync(self) -> None:
+        from holofield.connectome import MarmosetBrain
+        from holofield.spinor_math import cayley_fiber_rotor, quat_mul, random_unit_su2
+
+        # 1. Exact U(1) Hopf fiber invariance on callosal_coherence
+        gen = torch.Generator().manual_seed(3310)
+        pfc_h3 = torch.randn((22, 3), generator=gen, dtype=torch.float32) * 0.25
+        soc_su2 = random_unit_su2((34,), generator=gen, dtype=torch.float32)
+        fiber_angs = torch.randn((34,), generator=gen, dtype=torch.float32) * 1.7
+        soc_rotated = quat_mul(soc_su2, cayley_fiber_rotor(fiber_angs))
+
+        c_base = DualHemisphereController(callosal_coherence=0.50)
+        c_rot = DualHemisphereController(callosal_coherence=0.50)
+        r_base = c_base.step_callosal_bridge(pfc_h3, soc_su2, cb_err=0.1, mean_uncertainty=0.2)
+        r_rot = c_rot.step_callosal_bridge(pfc_h3, soc_rotated, cb_err=0.1, mean_uncertainty=0.2)
+        self.assertLess(abs(r_base["callosal_coherence"] - r_rot["callosal_coherence"]), 1e-4)
+
+        # 2. Bidirectional synchronization in calm LOGIC mode with misaligned starting hemispheres
+        br = MarmosetBrain(name="SyncCheck", layer=2, seed=3310)
+        pfc_g = br.ganglia["granular_pfc_planner"]
+        soc_g = br.ganglia["social_other_tracker"]
+        with torch.no_grad():
+            # Push PFC to +x in H^3 and Social to antipodal Hopf direction in S^3
+            pfc_g.state.fill_(0.0)
+            pfc_g.state[:, 0] = 0.55
+            pfc_g.last_anchor.copy_(pfc_g.state)
+            soc_g.state.fill_(0.0)
+            soc_g.state[:, 1] = 1.0  # hopf_project_s2((0,1,0,0)) = (0,0,-1), orthogonal to +x!
+            soc_g.last_anchor.copy_(soc_g.state)
+            soc_g.state.copy_(torch.tensor([0.0, 0.70710678, 0.0, 0.70710678], dtype=soc_g.state.dtype).expand_as(soc_g.state))
+            soc_g.last_anchor.copy_(soc_g.state)
+        br.hemispheres.alpha_logic = 0.72
+        br.hemispheres.callosal_coherence = 0.10
+        init_res = br.hemispheres.step_callosal_bridge(pfc_g.state, soc_g.state, cb_err=0.05, mean_uncertainty=0.1)
+        initial_coh = init_res["callosal_coherence"]
+        self.assertLess(initial_coh, 0.50)
+
+        for _ in range(35):
+            br.step_brain()
+            br.hemispheres.step_callosal_bridge(pfc_g.state, soc_g.state, cb_err=0.05, mean_uncertainty=0.1, surprise_spike=False)
+
+        final_coh = br.hemispheres.callosal_coherence
+        self.assertGreater(final_coh, initial_coh + 0.15)
+        self.assertGreater(final_coh, 0.70)
+        self.assertLess(float((soc_g.state.norm(dim=-1) - 1.0).abs().max().item()), 1e-5)
+        self.assertLessEqual(float((pfc_g.state * pfc_g.state).sum(dim=-1).max().item()), 0.995)
+
+        # 3. Mode-dependent coupling asymmetry: LOGIC favors L->C, CREATIVE favors C->L
+        br.hemispheres.alpha_logic = 0.72
+        k_log = br.hemispheres.couple_hemispheres(pfc_g, soc_g)
+        self.assertGreater(k_log["k_l2c"], k_log["k_c2l"])
+        br.hemispheres.alpha_logic = 0.32
+        k_cre = br.hemispheres.couple_hemispheres(pfc_g, soc_g)
+        self.assertGreater(k_cre["k_c2l"], k_cre["k_l2c"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -25,14 +25,34 @@ our zero-SFU Gudermannian-Cayley bridge (poincare_to_su2_cayley):
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Literal
+from typing import TYPE_CHECKING, Dict, Literal
 
 import torch
 from torch import Tensor
 
-from holofield.spinor_math import poincare_to_su2_cayley
+from holofield.spinor_math import (
+    clamp_poincare_rational,
+    hopf_project_s2,
+    poincare_to_su2_cayley,
+    quat_mul,
+    su2_to_poincare_cayley,
+)
+
+if TYPE_CHECKING:
+    from holofield.holosphere import Holosphere
 
 HemisphereMode = Literal["LOGIC", "CREATIVE", "BALANCED"]
+
+
+def _strip_hopf_fiber(q: Tensor) -> Tensor:
+    """Remove right U(1) Hopf fiber phase while preserving hopf_project_s2(q) identically."""
+    r0z = torch.sqrt((q[..., 0] * q[..., 0] + q[..., 3] * q[..., 3]).clamp_min(1e-12))
+    valid = r0z > 1e-6
+    c = torch.where(valid, q[..., 0] / r0z, torch.ones_like(r0z))
+    s = torch.where(valid, q[..., 3] / r0z, torch.zeros_like(r0z))
+    zeros = torch.zeros_like(c)
+    inv_fib = torch.stack((c, zeros, zeros, -s), dim=-1)
+    return quat_mul(q, inv_fib)
 
 
 @dataclass
@@ -46,6 +66,8 @@ class DualHemisphereController:
     creative_breakthroughs: int = 0
     logic_verifications: int = 0
     curvature_c: float = 1.0
+    last_k_l2c: float = 0.0
+    last_k_c2l: float = 0.0
 
     def _clamp_alpha(self, val: float) -> float:
         return max(0.25, min(0.85, float(val)))
@@ -67,19 +89,25 @@ class DualHemisphereController:
         surprise_spike: bool = False,
         glial_ood_score: float = 0.0,
     ) -> Dict[str, float]:
-        """Bridge Logic h3 -> SU(2) and compute callosal coherence + modulation factors."""
+        """Compute fiber-invariant Hopf coherence (H^3 <-> SU(2)) and mode modulation."""
         with torch.no_grad():
-            h3_mean = pfc_h3_state.to(dtype=torch.float32).mean(dim=0, keepdim=True)
-            h3_sq = float((h3_mean * h3_mean).sum().item())
-            if self.curvature_c * h3_sq > 0.99:
-                h3_mean = h3_mean * (0.95 / max(1e-6, (self.curvature_c * h3_sq) ** 0.5))
-            q_logic = poincare_to_su2_cayley(h3_mean, c=self.curvature_c).squeeze(0)
-            q_logic = q_logic / q_logic.norm().clamp_min(1e-6)
+            pfc_f = clamp_poincare_rational(
+                pfc_h3_state.to(dtype=torch.float32),
+                c=self.curvature_c,
+                max_sq=0.95,
+            )
+            q_logic_all = poincare_to_su2_cayley(pfc_f, c=self.curvature_c)
+            b_logic = hopf_project_s2(q_logic_all).mean(dim=0)
+            b_logic = b_logic / b_logic.norm().clamp_min(1e-6)
 
-            q_creat = social_su2_state.to(dtype=torch.float32).mean(dim=0)
-            q_creat = q_creat / q_creat.norm().clamp_min(1e-6)
+            soc_f = social_su2_state.to(dtype=torch.float32)
+            soc_unit = soc_f / soc_f.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+            # Project each slot to S^2 BEFORE averaging so right U(1) fiber phase cancels identically
+            b_creat = hopf_project_s2(soc_unit).mean(dim=0)
+            b_creat = b_creat / b_creat.norm().clamp_min(1e-6)
 
-            coh = float((q_logic * q_creat).sum().abs().item())
+            cos_bloch = float((b_logic * b_creat).sum().clamp(-1.0, 1.0).item())
+            coh = 0.5 * (1.0 + cos_bloch)
             self.callosal_coherence = max(0.0, min(1.0, 0.70 * self.callosal_coherence + 0.30 * coh))
 
         alpha_target = self._clamp_alpha(
@@ -106,6 +134,68 @@ class DualHemisphereController:
             "vocal_temp_mult": round(vocal_temp_mult, 4),
         }
 
+    def couple_hemispheres(
+        self,
+        pfc_h3_sphere: Holosphere,
+        social_su2_sphere: Holosphere,
+        base_gain: float = 0.24,
+    ) -> Dict[str, float]:
+        """Apply mode-dependent bidirectional anchor coupling across H^3 <-> SU(2).
+
+        Tighter Logic->Creative pull during calm LOGIC verification; looser overall
+        coupling with stronger Creative->Logic pull during CREATIVE exploration.
+        """
+        k_total = float(base_gain) * (0.35 + 0.95 * self.alpha_logic)
+        k_l2c = k_total * self.alpha_logic
+        k_c2l = k_total * (1.0 - self.alpha_logic)
+
+        with torch.no_grad():
+            pfc_act = pfc_h3_sphere.active_mask.to(dtype=torch.float32)
+            soc_act = social_su2_sphere.active_mask.to(dtype=torch.float32)
+
+            pfc_state = pfc_h3_sphere.state.to(dtype=torch.float32)
+            soc_state = social_su2_sphere.state.to(dtype=torch.float32)
+
+            # Logic -> Creative (H^3 -> SU(2))
+            if social_su2_sphere.cp_state != "PNN_LOCKED" and k_l2c > 0.0:
+                y_mean = (pfc_state * pfc_act.unsqueeze(-1)).sum(dim=0) / pfc_act.sum().clamp_min(1.0)
+                y_mean = clamp_poincare_rational(y_mean, c=self.curvature_c, max_sq=0.95)
+                q_logic = poincare_to_su2_cayley(y_mean, c=self.curvature_c)
+                q_logic = q_logic / q_logic.norm().clamp_min(1e-6)
+
+                anc = social_su2_sphere.last_anchor.to(dtype=torch.float32)
+                sgn = torch.where((anc * q_logic.unsqueeze(0)).sum(dim=-1, keepdim=True) >= 0.0, 1.0, -1.0)
+                new_anc = (1.0 - k_l2c) * anc + k_l2c * (sgn * q_logic.unsqueeze(0))
+                new_anc = new_anc / new_anc.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+                mask_s = soc_act.unsqueeze(-1)
+                blended_s = torch.where(mask_s > 0.0, new_anc, anc)
+                social_su2_sphere.last_anchor.copy_(blended_s.to(dtype=social_su2_sphere.last_anchor.dtype))
+
+            # Creative -> Logic (SU(2) -> H^3)
+            if pfc_h3_sphere.cp_state != "PNN_LOCKED" and k_c2l > 0.0:
+                soc_unit = soc_state / soc_state.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+                q_deph = _strip_hopf_fiber(soc_unit)
+                q_mean = (q_deph * soc_act.unsqueeze(-1)).sum(dim=0) / soc_act.sum().clamp_min(1.0)
+                q_mean = q_mean / q_mean.norm().clamp_min(1e-6)
+                y_creat = clamp_poincare_rational(
+                    su2_to_poincare_cayley(q_mean, c=self.curvature_c),
+                    c=self.curvature_c,
+                    max_sq=0.75,
+                )
+                pfc_anc = pfc_h3_sphere.last_anchor.to(dtype=torch.float32)
+                new_pfc = clamp_poincare_rational(
+                    (1.0 - k_c2l) * pfc_anc + k_c2l * y_creat.unsqueeze(0),
+                    c=self.curvature_c,
+                    max_sq=0.95,
+                )
+                mask_p = pfc_act.unsqueeze(-1)
+                blended_p = torch.where(mask_p > 0.0, new_pfc, pfc_anc)
+                pfc_h3_sphere.last_anchor.copy_(blended_p.to(dtype=pfc_h3_sphere.last_anchor.dtype))
+
+        self.last_k_l2c = k_l2c
+        self.last_k_c2l = k_c2l
+        return {"k_l2c": round(k_l2c, 4), "k_c2l": round(k_c2l, 4)}
+
     def record_breakthrough(self) -> None:
         if self.alpha_logic < 0.50:
             self.creative_breakthroughs += 1
@@ -117,6 +207,7 @@ class DualHemisphereController:
             "alpha_logic": round(self.alpha_logic, 3),
             "alpha_bias": round(self.alpha_bias, 3),
             "callosal_coherence": round(self.callosal_coherence, 3),
+            "callosal_pull_strength": round(self.last_k_l2c + self.last_k_c2l, 4),
             "dominant": self.dominant,
             "creative_breakthroughs": int(self.creative_breakthroughs),
             "logic_verifications": int(self.logic_verifications),
