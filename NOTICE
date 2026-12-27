@@ -201,3 +201,13 @@ Conceptual & Scientific Attribution:
   - NVIDIA Warp (https://github.com/NVIDIA/warp, Apache-2.0) — planned
     Phase 2/3 differentiable GPU world-simulation and wp.quat/wp.tile kernel
     tooling.
+  - Hasson, U., Yang, E., Vallines, I., Heeger, D. J., & Rubin, N. (2008,
+    J. Neurosci. 28:2539-2550, PMC2556707); Gao, R., van den Brink, R. L.,
+    Pfeffer, T., & Voytek, B. (2020, eLife 9:e61277); Baldassano, C., et al.
+    (2017, Neuron 95:709-721, PMC5558154); McClelland, J. L., McNaughton,
+    B. L., & O'Reilly, R. C. (1995, Psychol. Rev. 102:419-457); and Regan,
+    et al. / Sakana AI (2026, NeurIPS 2026 PALM, arXiv:2610.07907,
+    "Continuous Memory Machines") — hierarchical temporal receptive windows,
+    task-adaptive neuronal timescale stretching, event-boundary-triggered
+    hippocampal encoding, Complementary Learning Systems, and timescale-
+    separated fast/slow memory evaluation.

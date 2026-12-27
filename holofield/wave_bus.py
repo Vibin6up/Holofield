@@ -24,6 +24,8 @@ Implements:
   - MD/TRN top-K_active inhibitory gate + Haar-calibrated beta_h = D / sqrt(d_h) routing.
   - Slow astrocytic Ca2+ temporal-softmax normalization (Kozachkov et al., 2023/2025).
   - PGO-seeded Resonator factorization for Shadow-REM (Frady et al., 2020).
+  - ExecutiveEventBoundaryDetector (Baldassano et al., 2017) with lifted SU(2)
+    Gudermannian-Cayley similarity for Poincare H^3 ganglia & RNS phase stamps.
 """
 
 from __future__ import annotations
@@ -39,6 +41,7 @@ from torch import Tensor
 from holofield.spinor_math import (
     cayley_fiber_rotor,
     haar_temperature,
+    poincare_to_su2_cayley,
     quat_conj,
     quat_mul,
     random_unit_su2,
@@ -388,6 +391,101 @@ class HolographicWaveBus(nn.Module):
         }
 
 
+@dataclass(frozen=True)
+class EventBoundaryStamp:
+    """Wave-phase-stamped event boundary emitted on executive state shifts (Baldassano et al., 2017)."""
+
+    boundary_id: int
+    step: int
+    similarity: float
+    rns_residue: Tuple[int, ...]
+    slow_phase: float
+    phase_name: str
+    is_boundary: bool
+
+
+class ExecutiveEventBoundaryDetector:
+    """Detects high-order executive event boundaries to trigger chunked Holon writes.
+
+    For Poincare H^3 ganglia, lifts states via zero-SFU Gudermannian-Cayley
+    poincare_to_su2_cayley() so similarity stays gauge-consistent with SU(2).
+    """
+
+    def __init__(
+        self,
+        tau_boundary: float = 0.86,
+        delta_drop: float = 0.12,
+        min_gap: int = 1,
+    ) -> None:
+        self.tau_boundary = float(tau_boundary)
+        self.delta_drop = float(delta_drop)
+        self.min_gap = max(1, int(min_gap))
+        self.prev_state: Tensor | None = None
+        self.ema_sim: float = 1.0
+        self.boundary_count: int = 0
+        self.last_boundary_step: int = -self.min_gap
+
+    def reset(self) -> None:
+        self.prev_state = None
+        self.ema_sim = 1.0
+        self.boundary_count = 0
+        self.last_boundary_step = -self.min_gap
+
+    @staticmethod
+    def state_similarity(
+        curr: Tensor,
+        prev: Tensor,
+        manifold: str = "su2",
+        curvature_c: float = 1.0,
+    ) -> float:
+        c_t = curr.detach().to(dtype=torch.float64)
+        p_t = prev.detach().to(dtype=torch.float64)
+        if manifold == "h3":
+            c_t = poincare_to_su2_cayley(c_t, c=curvature_c)
+            p_t = poincare_to_su2_cayley(p_t, c=curvature_c)
+        c_n = c_t / c_t.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        p_n = p_t / p_t.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        sim = float((c_n * p_n).sum(dim=-1).mean().item())
+        return max(-1.0, min(1.0, sim))
+
+    def observe(
+        self,
+        state: Tensor,
+        clock: RNSPhaseClock,
+        manifold: str = "su2",
+        curvature_c: float = 1.0,
+    ) -> EventBoundaryStamp:
+        step = clock.step_count
+        if self.prev_state is None:
+            self.prev_state = state.detach().clone()
+            return EventBoundaryStamp(
+                boundary_id=self.boundary_count,
+                step=step,
+                similarity=1.0,
+                rns_residue=clock.residue_key,
+                slow_phase=clock.slow_phase,
+                phase_name=clock.phase_name,
+                is_boundary=False,
+            )
+        sim = self.state_similarity(state, self.prev_state, manifold=manifold, curvature_c=curvature_c)
+        gap_ok = (step - self.last_boundary_step) >= self.min_gap
+        is_b = gap_ok and (sim < self.tau_boundary or (self.ema_sim - sim) > self.delta_drop)
+        self.prev_state = state.detach().clone()
+        self.ema_sim = 0.7 * self.ema_sim + 0.3 * sim
+        if is_b:
+            self.boundary_count += 1
+            self.last_boundary_step = step
+        return EventBoundaryStamp(
+            boundary_id=self.boundary_count,
+            step=step,
+            similarity=sim,
+            rns_residue=clock.residue_key,
+            slow_phase=clock.slow_phase,
+            phase_name=clock.phase_name,
+            is_boundary=is_b,
+        )
+
+
 __all__ = [
     "RNS_MODULI",
     "RNSPhaseClock",
@@ -400,4 +498,6 @@ __all__ = [
     "resonator_factorize",
     "WaveBusStats",
     "HolographicWaveBus",
+    "EventBoundaryStamp",
+    "ExecutiveEventBoundaryDetector",
 ]

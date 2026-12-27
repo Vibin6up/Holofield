@@ -24,6 +24,8 @@ Implements:
   - 0.85 rank-guarded oblique forget_episode() (sib_drift <= 1e-12).
   - Source-tag quarantine: PARTNER_TESTIMONY never writes into MATURE_ANCHOR.
   - GA102-aligned MoRAM 3-tier budget (128 KiB centroids + <= 256 x 16 KiB LRU hot slots).
+  - Event-boundary-stamped episodic writes & surgical revise_belief() (Baldassano et al.,
+    2017; McClelland, McNaughton & O'Reilly, 1995 CLS; Regan et al., 2026 arXiv:2610.07907).
 """
 
 from __future__ import annotations
@@ -206,6 +208,7 @@ class Holon:
             )
         ]
         self.quarantine_episodes: List[Dict[str, object]] = []
+        self.episode_metadata: List[Dict[str, object]] = []
         self.budget = MoRAMBudget(max_hot_slots=max_hot_slots, hot_slots=1, cold_slots=0)
         self.spawn_count: int = 0
         self.prune_count: int = 0
@@ -277,6 +280,8 @@ class Holon:
         channel_id: int = 0,
         allow_mitosis: bool = True,
         surprise_exceeded: bool = True,
+        event_boundary_id: int | None = None,
+        wave_phase_stamp: Tuple[int, ...] | None = None,
     ) -> Dict[str, object]:
         """Apply joint-nullspace AlphaEdit / delta-rule write with source-tag quarantine."""
         self.assert_no_shared_post_tap_norm()
@@ -324,7 +329,87 @@ class Holon:
             tap.protected_vals.append(v.clone())
         if gloss and not ch.gloss:
             ch.gloss = gloss
+        if event_boundary_id is not None or wave_phase_stamp is not None or gloss:
+            self.episode_metadata.append(
+                {
+                    "tap": tap_name,
+                    "channel_id": channel_id,
+                    "source_tag": source_tag,
+                    "gloss": gloss,
+                    "event_boundary_id": event_boundary_id,
+                    "wave_phase_stamp": tuple(wave_phase_stamp) if wave_phase_stamp is not None else None,
+                }
+            )
         return {"status": "WRITTEN", "channel_id": channel_id, "spawned": spawned}
+
+    def revise_belief(
+        self,
+        tap_name: str,
+        raw_key: Tensor,
+        new_value: Tensor,
+        source_tag: SourceTag = "SELF_PERCEPT",
+        gloss: str = "",
+        match_cos_thresh: float = 0.92,
+        channel_id: int = 0,
+        event_boundary_id: int | None = None,
+        wave_phase_stamp: Tuple[int, ...] | None = None,
+    ) -> Dict[str, object]:
+        """Surgically revise an existing belief via oblique forget + AlphaEdit write.
+
+        Quarantines PARTNER_TESTIMONY without touching mature anchors; preserves 0.0
+        drift on all untouched modalities and sibling anchors.
+        """
+        if source_tag == "PARTNER_TESTIMONY":
+            q_res = self.write_episode(
+                tap_name=tap_name,
+                raw_key=raw_key,
+                value=new_value,
+                source_tag=source_tag,
+                gloss=gloss,
+                event_boundary_id=event_boundary_id,
+                wave_phase_stamp=wave_phase_stamp,
+            )
+            return {
+                "status": q_res["status"],
+                "revised": False,
+                "replaced_idx": None,
+                "channel_id": q_res["channel_id"],
+                "spawned": q_res["spawned"],
+            }
+
+        k_proj = self.project_key(tap_name, raw_key).reshape(self.d_k)
+        k_norm = k_proj.norm().clamp_min(1e-12)
+        tap = self.taps[tap_name]
+        matched_idx: int | None = None
+        best_cos = match_cos_thresh
+        for i, pk in enumerate(tap.protected_keys):
+            p_vec = pk.reshape(self.d_k)
+            cos = float(((k_proj * p_vec).sum() / (k_norm * p_vec.norm().clamp_min(1e-12))).item())
+            if cos >= best_cos:
+                best_cos = cos
+                matched_idx = i
+
+        if matched_idx is not None:
+            self.forget_episode(tap_name=tap_name, anchor_idx=matched_idx, channel_id=channel_id)
+
+        w_res = self.write_episode(
+            tap_name=tap_name,
+            raw_key=raw_key,
+            value=new_value,
+            source_tag=source_tag,
+            gloss=gloss,
+            protect_anchor=True,
+            channel_id=channel_id,
+            event_boundary_id=event_boundary_id,
+            wave_phase_stamp=wave_phase_stamp,
+        )
+        return {
+            "status": w_res["status"],
+            "revised": matched_idx is not None,
+            "replaced_idx": matched_idx,
+            "channel_id": w_res["channel_id"],
+            "spawned": w_res["spawned"],
+        }
 
     def independent_merge_control(
         self,
@@ -455,6 +540,7 @@ class Holon:
             "channels": copy.deepcopy(self.channels),
             "taps": {n: copy.deepcopy(t) for n, t in self.taps.items()},
             "quarantine": copy.deepcopy(self.quarantine_episodes),
+            "episode_metadata": copy.deepcopy(self.episode_metadata),
             "spawn_count": self.spawn_count,
             "prune_count": self.prune_count,
             "budget": copy.deepcopy(self.budget),
@@ -464,6 +550,7 @@ class Holon:
         self.channels = snap["channels"]  # type: ignore[assignment]
         self.taps = snap["taps"]  # type: ignore[assignment]
         self.quarantine_episodes = snap["quarantine"]  # type: ignore[assignment]
+        self.episode_metadata = snap["episode_metadata"]  # type: ignore[assignment]
         self.spawn_count = int(snap["spawn_count"])  # type: ignore[arg-type]
         self.prune_count = int(snap["prune_count"])  # type: ignore[arg-type]
         self.budget = snap["budget"]  # type: ignore[assignment]

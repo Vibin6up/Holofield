@@ -3,15 +3,15 @@
 **Brain-inspired modular neural architecture uniting specialized [Helion](https://github.com/Vibin6up/Helion) S² / `SU(2)` / `S^(D-1)` spinor `Holospheres` with orthogonal [Solis](https://github.com/Vibin6up/Solis) memory `Holons` through a shared holographic wave field—enabling natural temporal ordering, zero-forgetting cross-modal binding, and self-paced Wake/NREM/REM consolidation on consumer GPUs.**
 
 > [!TIP]
-> **Project Status: Phase 0 + Phase 1B Unscripted Closed-Loop Learning (`D0 -> D6`) Live (`22/22` Tests Passing) + Mobile WiFi Observatory Online (`v1.4.1`).**
-> All clean-room modules in `holofield/` (`spinor_math`, `frame_readout`, `holosphere`, `wave_bus`, `holon`, `growth`, `neuromodulation`, `verify`, `sleep_controller`, `connectome`, `grounded_language`, `developmental_agent`, `marmoset_world`, and `observatory`) are live and pass **`22/22` deterministic proof & falsification tests** on both CPU (`CUDA_VISIBLE_DEVICES=""`) and RTX 3090 CUDA. By default, `DualMarmosetWorld` now runs **100% unscripted autonomous learning from `D0` babble** (`Yagishita` $\Delta t = 2$ eligibility $\times$ VTA/OXT dopamine RPE, online cerebellar forward predictor, `OpAL*` D1/D2 avoidance, closed-form `EFE`, and 1-step `RSA`), validated against `yoked` and `mute` controls (`test_22`).
+> **Project Status: Phase 0 + Phase 1B Unscripted Learning (`D0 -> D6`) + Phase 1C Temporal Seating & `EvidenceLedger` Live (`29/29` Tests Passing) + Mobile WiFi Observatory Online (`v1.4.2`).**
+> All clean-room modules in `holofield/` (`spinor_math`, `frame_readout`, `holosphere`, `wave_bus`, `holon`, `evidence_ledger`, `growth`, `neuromodulation`, `verify`, `sleep_controller`, `connectome`, `grounded_language`, `developmental_agent`, `marmoset_world`, and `observatory`) are live and pass **`29/29` deterministic proof & falsification tests** on CPU (`CUDA_VISIBLE_DEVICES=""`) and RTX 3090 CUDA. Phase 1C adds bounded differentiable dynamic timescale stretching (`Gao 2020`), executive event-boundary-gated `Holon` episodic writes (`Baldassano 2017`) with surgical `revise_belief()` (`CLS 1995`), and an immutable `0o600` SHA-256 `EvidenceLedger` verified by a matched-budget benchmark (`benchmarks/bench_temporal_seating.py`).
 
 ---
 
 ## Watch Both Marmoset Brains Live (Observatory Quickstart)
 
 ```bash
-# 1. Run all 22 proof & falsification gates (CPU-only or CUDA)
+# 1. Run all 29 proof & falsification gates (Phase 0 + 1B + 1C temporal seating)
 python3 -m unittest discover -s tests -v
 
 # 2. Live multi-pane Terminal TUI (Rich): firing ganglia, myelin bars, 2D room & dialogue
@@ -26,6 +26,9 @@ python3 -m holofield.observatory --snapshot observatory.png --steps 48 --jsonl r
 
 # 5. Quick Layer 0-2 & NNT parity benchmark (CPU + RTX 3090 CUDA)
 PYTHONPATH=. python3 benchmarks/bench_mammalian_layers_and_nnt.py --quick
+
+# 6. Matched-budget Phase 1C Temporal Seating & Belief-Revision benchmark
+PYTHONPATH=. python3 benchmarks/bench_temporal_seating.py --quick
 ```
 
 **Verified Quick Benchmark (`RTX 3090` + CPU, December 27, 2026):**
@@ -138,7 +141,7 @@ All future `Holofield` code is committed to be **100% clean-room original Python
 - **Geometric / Spinor Dynamics:** Lohe (2009), Miyato et al. (`AKOrN`, ICLR 2025, `arXiv:2410.13821`), Pasqualetti & Guo (`arXiv:2606.12059`), Yu (`DIWD`, `arXiv:2612.40287`), Boyer et al. (`D-LinOSS`, `arXiv:2505.12171`), Ruhe et al. (`CGENN`, NeurIPS 2023), Sheng et al. (`eSpinor`, `arXiv:2610.29111`), Villar et al. (NeurIPS 2021), Puny et al. (ICLR 2022).
 - **Looped & Multi-Cell Reasoning:** Hamdi & Sasano (`NNT`, `alphaxiv.org/abs/2612.nnt`), Zhu et al. (`arXiv:2612.25599`), Li et al. (`InfiLoop`, `arXiv:2610.11570`), Liang et al. (`arXiv:2609.33144`), Movahedi et al. (`FPRM`, `arXiv:2606.18206`).
 - **Systems Neuroscience & Holographic VSA:** Cisek (*Atten. Percept. Psychophys.* 2019), Reimann, Hess, Markram, et al. (*Front. Comput. Neurosci.* 2017), Gardner, Moser, et al. (*Nature* 2022), Aflalo & Graziano (*J. Exp. Psychol. Hum. Percept. Perform.* 2008), Ambinder et al. (*Psychon. Bull. Rev.* 2009), Takahashi, Fenk, & Ghazanfar (*Curr. Biol.* 2013; *Science* 2015), Eliades & Wang (*Nature* 2008), Omer et al. (*Science* 2018), Lazaridou et al. (ICLR 2017), Lee et al. (EMNLP 2019), Miller, Brincat, & Roy (*J. Neurosci.* 2026), Kozachkov et al. (*PNAS* 2023), Keller et al. (ICLR 2024), Schneider & Vinck (*Neuron* 2021), Colgin et al. (*Nature* 2009), Halassa & Kastner (*Nat. Neurosci.* 2017), Latchoumane et al. (*Neuron* 2017), Tononi & Cirelli (*Neuron* 2014), Poe (*J. Neurosci.* 2017), Plate (1995), Frady et al. (2020), Yeung et al. (`GHRR`, `arXiv:2405.09689`), Kymn et al. (`RNS-FHRR`, `arXiv:2406.18808`).
-- **Continual Learning, Alignment & Verification:** Cheng et al. (*Plato's Key*, `arXiv:2612.33762`), Fang et al. (`AlphaEdit`, `arXiv:2410.02355`), Suresh & Hariharan (`arXiv:2606.26783`), Sugawara & Okada (`FedAlphaEdit`, `arXiv:2610.11033`), Behrouz et al. (`Titans`/`ATLAS`/`Nested Learning`/`Sleep`, `arXiv:2606.03979`), Dey et al. (`SHARP`, `arXiv:2606.00732`), `@tomdcore` (`Toolbloxindex/OpenStriker`, MIT), and Jordan / Anthropic (*Tools for a Golden Library*, Dec 2026).
+- **Continual Learning, Temporal Seating, Alignment & Verification:** Murray et al. (*Nat. Neurosci.* 2014), Hasson et al. (*J. Neurosci.* 2008), Gao et al. (*eLife* 2020), Baldassano et al. (*Neuron* 2017), McClelland, McNaughton, & O'Reilly (*Psychol. Rev.* 1995), Regan et al. / Sakana AI (*Continuous Memory Machines*, NeurIPS 2026, `arXiv:2610.07907`), Cheng et al. (*Plato's Key*, `arXiv:2612.33762`), Fang et al. (`AlphaEdit`, `arXiv:2410.02355`), Suresh & Hariharan (`arXiv:2606.26783`), Sugawara & Okada (`FedAlphaEdit`, `arXiv:2610.11033`), Behrouz et al. (`Titans`/`ATLAS`/`Nested Learning`/`Sleep`, `arXiv:2606.03979`), Dey et al. (`SHARP`, `arXiv:2606.00732`), `@tomdcore` (`Toolbloxindex/OpenStriker`, MIT), and Jordan / Anthropic (*Tools for a Golden Library*, Dec 2026).
 
 See [`NOTICE`](NOTICE) and [`BLUEPRINT.md`](BLUEPRINT.md) Part II for complete citations and links.
 

@@ -34,11 +34,17 @@ from typing import Dict, List, Literal, Tuple
 import torch
 from torch import Tensor
 
+from holofield.evidence_ledger import EvidenceLedger
 from holofield.holon import Holon
 from holofield.holosphere import Holosphere, HolosphereConfig, ManifoldKind
 from holofield.neuromodulation import HomeostaticDrives, OpALStarGate
 from holofield.sleep_controller import HomeostaticSleepController
-from holofield.wave_bus import HolographicWaveBus, sln_weight
+from holofield.wave_bus import (
+    EventBoundaryStamp,
+    ExecutiveEventBoundaryDetector,
+    HolographicWaveBus,
+    sln_weight,
+)
 
 RoleTier = Literal["subcortical_gate", "periphery", "rich_club_core"]
 
@@ -224,6 +230,11 @@ class MarmosetBrain:
         primary_holon = self.holons.get("LexicalSemanticHolon") or self.holons.get("HippocampalHolon") or sub_h
         self.sleep = HomeostaticSleepController(holon=primary_holon, p_thresh=0.65, n_ganglia=len(self.specs))
 
+        # Temporal seating: executive event-boundary detector & immutable EvidenceLedger (0 B L2 overhead)
+        self.boundary_detector = ExecutiveEventBoundaryDetector(tau_boundary=0.86, delta_drop=0.12)
+        self.evidence_ledger = EvidenceLedger()
+        self.last_boundary_stamp: EventBoundaryStamp | None = None
+
         # Live telemetry trackers for Observatory
         self.last_firing: Dict[str, float] = {s.name: 0.1 for s in self.specs}
         self.last_trn_winners: List[str] = []
@@ -263,6 +274,7 @@ class MarmosetBrain:
         self,
         saliences: Dict[str, float] | None = None,
         velocity: List[float] | None = None,
+        wm_hold: float | None = None,
     ) -> Dict[str, object]:
         """Advance all ganglia, toroidal grid, wave bus, and A1R adenosine coupling by 1 tick."""
         if velocity is not None:
@@ -277,15 +289,20 @@ class MarmosetBrain:
         self.wave_bus.clock.tick()
 
         # Run lightweight single damped update per ganglion modulated by late-Wake A1R adenosine
+        # and optional Gao (2020) task-adaptive timescale stretching on rich_club_core ganglia
         for idx, spec in enumerate(self.specs):
             g = self.ganglia[spec.name]
             j_mult, gamma_mult = self.sleep.astro.a1r_modulation(idx)
             s_val = float(sal.get(spec.name, 0.15))
             if g.cp_state != "PNN_LOCKED":
+                if wm_hold is not None and spec.role_tier == "rich_club_core":
+                    gamma_val: float = float(g.dynamic_gamma(wm_hold, a1r_gamma_mult=gamma_mult).item())
+                else:
+                    gamma_val = g.cfg.gamma * gamma_mult
                 next_s, _ = g.step(
                     state=g.state,
                     anchor=g.last_anchor,
-                    gamma_override=g.cfg.gamma * gamma_mult,
+                    gamma_override=gamma_val,
                     j_scale=j_mult,
                 )
                 g.state.copy_(next_s)
@@ -293,6 +310,16 @@ class MarmosetBrain:
             boost = 0.45 if spec.name in winners else 0.0
             fire = max(0.05, min(1.0, 0.25 + 0.55 * s_val + boost * min(1.0, gains.get(spec.name, 0.5))))
             self.last_firing[spec.name] = fire
+
+        # Baldassano (2017) executive event-boundary monitoring stamped with RNS wave phase
+        exec_name = "granular_pfc_planner" if "granular_pfc_planner" in self.ganglia else "trn_thalamic_gate"
+        exec_g = self.ganglia[exec_name]
+        self.last_boundary_stamp = self.boundary_detector.observe(
+            exec_g.state,
+            self.wave_bus.clock,
+            manifold=exec_g.cfg.manifold,
+            curvature_c=exec_g.cfg.curvature_c,
+        )
 
         # Update drives & adenosine smoothly
         self.drives.sleep_pressure = self.sleep.astro.mean_adenosine
@@ -305,6 +332,7 @@ class MarmosetBrain:
             "winners": winners,
             "active_bytes": self.active_core_bytes,
             "adenosine": self.sleep.astro.mean_adenosine,
+            "event_boundary": bool(self.last_boundary_stamp and self.last_boundary_stamp.is_boundary),
         }
 
     def snapshot_telemetry(self) -> Dict[str, object]:

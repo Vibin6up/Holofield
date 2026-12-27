@@ -14,7 +14,9 @@
 """Holosphere: compact open-spinor microcircuit supporting SU(2), S^2, S^(D-1), and H^3.
 
 Implements:
-  - Explicit open-spinor parameter triple (omega, gamma, lambda_anc).
+  - Explicit open-spinor parameter triple (omega, gamma, lambda_anc) with graded
+    intrinsic timescales (Murray et al., 2014; Hasson et al., 2008) and bounded
+    task-adaptive dynamic timescale stretching gamma(t) (Gao et al., 2020).
   - Zero-SFU SU(2) Cayley-Kuramoto-Lohe update with right U(1) fiber precession.
   - Zero-root O(D) conformal Mobius retraction for D=3 (S^2), D=4 (S^3), D=8 (S^7).
   - Poincare-ball H^3 gyrovector dynamics with rational clamp c||y||^2 <= 0.995.
@@ -69,6 +71,8 @@ class HolosphereConfig:
     fan_in: int = 6
     omega: float = 0.35
     gamma: float = 0.25
+    gamma_min: float = 0.04
+    gamma_max: float = 0.90
     lambda_anc: float = 0.65
     dt: float = 0.1
     curvature_c: float = 1.0
@@ -323,11 +327,31 @@ class Holosphere(nn.Module):
             return anchor_0
         return (1.0 - beta_k) * anchor_0 + beta_k * dynamic_drive
 
+    def dynamic_gamma(
+        self,
+        hold_signal: Tensor | float,
+        a1r_gamma_mult: float = 1.0,
+    ) -> Tensor:
+        """Bounded task-adaptive relaxation rate gamma(t) in [gamma_min, gamma_max] (Gao et al., 2020).
+
+        High hold_signal -> low gamma (longer working-memory persistence).
+        Low/negative hold_signal -> high gamma (rapid reset/flush once goal resolves).
+        Strictly positive gamma_min > 0 preserves anti-Liouville-lock contraction.
+        """
+        h_sig = torch.as_tensor(hold_signal, dtype=self.j_sparse.dtype, device=self.j_sparse.device)
+        gate = torch.sigmoid(h_sig)
+        gamma_task = self.cfg.gamma_min + (self.cfg.gamma_max - self.cfg.gamma_min) * (1.0 - gate)
+        return torch.clamp(
+            gamma_task * float(a1r_gamma_mult),
+            min=self.cfg.gamma_min,
+            max=self.cfg.gamma_max,
+        )
+
     def step(
         self,
         state: Tensor,
         anchor: Tensor,
-        gamma_override: float | None = None,
+        gamma_override: float | Tensor | None = None,
         j_scale: float = 1.0,
         omega_override: float | None = None,
         lambda_anc_override: float | None = None,
@@ -337,7 +361,8 @@ class Holosphere(nn.Module):
     ) -> Tuple[Tensor, Tensor]:
         """Execute one zero-SFU geometric update step. Returns (next_state, energy)."""
         dt = self.cfg.dt
-        gamma = self.cfg.gamma if gamma_override is None else gamma_override
+        gamma: float | Tensor = self.cfg.gamma if gamma_override is None else gamma_override
+        gamma_is_zero = (not isinstance(gamma, Tensor)) and (gamma == 0.0)
         lam = self.cfg.lambda_anc if lambda_anc_override is None else lambda_anc_override
         eff_anc = self._streaming_anchor(anchor, dynamic_drive, beta_k)
         h_rec = self._gather_field(state, j_scale=j_scale)
@@ -387,7 +412,7 @@ class Holosphere(nn.Module):
             skew[..., 0 : 2 * n_pairs : 2] = -s_odd[..., :n_pairs]
             skew[..., 1 : 2 * n_pairs : 2] = s_even[..., :n_pairs]
             # Scale step direction: gamma governs dissipative attraction, omega_val governs unitary rotation
-            if gamma == 0.0:
+            if gamma_is_zero:
                 return mobius_retraction_sd(state, skew, omega_val * dt), energy
             h_eff = gamma * h_tan + omega_val * skew
             return mobius_retraction_sd(state, h_eff, dt), energy

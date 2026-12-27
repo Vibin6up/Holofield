@@ -1,0 +1,313 @@
+# Copyright 2026 Vibin6up
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Immutable append-only SHA-256 hash-chained EvidenceLedger (0o600).
+
+Strictly separates immutable raw observations and belief-revision provenance from
+mutable adaptive Holon weights, complementing Sperber (2010) epistemic vigilance
+and Baldassano et al. (2017) event-boundary-triggered episodic encoding.
+
+Zero bytes added to the active L2 brain footprint. Any single-byte mutation,
+insertion, or deletion on disk breaks SHA-256 chain verification immediately.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Dict, List, Literal, Sequence, Tuple
+
+RecordType = Literal["OBSERVATION", "EVENT_BOUNDARY", "BELIEF_REVISION", "FORGET"]
+
+GENESIS_HASH = "0" * 64
+
+
+@dataclass(frozen=True)
+class EvidenceRecord:
+    """Single immutable hash-chained record in the EvidenceLedger."""
+
+    entry_id: int
+    step: int
+    record_type: RecordType
+    source_tag: str
+    event_boundary_id: int | None
+    rns_residue: Tuple[int, ...]
+    wave_phase: str
+    payload: Dict[str, object]
+    revises_entry_id: int | None
+    triggered_by_entry_id: int | None
+    prev_hash: str
+    entry_hash: str
+
+    def to_dict(self) -> Dict[str, object]:
+        d = asdict(self)
+        d["rns_residue"] = list(self.rns_residue)
+        return d
+
+
+def _compute_record_hash(fields_without_hash: Dict[str, object]) -> str:
+    canonical = json.dumps(fields_without_hash, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _verify_record_sequence(raw_records: Sequence[Dict[str, object]]) -> Tuple[bool, str]:
+    prev = GENESIS_HASH
+    for expected_id, raw in enumerate(raw_records):
+        if raw.get("entry_id") != expected_id:
+            return False, f"entry_id gap or reorder at index {expected_id}: got {raw.get('entry_id')}"
+        if raw.get("prev_hash") != prev:
+            return False, f"prev_hash mismatch at entry_id={expected_id}"
+        stored_hash = raw.get("entry_hash")
+        if not isinstance(stored_hash, str):
+            return False, f"missing entry_hash at entry_id={expected_id}"
+        body = {k: v for k, v in raw.items() if k != "entry_hash"}
+        recomputed = _compute_record_hash(body)
+        if stored_hash != recomputed:
+            return False, f"SHA-256 tamper detected at entry_id={expected_id}"
+        prev = stored_hash
+    return True, "OK"
+
+
+class EvidenceLedger:
+    """Append-only SHA-256 hash-chained evidence log (in-memory or 0o600 JSONL)."""
+
+    def __init__(self, path: str | Path | None = None) -> None:
+        self.path: Path | None = Path(path) if path is not None else None
+        self._records: List[EvidenceRecord] = []
+        if self.path is not None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            if self.path.exists():
+                ok, msg = self.verify_file(self.path)
+                if not ok:
+                    raise ValueError(f"Existing EvidenceLedger failed verification: {msg}")
+                with open(self.path, "r", encoding="utf-8") as fh:
+                    for line in fh:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        raw = json.loads(line)
+                        self._records.append(self._from_dict(raw))
+                os.chmod(self.path, 0o600)
+            else:
+                fd = os.open(str(self.path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                os.close(fd)
+                os.chmod(self.path, 0o600)
+
+    @staticmethod
+    def _from_dict(raw: Dict[str, object]) -> EvidenceRecord:
+        return EvidenceRecord(
+            entry_id=int(raw["entry_id"]),  # type: ignore[arg-type]
+            step=int(raw["step"]),  # type: ignore[arg-type]
+            record_type=str(raw["record_type"]),  # type: ignore[arg-type]
+            source_tag=str(raw["source_tag"]),
+            event_boundary_id=(
+                int(raw["event_boundary_id"]) if raw.get("event_boundary_id") is not None else None
+            ),  # type: ignore[arg-type]
+            rns_residue=tuple(int(x) for x in raw.get("rns_residue", ())),  # type: ignore[union-attr]
+            wave_phase=str(raw.get("wave_phase", "ENCODE")),
+            payload=dict(raw.get("payload", {})),  # type: ignore[arg-type]
+            revises_entry_id=(
+                int(raw["revises_entry_id"]) if raw.get("revises_entry_id") is not None else None
+            ),  # type: ignore[arg-type]
+            triggered_by_entry_id=(
+                int(raw["triggered_by_entry_id"]) if raw.get("triggered_by_entry_id") is not None else None
+            ),  # type: ignore[arg-type]
+            prev_hash=str(raw["prev_hash"]),
+            entry_hash=str(raw["entry_hash"]),
+        )
+
+    def __len__(self) -> int:
+        return len(self._records)
+
+    @property
+    def records(self) -> Tuple[EvidenceRecord, ...]:
+        return tuple(self._records)
+
+    def _append(
+        self,
+        step: int,
+        record_type: RecordType,
+        source_tag: str,
+        event_boundary_id: int | None,
+        rns_residue: Sequence[int],
+        wave_phase: str,
+        payload: Dict[str, object],
+        revises_entry_id: int | None = None,
+        triggered_by_entry_id: int | None = None,
+    ) -> EvidenceRecord:
+        entry_id = len(self._records)
+        prev_hash = self._records[-1].entry_hash if self._records else GENESIS_HASH
+        body: Dict[str, object] = {
+            "entry_id": entry_id,
+            "step": int(step),
+            "record_type": record_type,
+            "source_tag": str(source_tag),
+            "event_boundary_id": int(event_boundary_id) if event_boundary_id is not None else None,
+            "rns_residue": [int(x) for x in rns_residue],
+            "wave_phase": str(wave_phase),
+            "payload": payload,
+            "revises_entry_id": int(revises_entry_id) if revises_entry_id is not None else None,
+            "triggered_by_entry_id": int(triggered_by_entry_id) if triggered_by_entry_id is not None else None,
+            "prev_hash": prev_hash,
+        }
+        entry_hash = _compute_record_hash(body)
+        rec = EvidenceRecord(
+            entry_id=entry_id,
+            step=int(step),
+            record_type=record_type,
+            source_tag=str(source_tag),
+            event_boundary_id=int(event_boundary_id) if event_boundary_id is not None else None,
+            rns_residue=tuple(int(x) for x in rns_residue),
+            wave_phase=str(wave_phase),
+            payload=dict(payload),
+            revises_entry_id=int(revises_entry_id) if revises_entry_id is not None else None,
+            triggered_by_entry_id=int(triggered_by_entry_id) if triggered_by_entry_id is not None else None,
+            prev_hash=prev_hash,
+            entry_hash=entry_hash,
+        )
+        if self.path is not None:
+            line = json.dumps(rec.to_dict(), sort_keys=True, separators=(",", ":")) + "\n"
+            fd = os.open(str(self.path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            try:
+                os.write(fd, line.encode("utf-8"))
+            finally:
+                os.close(fd)
+            os.chmod(self.path, 0o600)
+        self._records.append(rec)
+        return rec
+
+    def append_observation(
+        self,
+        step: int,
+        payload: Dict[str, object],
+        source_tag: str = "SELF_PERCEPT",
+        event_boundary_id: int | None = None,
+        rns_residue: Sequence[int] = (),
+        wave_phase: str = "ENCODE",
+    ) -> EvidenceRecord:
+        return self._append(
+            step=step,
+            record_type="OBSERVATION",
+            source_tag=source_tag,
+            event_boundary_id=event_boundary_id,
+            rns_residue=rns_residue,
+            wave_phase=wave_phase,
+            payload=payload,
+        )
+
+    def append_event_boundary(
+        self,
+        step: int,
+        boundary_id: int,
+        similarity: float,
+        rns_residue: Sequence[int] = (),
+        wave_phase: str = "ENCODE",
+        summary: Dict[str, object] | None = None,
+    ) -> EvidenceRecord:
+        body: Dict[str, object] = {"similarity": round(float(similarity), 6)}
+        if summary:
+            body.update(summary)
+        return self._append(
+            step=step,
+            record_type="EVENT_BOUNDARY",
+            source_tag="EXECUTIVE_MONITOR",
+            event_boundary_id=boundary_id,
+            rns_residue=rns_residue,
+            wave_phase=wave_phase,
+            payload=body,
+        )
+
+    def append_belief_revision(
+        self,
+        step: int,
+        holon_name: str,
+        tap_name: str,
+        revises_entry_id: int | None,
+        triggered_by_entry_id: int,
+        action: Literal["REVISE", "FORGET"] = "REVISE",
+        event_boundary_id: int | None = None,
+        rns_residue: Sequence[int] = (),
+        wave_phase: str = "ENCODE",
+        detail: Dict[str, object] | None = None,
+    ) -> EvidenceRecord:
+        rec_type: RecordType = "FORGET" if action == "FORGET" else "BELIEF_REVISION"
+        body: Dict[str, object] = {
+            "holon": holon_name,
+            "tap": tap_name,
+            "action": action,
+        }
+        if detail:
+            body.update(detail)
+        return self._append(
+            step=step,
+            record_type=rec_type,
+            source_tag="HOLON_GOVERNOR",
+            event_boundary_id=event_boundary_id,
+            rns_residue=rns_residue,
+            wave_phase=wave_phase,
+            payload=body,
+            revises_entry_id=revises_entry_id,
+            triggered_by_entry_id=triggered_by_entry_id,
+        )
+
+    def get_record(self, entry_id: int) -> EvidenceRecord:
+        if entry_id < 0 or entry_id >= len(self._records):
+            raise IndexError(f"entry_id {entry_id} out of range (len={len(self._records)})")
+        return self._records[entry_id]
+
+    def verify_chain(self) -> Tuple[bool, str]:
+        return _verify_record_sequence([r.to_dict() for r in self._records])
+
+    @classmethod
+    def verify_file(cls, path: str | Path) -> Tuple[bool, str]:
+        p = Path(path)
+        if not p.exists():
+            return False, f"file does not exist: {p}"
+        raw_records: List[Dict[str, object]] = []
+        try:
+            with open(p, "r", encoding="utf-8") as fh:
+                for lineno, line in enumerate(fh, start=1):
+                    s = line.strip()
+                    if not s:
+                        continue
+                    obj = json.loads(s)
+                    if not isinstance(obj, dict):
+                        return False, f"invalid JSON object at line {lineno}"
+                    raw_records.append(obj)
+        except Exception as exc:
+            return False, f"corrupt JSONL: {exc}"
+        return _verify_record_sequence(raw_records)
+
+    def trace_provenance(self, revision_entry_id: int) -> Dict[str, object]:
+        chain_valid, chain_msg = self.verify_chain()
+        rev = self.get_record(revision_entry_id)
+        orig = self.get_record(rev.revises_entry_id) if rev.revises_entry_id is not None else None
+        trig = self.get_record(rev.triggered_by_entry_id) if rev.triggered_by_entry_id is not None else None
+        return {
+            "chain_valid": chain_valid,
+            "chain_msg": chain_msg,
+            "revision": rev,
+            "original_observation": orig,
+            "triggering_observation": trig,
+        }
+
+
+__all__ = [
+    "GENESIS_HASH",
+    "RecordType",
+    "EvidenceRecord",
+    "EvidenceLedger",
+]

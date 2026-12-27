@@ -1,6 +1,7 @@
 # Local pre-review draft notes & reference PDFs (kept intact locally)
 holofield_phase0_build_paper.md
 holofield_phase0_addendum_open_spinor.md
+docs/holofield_phase1_temporal_seating_brief.md
 docs/*.pdf
 
 # Python
