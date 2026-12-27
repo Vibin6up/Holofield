@@ -3,23 +3,23 @@
 **Brain-inspired modular neural architecture uniting specialized [Helion](https://github.com/Vibin6up/Helion) S² / `SU(2)` / `S^(D-1)` spinor `Holospheres` with orthogonal [Solis](https://github.com/Vibin6up/Solis) memory `Holons` through a shared holographic wave field—enabling natural temporal ordering, zero-forgetting cross-modal binding, and self-paced Wake/NREM/REM consolidation on consumer GPUs.**
 
 > [!TIP]
-> **Project Status: Phase 0 + Phase 1B Unscripted Learning (`D0 -> D6`) + Phase 1C Temporal Seating & `EvidenceLedger` Live (`29/29` Tests Passing) + Mobile WiFi Observatory Online (`v1.4.2`).**
-> All clean-room modules in `holofield/` (`spinor_math`, `frame_readout`, `holosphere`, `wave_bus`, `holon`, `evidence_ledger`, `growth`, `neuromodulation`, `verify`, `sleep_controller`, `connectome`, `grounded_language`, `developmental_agent`, `marmoset_world`, and `observatory`) are live and pass **`29/29` deterministic proof & falsification tests** on CPU (`CUDA_VISIBLE_DEVICES=""`) and RTX 3090 CUDA. Phase 1C adds bounded differentiable dynamic timescale stretching (`Gao 2020`), executive event-boundary-gated `Holon` episodic writes (`Baldassano 2017`) with surgical `revise_belief()` (`CLS 1995`), and an immutable `0o600` SHA-256 `EvidenceLedger` verified by a matched-budget benchmark (`benchmarks/bench_temporal_seating.py`).
+> **Project Status: Phase 0 + Phase 1B + Phase 1C + Phase 2A Persistence & Morphogenesis Live (`35/35` Tests Passing) + Mobile WiFi Observatory Online (`v1.5.0`).**
+> All clean-room modules in `holofield/` (`spinor_math`, `frame_readout`, `holosphere`, `wave_bus`, `holon`, `evidence_ledger`, `checkpoint`, `growth`, `neuromodulation`, `verify`, `sleep_controller`, `connectome`, `grounded_language`, `developmental_agent`, `marmoset_world`, and `observatory`) pass **`35/35` deterministic proof & falsification tests** on CPU (`CUDA_VISIBLE_DEVICES=""`) and RTX 3090 CUDA. Phase 2A promotes dynamic `wm_hold`, executive event-boundary belief revision (`MATCH_COLOR <-> INVERT_COLOR`), continuous sleep-cycle `SRigL`/`Tashiro`/`Dual GradMax` morphogenesis, `O(1)` ring buffers, and atomic `0o600` SHA-256 NVMe checkpoints with auto-resume into the live dual-Marmoset world and mobile Observatory.
 
 ---
 
 ## Watch Both Marmoset Brains Live (Observatory Quickstart)
 
 ```bash
-# 1. Run all 29 proof & falsification gates (Phase 0 + 1B + 1C temporal seating)
+# 1. Run all 35 proof & falsification gates (Phase 0 + 1B + 1C + 2A)
 python3 -m unittest discover -s tests -v
 
 # 2. Live multi-pane Terminal TUI (Rich): firing ganglia, myelin bars, 2D room & dialogue
 python3 -m holofield.observatory --tui --steps 60 --delay 0.20
 
-# 3. Interactive Browser Observatory (localhost or mobile-friendly WiFi LAN)
+# 3. Interactive Browser Observatory (localhost or mobile-friendly WiFi LAN with NVMe persistence)
 python3 -m holofield.observatory --web --port 8765
-python3 -m holofield.observatory --web --lan --port 8765   # open http://<YOUR_LAN_IP>:8765/ on phone
+python3 -m holofield.observatory --web --lan --port 8765 --checkpoint-dir .holofield_state/live --rule-flips
 
 # 4. Headless high-resolution PNG snapshot + 0o600 JSONL telemetry
 python3 -m holofield.observatory --snapshot observatory.png --steps 48 --jsonl run.jsonl

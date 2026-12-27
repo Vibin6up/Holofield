@@ -279,6 +279,8 @@ _WEB_HTML = """<!doctype html>
       <button onclick="act('fast50')">Fast +50</button>
       <button onclick="cycleSpeed()" id="btnSpeed">1x</button>
       <button onclick="act('teach')">Teach D6</button>
+      <button onclick="act('flip_rule')">Flip Rule</button>
+      <button onclick="act('save')">Save</button>
       <button onclick="act('reset')">Reset D0</button>
     </div>
   </div>
@@ -476,7 +478,8 @@ async function poll() {
     const lrn = frame.learning || {};
     const modeLbl = (frame.mode || 'autonomous').toUpperCase();
     const gPct = Math.round((lrn.grounded_acc || 0) * 100);
-    document.getElementById('meta').textContent = `LIVE ${modeLbl} · Step ${frame.step} · ${frame.stage} · Grounded ${gPct}% · Barters ${lrn.barters || 0} · Doors ${lrn.doors_opened || 0} · CB-Err ${(lrn.cb_err || 0).toFixed(2)}`;
+    const ruleLbl = lrn.lever_rule || 'MATCH_COLOR';
+    document.getElementById('meta').textContent = `LIVE ${modeLbl} · Step ${frame.step} · ${frame.stage} · ${gPct}% · Doors ${lrn.doors_opened || 0} · Barters ${lrn.barters || 0} · Rule ${ruleLbl} · Rev ${lrn.rule_revisions || 0} · Sleeps ${lrn.sleep_cycles || 0} · Ckpts ${lrn.checkpoints || 0}`;
     document.getElementById('infoA').textContent = `${frame.brain_a.sleep_mode} · DA ${frame.brain_a.da_rpe.toFixed(2)} · ~${Math.round(frame.brain_a.active_bytes/1024)} KiB`;
     document.getElementById('infoB').textContent = `${frame.brain_b.sleep_mode} · DA ${frame.brain_b.da_rpe.toFixed(2)} · ~${Math.round(frame.brain_b.active_bytes/1024)} KiB`;
     document.getElementById('waveInfo').textContent = frame.brain_a.phase;
@@ -510,7 +513,7 @@ async function poll() {
       }).join('');
       if (autoScroll) logEl.scrollTop = logEl.scrollHeight;
     }
-    document.getElementById('stats').innerHTML = [frame.brain_a, frame.brain_b].map(b => {
+    document.getElementById('stats').innerHTML = `<div class="stat-item"><strong>Phase 2A State</strong> · Rule: ${escapeHtml(lrn.lever_rule || 'MATCH_COLOR')} · Revisions: ${lrn.rule_revisions || 0} · Sleeps: ${lrn.sleep_cycles || 0} · Checkpoints: ${lrn.checkpoints || 0}<br/><span style="color:#94a3b8;font-size:11px;">EvidenceLedger SHA-256: ${lrn.ledger_ok === false ? 'ERROR' : 'OK'} (A=${lrn.ledger_a || 0}, B=${lrn.ledger_b || 0}) · CB-Err ${(lrn.cb_err || 0).toFixed(3)}</span></div>` + [frame.brain_a, frame.brain_b].map(b => {
       const hs = Object.entries(b.holons).map(([k,v]) => `${k}: ${v.channels}ch/${v.spawns}sp`).join(' · ');
       const meanM = (b.ganglia.reduce((acc, g) => acc + g.myelin, 0) / b.ganglia.length).toFixed(3);
       return `<div class="stat-item"><strong>${escapeHtml(b.name)}</strong> (${b.sleep_mode}) · rel=${b.partner_reliability} · mean myelin=${meanM}<br/><span style="color:#94a3b8;font-size:11px;">${escapeHtml(hs)}</span></div>`;
@@ -532,9 +535,15 @@ def create_web_server(
     jsonl_path: str | None = None,
     auto_step: bool = True,
     step_interval: float = 0.7,
+    checkpoint_dir: str | Path | None = None,
+    enable_rule_flips: bool = False,
 ):
     """Create a zero-dependency web Observatory HTTP server with private-LAN guard."""
-    world = DualMarmosetWorld(seed=seed)
+    world = DualMarmosetWorld(
+        seed=seed,
+        checkpoint_dir=checkpoint_dir,
+        enable_rule_flips=enable_rule_flips,
+    )
     bus = TelemetryBus(jsonl_path=jsonl_path)
     state_flag = {"paused": False, "interval": float(step_interval)}
     bus.publish(world.step())
@@ -600,6 +609,25 @@ def create_web_server(
             elif "cmd=teach" in self.path:
                 world.teach_d6()
                 bus.publish(world.step())
+            elif "cmd=flip_rule" in self.path:
+                world.flip_lever_rule()
+                bus.publish(world.step())
+            elif "cmd=save" in self.path:
+                world.save_checkpoint()
+                body = json.dumps(
+                    {
+                        "ok": True,
+                        "checkpoints": world.checkpoint_count,
+                        "paused": state_flag["paused"],
+                        "interval": state_flag["interval"],
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             elif "cmd=speed" in self.path:
                 if "val=fast" in self.path:
                     state_flag["interval"] = 0.25
@@ -801,6 +829,8 @@ def main(argv: List[str] | None = None) -> None:
     parser.add_argument("--steps", type=int, default=48, help="Simulation steps for --tui / --snapshot")
     parser.add_argument("--delay", type=float, default=0.20, help="Delay seconds per step in --tui")
     parser.add_argument("--port", type=int, default=8765, help="Port for --web server")
+    parser.add_argument("--checkpoint-dir", type=str, default="", help="Optional 0o600 NVMe checkpoint & EvidenceLedger dir")
+    parser.add_argument("--rule-flips", action="store_true", help="Enable periodic MATCH_COLOR <-> INVERT_COLOR rule reversals")
     parser.add_argument("--jsonl", type=str, default="", help="Optional 0o600 JSONL telemetry output path")
     parser.add_argument("--seed", type=int, default=20261227, help="Base deterministic seed")
     args = parser.parse_args(argv)
@@ -812,12 +842,15 @@ def main(argv: List[str] | None = None) -> None:
         return
     if args.web:
         bind_host = "0.0.0.0" if args.lan else args.host
+        ckpt_dir = args.checkpoint_dir or None
         srv = create_web_server(
             host=bind_host,
             port=args.port,
             seed=args.seed,
             jsonl_path=jsonl,
             step_interval=args.interval,
+            checkpoint_dir=ckpt_dir,
+            enable_rule_flips=args.rule_flips,
         )
         display_ip = detect_lan_ip() if bind_host == "0.0.0.0" else bind_host
         print(f"Holofield Observatory live at http://{display_ip}:{args.port}/ (private LAN/loopback only, Ctrl+C to stop)")
@@ -826,6 +859,8 @@ def main(argv: List[str] | None = None) -> None:
         except KeyboardInterrupt:
             pass
         finally:
+            if ckpt_dir is not None:
+                srv.world.save_checkpoint()  # type: ignore[attr-defined]
             srv.stop_event.set()  # type: ignore[attr-defined]
             srv.server_close()
         return

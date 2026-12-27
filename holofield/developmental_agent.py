@@ -126,6 +126,8 @@ class AgentBeliefState:
     partner_tired_ttl: int = 0
     patrol_idx: int = 0
     known_door_color: str | None = None
+    believed_lever_rule: str = "MATCH_COLOR"
+    last_rule_obs_id: int | None = None
     entities: Dict[str, EntityBelief] = field(default_factory=dict)
 
     @property
@@ -216,6 +218,8 @@ class AutonomousMarmosetAgent:
         self.belief.partner_tired_ttl = 0
         self.belief.patrol_idx = 0
         self.belief.known_door_color = None
+        self.belief.believed_lever_rule = "MATCH_COLOR"
+        self.belief.last_rule_obs_id = None
         self.locked_vocab_words.clear()
         self.danger_nogo.clear()
         self.vocal_attempts = 0
@@ -667,6 +671,155 @@ class AutonomousMarmosetAgent:
         self.last_action = action
         return action
 
+    def target_key_color(self) -> str | None:
+        """Map perceived door color through current believed lever rule."""
+        c = self.belief.known_door_color
+        if c is None:
+            return None
+        if self.belief.believed_lever_rule == "MATCH_COLOR":
+            return c
+        return "red" if c == "blue" else "blue"
+
+    def init_hippocampal_anchors(self) -> None:
+        """Seed untouched ventral_what anchors so 0.0 cross-modal drift stays auditable."""
+        hip = self.brain.holons.get("HippocampalHolon")
+        if hip is None or hip.taps["ventral_what"].protected_keys:
+            return
+        eye = torch.eye(hip.d_k, dtype=torch.float64)
+        hip.write_episode("ventral_what", eye[0], eye[1], source_tag="SELF_PERCEPT", gloss="vw_anchor_0", allow_mitosis=False)
+        hip.write_episode("ventral_what", eye[2], eye[3], source_tag="SELF_PERCEPT", gloss="vw_anchor_1", allow_mitosis=False)
+
+    def _rule_vectors(self) -> Tuple[Tensor, Tensor, Tensor]:
+        hip = self.brain.holons["HippocampalHolon"]
+        eye = torch.eye(hip.d_k, dtype=torch.float64)
+        return eye[8], eye[9], -eye[9]
+
+    def observe_door_unlock(self, step: int, door_color: str, key_color: str) -> int:
+        """Log grounded door-unlock evidence and establish initial HippocampalHolon rule."""
+        pfc = self.brain.ganglia.get("granular_pfc_planner")
+        if pfc is not None and self.brain.boundary_detector.prev_state is None:
+            self.brain.last_boundary_stamp = self.brain.boundary_detector.observe(
+                pfc.state,
+                self.brain.wave_bus.clock,
+                manifold=pfc.cfg.manifold,
+                curvature_c=pfc.cfg.curvature_c,
+            )
+        rec = self.brain.evidence_ledger.append_observation(
+            step=step,
+            payload={"kind": "DOOR_UNLOCK", "door": door_color, "key": key_color, "rule": self.belief.believed_lever_rule},
+            source_tag="SELF_PERCEPT",
+            event_boundary_id=self.brain.last_boundary_stamp.boundary_id if self.brain.last_boundary_stamp else None,
+            rns_residue=self.brain.wave_bus.clock.residue_key,
+            wave_phase=self.brain.last_phase,
+        )
+        hip = self.brain.holons.get("HippocampalHolon")
+        if hip is not None and self.belief.last_rule_obs_id is None:
+            k_rule, v_match, v_invert = self._rule_vectors()
+            v_cur = v_match if self.belief.believed_lever_rule == "MATCH_COLOR" else v_invert
+            hip.write_episode(
+                "dorsal_where",
+                k_rule,
+                v_cur,
+                source_tag="SELF_PERCEPT",
+                gloss=f"rule_{self.belief.believed_lever_rule}",
+                allow_mitosis=False,
+                event_boundary_id=self.brain.last_boundary_stamp.boundary_id if self.brain.last_boundary_stamp else None,
+                wave_phase_stamp=self.brain.wave_bus.clock.residue_key,
+            )
+            self.belief.last_rule_obs_id = rec.entry_id
+        return rec.entry_id
+
+    def observe_key_mismatch(self, step: int, door_color: str, tried_key_color: str) -> Dict[str, object]:
+        """Handle live door/key mismatch: boundary shift + Holon.revise_belief + SHA-256 provenance."""
+        old_rule = self.belief.believed_lever_rule
+        new_rule = "INVERT_COLOR" if old_rule == "MATCH_COLOR" else "MATCH_COLOR"
+        prev_obs_id = self.belief.last_rule_obs_id
+        self.belief.believed_lever_rule = new_rule
+
+        # Drive an executive state shift so Baldassano detector emits a genuine event boundary
+        pfc = self.brain.ganglia.get("granular_pfc_planner")
+        if pfc is not None:
+            shift = torch.zeros_like(pfc.state)
+            if new_rule == "INVERT_COLOR":
+                shift[..., 0], shift[..., 1], shift[..., 2] = -0.55, 0.35, -0.35
+            else:
+                shift[..., 0], shift[..., 1], shift[..., 2] = 0.55, -0.35, 0.35
+            pfc.state.copy_(shift)
+            pfc.last_anchor.copy_(shift)
+            b_stamp = self.brain.boundary_detector.observe(
+                pfc.state,
+                self.brain.wave_bus.clock,
+                manifold=pfc.cfg.manifold,
+                curvature_c=pfc.cfg.curvature_c,
+            )
+            self.brain.last_boundary_stamp = b_stamp
+        else:
+            b_stamp = self.brain.last_boundary_stamp
+
+        b_id = b_stamp.boundary_id if b_stamp is not None else None
+        b_sim = b_stamp.similarity if b_stamp is not None else 0.0
+        residue = self.brain.wave_bus.clock.residue_key
+
+        if b_stamp is not None and b_stamp.is_boundary:
+            self.brain.evidence_ledger.append_event_boundary(
+                step=step,
+                boundary_id=b_stamp.boundary_id,
+                similarity=b_sim,
+                rns_residue=residue,
+                wave_phase=self.brain.last_phase,
+                summary={"tag": "KEY_MISMATCH", "old_rule": old_rule, "new_rule": new_rule},
+            )
+
+        obs_rec = self.brain.evidence_ledger.append_observation(
+            step=step,
+            payload={
+                "kind": "KEY_MISMATCH",
+                "door": door_color,
+                "tried_key": tried_key_color,
+                "old_rule": old_rule,
+                "new_rule": new_rule,
+            },
+            source_tag="SELF_PERCEPT",
+            event_boundary_id=b_id,
+            rns_residue=residue,
+            wave_phase=self.brain.last_phase,
+        )
+
+        hip = self.brain.holons.get("HippocampalHolon")
+        if hip is not None:
+            k_rule, v_match, v_invert = self._rule_vectors()
+            v_new = v_match if new_rule == "MATCH_COLOR" else v_invert
+            hip.revise_belief(
+                "dorsal_where",
+                k_rule,
+                v_new,
+                source_tag="SELF_PERCEPT",
+                gloss=f"rule_{new_rule}",
+                event_boundary_id=b_id,
+                wave_phase_stamp=residue,
+            )
+
+        rev_rec = self.brain.evidence_ledger.append_belief_revision(
+            step=step,
+            holon_name="HippocampalHolon",
+            tap_name="dorsal_where",
+            revises_entry_id=prev_obs_id,
+            triggered_by_entry_id=obs_rec.entry_id,
+            action="REVISE",
+            event_boundary_id=b_id,
+            rns_residue=residue,
+            wave_phase=self.brain.last_phase,
+            detail={"old_rule": old_rule, "new_rule": new_rule},
+        )
+        self.belief.last_rule_obs_id = obs_rec.entry_id
+        return {
+            "old_rule": old_rule,
+            "new_rule": new_rule,
+            "revision_entry_id": rev_rec.entry_id,
+            "boundary_id": b_id,
+            "boundary_fired": bool(b_stamp and b_stamp.is_boundary),
+        }
+
     def select_action(
         self,
         room_w: int,
@@ -729,10 +882,11 @@ class AutonomousMarmosetAgent:
 
         # 5. Locked-door inspection & key-unlock priority
         if raw_goal is None and door_locked:
-            if self.belief.known_door_color is None:
+            target_col = self.target_key_color()
+            if target_col is None:
                 raw_goal = (door_cx, 1.35 if ay < 2.0 else 2.65)
             else:
-                k_name = f"{self.belief.known_door_color}_key"
+                k_name = f"{target_col}_key"
                 if k_name in self.belief.entities and not _across_wall(self.belief.entities[k_name].pos[1]):
                     k_pos = self.belief.entities[k_name].pos
                     if math.hypot(k_pos[0] - ax, k_pos[1] - ay) < 1.25:

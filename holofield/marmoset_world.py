@@ -25,15 +25,20 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Dict, List, Literal, Sequence, Tuple
 
+import torch
+
 from holofield import SplitStreamRNG
+from holofield.checkpoint import load_world_checkpoint, save_world_checkpoint
 from holofield.connectome import MarmosetBrain
 from holofield.developmental_agent import (
     ACTION_DELTAS,
     STAGE_ORDER,
     AutonomousMarmosetAgent,
 )
+from holofield.evidence_ledger import EvidenceLedger
 from holofield.grounded_language import (
     GroundedGHRRCodec,
     HumanTranscriptJudge,
@@ -43,8 +48,8 @@ from holofield.grounded_language import (
     deictic_holonomy_swap,
     rsa_select_utterance,
 )
-from holofield.growth import CriticalPeriodController, birth_dual_gradmax_spinor
-from holofield.neuromodulation import compute_vta_rpe
+from holofield.growth import CriticalPeriodController, birth_dual_gradmax_spinor, srigl_rem_triage
+from holofield.neuromodulation import compute_vta_rpe, tashiro_rem_survival
 
 WorldMode = Literal["autonomous", "scripted"]
 ControlMode = Literal["contingent", "yoked", "mute"]
@@ -70,6 +75,8 @@ class DualMarmosetWorld:
         mode: WorldMode = "autonomous",
         control_mode: ControlMode = "contingent",
         stage: str | None = None,
+        checkpoint_dir: str | Path | None = None,
+        enable_rule_flips: bool = False,
     ) -> None:
         self.width = width
         self.height = height
@@ -124,6 +131,76 @@ class DualMarmosetWorld:
         self.barter_count: int = 0
         self.doors_opened: int = 0
         self._ticks_open: int = 0
+        self.lever_rule: Literal["MATCH_COLOR", "INVERT_COLOR"] = "MATCH_COLOR"
+        self.enable_rule_flips: bool = bool(enable_rule_flips)
+        self.rule_revisions: int = 0
+        self.sleep_cycles: int = 0
+        self.checkpoint_count: int = 0
+        self._last_revision_entry_a: int | None = None
+        self._last_revision_entry_b: int | None = None
+        self.checkpoint_dir: Path | None = Path(checkpoint_dir) if checkpoint_dir is not None else None
+
+        self.agent_a.init_hippocampal_anchors()
+        self.agent_b.init_hippocampal_anchors()
+
+        if self.checkpoint_dir is not None:
+            self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+            self.brain_a.evidence_ledger = EvidenceLedger(path=self.checkpoint_dir / "evidence_a.jsonl")
+            self.brain_b.evidence_ledger = EvidenceLedger(path=self.checkpoint_dir / "evidence_b.jsonl")
+            ckpt_file = self.checkpoint_dir / "checkpoint.json"
+            if ckpt_file.exists():
+                load_world_checkpoint(self, ckpt_file)
+
+    @property
+    def effective_required_key_color(self) -> str:
+        if self.lever_rule == "MATCH_COLOR":
+            return self.required_key_color
+        return "red" if self.required_key_color == "blue" else "blue"
+
+    def flip_lever_rule(self) -> str:
+        """Toggle the world's door-key puzzle rule (MATCH_COLOR <-> INVERT_COLOR)."""
+        self.lever_rule = "INVERT_COLOR" if self.lever_rule == "MATCH_COLOR" else "MATCH_COLOR"
+        self.milestones.append({"step": self.step_num, "text": f"RULE FLIPPED -> {self.lever_rule}"})
+        if len(self.milestones) > 100:
+            self.milestones = self.milestones[-100:]
+        return self.lever_rule
+
+    def save_checkpoint(self) -> Path | None:
+        """Atomically persist a 0o600 SHA-256 checkpoint when checkpoint_dir is configured."""
+        if self.checkpoint_dir is None:
+            return None
+        self.checkpoint_count += 1
+        ckpt_path = self.checkpoint_dir / "checkpoint.json"
+        save_world_checkpoint(self, ckpt_path)
+        return ckpt_path
+
+    def _run_sleep_consolidation(self, agent: AutonomousMarmosetAgent, brain: MarmosetBrain) -> None:
+        """NREM-SHY clearance + Shadow-REM SRigL/Tashiro/Dual-GradMax + auto-checkpoint."""
+        self.sleep_cycles += 1
+        brain.sleep.mode = "NREM"
+        brain.sleep.astro.clear_nrem(dt_nrem=2.2, rho_compacted=0.45)
+        for g_name in ("granular_pfc_planner", "vocal_text_production"):
+            g = brain.ganglia.get(g_name)
+            if g is None or g.cp_state == "PNN_LOCKED":
+                continue
+            with torch.no_grad():
+                g.nmda_survival.add_(g.active_mask * 0.15)
+            imm_mask = g.slot_state == 1
+            if bool(imm_mask.any().item()):
+                tashiro_rem_survival(g.nmda_survival, imm_mask, theta_surv=0.35, eps_idle=0.05)
+            srigl_rem_triage(g, n_rewire=1)
+            if agent.last_cb_err_norm > 0.25 and bool((g.slot_state == 0).any().item()):
+                birth_dual_gradmax_spinor(g)
+        brain.evidence_ledger.append_observation(
+            step=self.step_num,
+            payload={"kind": "NREM_SLEEP_CONSOLIDATION", "sleep_cycle": self.sleep_cycles},
+            source_tag="SLEEP_CONTROLLER",
+            event_boundary_id=brain.last_boundary_stamp.boundary_id if brain.last_boundary_stamp else None,
+            rns_residue=brain.wave_bus.clock.residue_key,
+            wave_phase=brain.last_phase,
+        )
+        if self.checkpoint_dir is not None:
+            self.save_checkpoint()
 
     def _build_objects(self) -> List[WorldObject]:
         return [
@@ -148,11 +225,15 @@ class DualMarmosetWorld:
         has_north = (self.brain_a.position[1] < 2.0) or (self.brain_b.position[1] < 2.0)
         has_south = (self.brain_a.position[1] >= 2.0) or (self.brain_b.position[1] >= 2.0)
         if has_north and not has_south:
-            self.required_key_color = n_key_color
+            target_eff = n_key_color
         elif has_south and not has_north:
-            self.required_key_color = s_key_color
+            target_eff = s_key_color
         else:
-            self.required_key_color = "red" if self.required_key_color == "blue" else "blue"
+            target_eff = "red" if self.effective_required_key_color == "blue" else "blue"
+        if self.lever_rule == "MATCH_COLOR":
+            self.required_key_color = target_eff
+        else:
+            self.required_key_color = "red" if target_eff == "blue" else "blue"
         self.objects = [
             WorldObject("food", "red", n_pick[0], "food"),
             WorldObject("drink", "blue", s_pick[0], "drink"),
@@ -398,12 +479,10 @@ class DualMarmosetWorld:
         va = list(ACTION_DELTAS[act_a])
         vb = list(ACTION_DELTAS[act_b])
         if act_a == 7:
-            self.brain_a.sleep.mode = "NREM"
-            self.brain_a.sleep.astro.clear_nrem(dt_nrem=2.2, rho_compacted=0.45)
+            self._run_sleep_consolidation(self.agent_a, self.brain_a)
             event = "SLEEP_NREM_A"
         if act_b == 7:
-            self.brain_b.sleep.mode = "NREM"
-            self.brain_b.sleep.astro.clear_nrem(dt_nrem=2.2, rho_compacted=0.45)
+            self._run_sleep_consolidation(self.agent_b, self.brain_b)
             event = "SLEEP_NREM_B"
 
         # Execute movement + pick-up / barter / press / danger physics
@@ -429,16 +508,30 @@ class DualMarmosetWorld:
                         br.drives.thirst = max(0.08, br.drives.thirst - 0.55)
                     if ag.belief.held_item is None:
                         ag.belief.held_item = "drink"
-                elif o.kind == "key" and dist < 1.25 and door.locked and (act == 5 or o.color == ag.belief.known_door_color):
-                    if o.color == self.required_key_color:
+                elif o.kind == "key" and dist < 1.25 and door.locked and (act == 5 or o.color == ag.target_key_color()):
+                    if o.color == self.effective_required_key_color:
                         door.locked = False
                         self._ticks_open = 0
                         self.doors_opened += 1
                         event = "DOOR_UNLOCKED_COOP"
+                        ag.observe_door_unlock(t, door.color, o.color)
                         if ag is self.agent_a:
                             da_a += 0.90
                         else:
                             da_b += 0.90
+                        if self.enable_rule_flips and self.doors_opened > 0 and self.doors_opened % 4 == 0:
+                            self.flip_lever_rule()
+                    else:
+                        rev = ag.observe_key_mismatch(t, door.color, o.color)
+                        self.rule_revisions += 1
+                        if ag is self.agent_a:
+                            self._last_revision_entry_a = int(rev["revision_entry_id"])  # type: ignore[arg-type]
+                            da_a -= 0.35
+                        else:
+                            self._last_revision_entry_b = int(rev["revision_entry_id"])  # type: ignore[arg-type]
+                            da_b -= 0.35
+                        event = "BELIEF_REVISION_RULE"
+                        self.milestones.append({"step": t, "text": f"{br.name} REVISED RULE -> {rev['new_rule']}"})
                 elif o.kind == "danger" and dist < 0.85:
                     br.opal.update(3, -0.85, 1.0)
                     ag.danger_nogo[o.pos] = 1.5
@@ -511,14 +604,23 @@ class DualMarmosetWorld:
             "granular_pfc_planner": 0.78 if self.stage in ("D4", "D5", "D6") else 0.45,
             "social_other_tracker": 0.80 if (text_a or text_b) else 0.30,
         }
-        self.brain_a.step_brain(saliences=sal_a, velocity=va)
-        self.brain_b.step_brain(saliences=sal_b, velocity=vb)
+        wm_hold_a: float | None = (
+            -3.5 if event == "DOOR_UNLOCKED_COOP"
+            else (3.5 if (door.locked and self.agent_a.belief.known_door_color is not None) else None)
+        )
+        wm_hold_b: float | None = (
+            -3.5 if event == "DOOR_UNLOCKED_COOP"
+            else (3.5 if (door.locked and self.agent_b.belief.known_door_color is not None) else None)
+        )
+        self.brain_a.step_brain(saliences=sal_a, velocity=va, wm_hold=wm_hold_a)
+        self.brain_b.step_brain(saliences=sal_b, velocity=vb, wm_hold=wm_hold_b)
         self.brain_a.last_da_rpe = da_a
         self.brain_b.last_da_rpe = da_b
 
         grounded_acc = (sum(self._stage_hits[-16:]) / len(self._stage_hits[-16:])) if self._stage_hits else (
             float(self._total_hits) / float(max(1, self._total_attempts))
         )
+        ledger_ok = self.brain_a.evidence_ledger.verify_chain()[0] and self.brain_b.evidence_ledger.verify_chain()[0]
         frame = {
             "step": self.step_num,
             "stage": self.stage,
@@ -532,6 +634,13 @@ class DualMarmosetWorld:
                 "barters": self.barter_count,
                 "doors_opened": self.doors_opened,
                 "cb_err": round(0.5 * (self.agent_a.last_cb_err_norm + self.agent_b.last_cb_err_norm), 3),
+                "lever_rule": self.lever_rule,
+                "rule_revisions": self.rule_revisions,
+                "sleep_cycles": self.sleep_cycles,
+                "checkpoints": self.checkpoint_count,
+                "ledger_a": len(self.brain_a.evidence_ledger),
+                "ledger_b": len(self.brain_b.evidence_ledger),
+                "ledger_ok": ledger_ok,
             },
             "milestones": list(self.milestones[-6:]),
             "room": {
@@ -549,6 +658,13 @@ class DualMarmosetWorld:
             "overlap_count": self.channel.turn_ctrl.overlap_count,
         }
         self.history.append(frame)
+        # O(1) overnight-safe ring buffers
+        if len(self.history) > 512:
+            self.history = self.history[-512:]
+        if len(self.dialogue_log) > 1000:
+            self.dialogue_log = self.dialogue_log[-1000:]
+        if len(self.milestones) > 100:
+            self.milestones = self.milestones[-100:]
         return frame
 
     def step(self) -> Dict[str, object]:
