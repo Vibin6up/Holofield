@@ -63,19 +63,39 @@ def is_private_client(ip_str: str) -> bool:
 
 
 class TelemetryBus:
-    """Thread-safe ring buffer + optional 0o600 JSONL writer."""
+    """Thread-safe ring buffer + optional persistent 0o600 JSONL writer."""
 
-    def __init__(self, jsonl_path: str | Path | None = None, max_history: int = 200) -> None:
+    def __init__(self, jsonl_path: str | Path | None = None, max_history: int = 32) -> None:
         self.jsonl_path = Path(jsonl_path) if jsonl_path is not None else None
         self.max_history = max_history
         self._lock = threading.Lock()
         self._latest: Dict[str, object] = {}
         self._ring: List[Dict[str, object]] = []
+        self._append_fd: int | None = None
         if self.jsonl_path is not None:
             self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
             fd = os.open(str(self.jsonl_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             os.close(fd)
             os.chmod(str(self.jsonl_path), 0o600)
+            self._append_fd = os.open(str(self.jsonl_path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._append_fd is not None:
+                try:
+                    os.close(self._append_fd)
+                except OSError:
+                    pass
+                self._append_fd = None
+
+    def __del__(self) -> None:
+        fd = getattr(self, "_append_fd", None)
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            self._append_fd = None
 
     def publish(self, frame: Dict[str, object]) -> None:
         with self._lock:
@@ -85,11 +105,9 @@ class TelemetryBus:
                 self._ring = self._ring[-self.max_history :]
             if self.jsonl_path is not None:
                 line = (json.dumps(frame) + "\n").encode("utf-8")
-                fd = os.open(str(self.jsonl_path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-                try:
-                    os.write(fd, line)
-                finally:
-                    os.close(fd)
+                if self._append_fd is None:
+                    self._append_fd = os.open(str(self.jsonl_path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+                os.write(self._append_fd, line)
 
     def latest(self) -> Dict[str, object]:
         with self._lock:

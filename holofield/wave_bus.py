@@ -167,16 +167,19 @@ def resonator_factorize(
 ) -> Tuple[int, int, float]:
     """Iterative PGO-seeded Resonator factorization of composite ~= A[i] * B[j].
 
+    Includes annealed tangent jitter + top-k cleanup on stagnation.
     codebook_a: (N_a, B, 4), codebook_b: (N_b, B, 4).
     Returns (best_i, best_j, reconstruction_cosine).
     """
-    # Initialize estimates as normalized superposition of codebooks
     a_est = codebook_a.mean(dim=0)
     a_est = a_est / a_est.norm(dim=-1, keepdim=True).clamp_min(1e-12)
     b_est = codebook_b.mean(dim=0)
     b_est = b_est / b_est.norm(dim=-1, keepdim=True).clamp_min(1e-12)
 
-    for _ in range(max_iters):
+    prev_pair = (-1, -1)
+    stall_count = 0
+    gen = torch.Generator(device="cpu").manual_seed(1337)
+    for it in range(max_iters):
         # Unbind b_est on the right: composite * b_est* ~= a
         a_raw = quat_mul(composite, quat_conj(b_est))
         sim_a = (a_raw.unsqueeze(0) * codebook_a).sum(dim=(-2, -1)) / float(codebook_a.shape[1])
@@ -190,6 +193,25 @@ def resonator_factorize(
         wb = torch.softmax(beta * sim_b, dim=-1)
         b_est = (wb.view(-1, 1, 1) * codebook_b).sum(dim=0)
         b_est = b_est / b_est.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+
+        cur_pair = (int(sim_a.argmax().item()), int(sim_b.argmax().item()))
+        if cur_pair == prev_pair and it + 1 < max_iters:
+            stall_count += 1
+            recon_chk = ghrr_bind(codebook_a[cur_pair[0]], codebook_b[cur_pair[1]])
+            if float(ghrr_similarity(recon_chk, composite).item()) < 0.75:
+                temp_jitter = 0.25 * (0.65 ** stall_count)
+                noise_a = torch.randn(a_est.shape, generator=gen, dtype=a_est.dtype).to(a_est.device)
+                noise_a = noise_a - (noise_a * a_est).sum(dim=-1, keepdim=True) * a_est
+                a_est = a_est + temp_jitter * noise_a
+                a_est = a_est / a_est.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+                # Top-k cleanup bias toward next plausible pair
+                k_top = min(3, codebook_b.shape[0])
+                top_b = torch.topk(sim_b, k=k_top).indices
+                b_est = codebook_b[top_b].mean(dim=0)
+                b_est = b_est / b_est.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        else:
+            stall_count = 0
+        prev_pair = cur_pair
 
     best_i = int(sim_a.argmax().item())
     best_j = int(sim_b.argmax().item())
@@ -289,7 +311,7 @@ class HolographicWaveBus(nn.Module):
         beta = haar_temperature(d_h=max(4, self.n_blocks), sphere_dim=4, haar_calibrate=self.haar_calibrate) * 8.0
         exp_v = torch.exp((beta * vals).clamp(max=20.0))
         z_mean = float(self.z_astro.mean().item())
-        z_new = (1.0 - self.eta_astro) * z_mean + self.eta_astro * float(exp_v.sum().item())
+        z_new = (1.0 - self.eta_astro) * z_mean + self.eta_astro * float(exp_v.mean().item())
         self.z_astro.fill_(max(1e-6, z_new))
         # Normalized gains (attenuates sustained high-power broadcast capture)
         gains = exp_v / (z_new + 1e-6)
@@ -386,13 +408,28 @@ class HolographicWaveBus(nn.Module):
         self.myelin[ganglion_idx] = m_next
         return m_next
 
-    def make_role_codebook(self, names: Sequence[str], seed: int = 42) -> Dict[str, Tensor]:
-        """Generate deterministic Haar-uniform SU(2)^(M/2) role basis vectors."""
+    def make_role_codebook(
+        self,
+        names: Sequence[str],
+        seed: int = 42,
+        equatorial: bool = True,
+    ) -> Dict[str, Tensor]:
+        """Generate deterministic SU(2)^(M/2) role basis vectors.
+
+        When equatorial=True, samples pure-quaternion roles on S^2_eq = {(0, r)}
+        eliminating the +0.25 Haar commutator bias (E[<ab, ba>] = 0.25 on full S^3).
+        """
         gen = torch.Generator(device="cpu").manual_seed(seed)
-        return {
-            n: random_unit_su2((self.n_blocks,), generator=gen, dtype=self.dtype, device=self.field_fast.device)
-            for n in names
-        }
+        out: Dict[str, Tensor] = {}
+        for n in names:
+            if equatorial:
+                r = torch.randn((self.n_blocks, 3), generator=gen, dtype=torch.float64)
+                r = r / r.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+                q = torch.cat([torch.zeros((self.n_blocks, 1), dtype=torch.float64), r], dim=-1)
+                out[n] = q.to(dtype=self.dtype, device=self.field_fast.device)
+            else:
+                out[n] = random_unit_su2((self.n_blocks,), generator=gen, dtype=self.dtype, device=self.field_fast.device)
+        return out
 
 
 @dataclass(frozen=True)

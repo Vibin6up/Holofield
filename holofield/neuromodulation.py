@@ -242,18 +242,26 @@ def closed_form_efe(
     sigma_state: Tensor,
     obs_info_matrix: Tensor,
     action_cost: float = 0.0,
+    risk_sensitive_quartic: bool = False,
 ) -> float:
     """Zero-Monte-Carlo continuous Expected Free Energy (Friston / Parr et al. 2022).
 
     G_tau = 0.5 * (mu^T Pi_C mu + Tr(Pi_C Sigma_m))
           - 0.5 * log det(I + Sigma_s @ J_o^T Sigma_o^{-1} J_o)
           + action_cost
+    When risk_sensitive_quartic=True, uses the exact Gaussian 4th-moment potential
+    E[x^4] = mu^4 + 6*mu^2*sigma^2 + 3*sigma^4 matching Keramati & Gutkin (2014).
     Lower G_tau is better. Unifies physical detours and '?' / 'where' queries.
     """
     m64 = mu_meters.to(dtype=torch.float64)
     p64 = pi_c_diag.to(dtype=torch.float64)
     sm64 = sigma_meters_diag.to(dtype=torch.float64)
-    pragmatic = 0.5 * float(((m64 * m64 + sm64) * p64).sum().item())
+    if risk_sensitive_quartic:
+        m2 = m64 * m64
+        quartic = m2 * m2 + 6.0 * m2 * sm64 + 3.0 * sm64 * sm64
+        pragmatic = 0.5 * float((quartic * p64).sum().item())
+    else:
+        pragmatic = 0.5 * float(((m64 * m64 + sm64) * p64).sum().item())
 
     ss64 = sigma_state.to(dtype=torch.float64)
     io64 = obs_info_matrix.to(dtype=torch.float64)

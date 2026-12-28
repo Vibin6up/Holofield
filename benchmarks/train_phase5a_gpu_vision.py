@@ -537,7 +537,8 @@ def main() -> None:
     with torch.no_grad():
         g_k = torch.Generator(device=dev).manual_seed(test_seed)
         el_k, er_k, gt_pk, gt_offk, _, _ = generate_gpu_binocular_batch(eval_B, dev, g_k)
-        o4 = cortex(el_k, er_k, k_override=4)
+        k_eval = 2 * int(args.k_ticks)
+        o4 = cortex(el_k, er_k, k_override=k_eval)
         p4 = (torch.sigmoid(o4["logits"]) >= 0.5).float()  # type: ignore[arg-type]
         k4_det = float((p4 == gt_pk).float().mean().item()) * 100.0
         m_ok = gt_pk.unsqueeze(-1)
@@ -554,7 +555,7 @@ def main() -> None:
     print(f"  Detection Acc:  {ev['det_acc']:.2f}%  |  F1: {ev['f1']:.2f}%  |  Bearing MAE: {ev['mae_tiles']:.3f} tiles")
     print(f"  Door Color:     {ev['door_color_acc']:.2f}%  |  Door Lock: {ev['door_lock_acc']:.2f}%  |  Switch Lock: {ev['sw_lock_acc']:.2f}%")
     print(f"  S^2 Norm Err:   {ev['s2_norm_err']:.2e}  |  Outlier max/rms: {ev['outlier_ratio']:.3f}x  |  Mean Disparity: {ev['disparity']:.3f}")
-    print(f"  K=2x (k:2->4):  Det={k4_det:.2f}% | MAE={k4_mae:.3f}t | eq: {ev['eq_loss']:.4f}->{k4_eq:.4f} | fp: {ev['fp_loss']:.5f}->{k4_fp:.5f}")
+    print(f"  K=2x (k:{int(args.k_ticks)}->{k_eval}):  Det={k4_det:.2f}% | MAE={k4_mae:.3f}t | eq: {ev['eq_loss']:.4f}->{k4_eq:.4f} | fp: {ev['fp_loss']:.5f}->{k4_fp:.5f}")
     print(f"  Full W8A8 INT8: {ev['w8_comp']:.2f}x compress | cos={ev['w8_cos']:.6f} | drop={ev['w8_drop_pp']:+.3f} pp")
     print(f"Real-World 4-Room Sim-to-Live Eval (256 render_binocular_eye_views frames):")
     print(
@@ -577,7 +578,14 @@ def main() -> None:
 
     # Closed-loop pure --pixel-only DualMarmosetWorld smoke test (ZERO symbolic coords!)
     w = DualMarmosetWorld(seed=args.seed, stage="D5", layout="4room", brain_layer=3, pixel_only=True)
-    assert w.brain_a.vision is not None and w.brain_b.vision is not None
+    w.brain_a.vision = BinocularS2VisualCortex(
+        c0=4, c1=5, k_ticks=int(args.k_ticks), dt=float(args.dt), alpha=float(args.alpha),
+        use_dilated_wave=bool(args.dilated), use_mean_field=bool(args.mean_field), seed=args.seed,
+    )
+    w.brain_b.vision = BinocularS2VisualCortex(
+        c0=4, c1=5, k_ticks=int(args.k_ticks), dt=float(args.dt), alpha=float(args.alpha),
+        use_dilated_wave=bool(args.dilated), use_mean_field=bool(args.mean_field), seed=args.seed,
+    )
     w.brain_a.vision.load_state_dict(sd_cpu, strict=True)
     w.brain_b.vision.load_state_dict(sd_cpu, strict=True)
     w.teach_d6()

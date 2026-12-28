@@ -40,7 +40,7 @@ from holofield.holon import Holon
 from holofield.holosphere import Holosphere, HolosphereConfig, ManifoldKind
 from holofield.neuromodulation import HomeostaticDrives, OpALStarGate
 from holofield.sleep_controller import HomeostaticSleepController
-from holofield.spinor_math import poincare_to_su2_cayley, quat_mul
+from holofield.spinor_math import poincare_to_su2_cayley, quat_conj, quat_mul
 from holofield.vision import VISION_CLASSES, BinocularS2VisualCortex, encode_rgb_b64
 from holofield.wave_bus import (
     EventBoundaryStamp,
@@ -410,6 +410,15 @@ class MarmosetBrain:
                 "pixel_partner_pos": pixel_partner,
             }
 
+    def _get_eye_b64(self, side: str) -> str:
+        if side == "l":
+            if not self.last_eye_l_b64 and self._last_eye_l_t is not None:
+                self.last_eye_l_b64 = encode_rgb_b64(self._last_eye_l_t)
+            return self.last_eye_l_b64
+        if not self.last_eye_r_b64 and self._last_eye_r_t is not None:
+            self.last_eye_r_b64 = encode_rgb_b64(self._last_eye_r_t)
+        return self.last_eye_r_b64
+
     def allowed_direct_edge(self, src_name: str, dst_name: str) -> bool:
         """Bow-Tie connectome law: zero dense O(G^2) periphery-to-periphery shortcuts."""
         s = self.spec_map[src_name]
@@ -537,8 +546,11 @@ class MarmosetBrain:
                     q_val = poincare_to_su2_cayley(st_mean, c=g_w.cfg.curvature_c)
                 elif g_w.cfg.manifold == "s2":
                     q_val = torch.cat([st_mean.new_zeros(1), st_mean], dim=-1)
+                elif st_mean.shape[-1] == 8:
+                    # Parietal S^7 (8D) -> fold pair of unit quaternions into SU(2) (4D)
+                    q_val = quat_mul(st_mean[:4], st_mean[4:8])
                 else:
-                    q_val = st_mean
+                    q_val = st_mean[:4] if st_mean.shape[-1] >= 4 else torch.nn.functional.pad(st_mean, (0, 4 - st_mean.shape[-1]))
                 q_unit = q_val / q_val.norm().clamp_min(1e-8)
                 role = self._wave_roles[w_name].to(device=q_unit.device, dtype=self.dtype)
                 # Bind mean ganglion state with its unitary role basis across all M/2=512 blocks
@@ -567,6 +579,28 @@ class MarmosetBrain:
             self.last_phase = wb_stats.phase
             self.last_order_r = wb_stats.order_parameter_r
             self.last_wave_energy = wb_stats.bus_energy
+            # Real WaveBus RETRIEVE read-back: unbind field_fast into active SU(2)/S^2 ganglion anchors
+            if self.last_phase == "RETRIEVE" and self.last_wave_energy > 1e-6:
+                ff = self.wave_bus.field_fast.detach().to(dtype=self.dtype)
+                for g_name, g_r in self.ganglia.items():
+                    if (
+                        g_r.cp_state == "PNN_LOCKED"
+                        or g_name in ("visual_v1_left", "visual_v1_right")
+                        or g_r.cfg.manifold not in ("su2", "s2")
+                    ):
+                        continue
+                    role_r = self._wave_roles.get(g_name)
+                    if role_r is None:
+                        continue
+                    unbound_q = quat_mul(quat_conj(role_r.to(device=ff.device, dtype=self.dtype)), ff).mean(dim=0)
+                    vec_r = unbound_q[1:] if g_r.cfg.manifold == "s2" else unbound_q
+                    v_norm = float(vec_r.norm().item())
+                    if v_norm > 1e-6:
+                        u_vec = (vec_r / v_norm).to(device=g_r.last_anchor.device, dtype=g_r.last_anchor.dtype)
+                        anc = g_r.last_anchor
+                        blended = 0.92 * anc + 0.08 * u_vec.unsqueeze(0)
+                        blended = blended / blended.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+                        g_r.last_anchor.copy_(blended.detach())
             # Downsample real field_fast scalar band (512 -> 64 samples) for Observatory canvas
             wave_vec = self.wave_bus.field_fast.detach()[:, 0]
             self.last_wave_samples = [
@@ -585,7 +619,7 @@ class MarmosetBrain:
             "event_boundary": bool(self.last_boundary_stamp and self.last_boundary_stamp.is_boundary),
         }
 
-    def snapshot_telemetry(self) -> Dict[str, object]:
+    def snapshot_telemetry(self, include_eyes: bool = True) -> Dict[str, object]:
         """Compact JSON-serializable state snapshot for Observatory TUI/Web/PNG."""
         ganglia_out = []
         for idx, spec in enumerate(self.specs):
@@ -658,14 +692,10 @@ class MarmosetBrain:
                     "glial_r": round(self.last_visual_glial_r, 3),
                     "acc": round(self.last_visual_acc, 3),
                     "eye_l": (
-                        self.last_eye_l_b64
-                        if self.last_eye_l_b64
-                        else (encode_rgb_b64(self._last_eye_l_t) if self._last_eye_l_t is not None else "")
+                        self._get_eye_b64("l") if include_eyes else ""
                     ),
                     "eye_r": (
-                        self.last_eye_r_b64
-                        if self.last_eye_r_b64
-                        else (encode_rgb_b64(self._last_eye_r_t) if self._last_eye_r_t is not None else "")
+                        self._get_eye_b64("r") if include_eyes else ""
                     ),
                     "probs": dict(self.last_visual_probs),
                 }

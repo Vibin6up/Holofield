@@ -224,13 +224,14 @@ def rsa_select_utterance(
 
 @dataclass
 class SourceReliabilityTracker:
-    """Sperber (2010) epistemic vigilance + Beta-Bernoulli source reliability + anti-echo."""
+    """Sperber (2010) epistemic vigilance + leaky Beta-Bernoulli reliability + anti-echo."""
 
     alpha: float = 4.0
     beta: float = 1.0
     kappa_coh: float = 3.0
     tau_conflict: float = 0.0
     lambda_stale: float = 0.05
+    max_evidence: float = 60.0
 
     @property
     def reliability(self) -> float:
@@ -241,6 +242,11 @@ class SourceReliabilityTracker:
             self.alpha += 1.0
         else:
             self.beta += 1.0
+        total = self.alpha + self.beta
+        if self.max_evidence > 0.0 and total > self.max_evidence:
+            scale = self.max_evidence / total
+            self.alpha *= scale
+            self.beta *= scale
         return self.reliability
 
     def vigilance_weight(
@@ -357,13 +363,24 @@ class LexicalAnchorMemory:
                 max_d = d
         return max_d
 
+    def _word_id_vec(self, word: str) -> Tensor:
+        """Deterministic unit identity vector preventing synonym alias key collisions."""
+        import hashlib
+
+        digest = hashlib.sha256(f"holofield_lex_id:{word}".encode("utf-8")).digest()
+        vals = [((digest[i % len(digest)] / 127.5) - 1.0) for i in range(self.d_k)]
+        v = torch.tensor(vals, dtype=torch.float64)
+        return v / v.norm().clamp_min(1e-12)
+
     def teach_alias(self, word: str, parts: Sequence[str], source_tag: str = "HUMAN_TEACHER") -> Dict[str, object]:
         """Teach a 1..6-word compositional alias via AutoMitosis with 0.0 base anchor drift."""
         toks = [p for p in parts if p in self.word_keys]
         if not toks:
             raise ValueError(f"No known anchor tokens for alias '{word}'")
         v_comp = torch.stack([self.word_vals[p] for p in toks], dim=0).mean(dim=0)
-        k_new = torch.stack([self.word_keys[p] for p in toks], dim=0).sum(dim=0)
+        k_base = torch.stack([self.word_keys[p] for p in toks], dim=0).sum(dim=0)
+        k_base = k_base / k_base.norm().clamp_min(1e-12)
+        k_new = k_base + 0.18 * self._word_id_vec(word)
         k_new = k_new / k_new.norm().clamp_min(1e-12)
         defn = " ".join(toks)
         res = self.holon.write_episode(

@@ -57,7 +57,7 @@ def _load_s2_cuda_ext():
     try:
         build_dir = REPO_ROOT / ".holofield_state" / "cuda_build"
         build_dir.mkdir(parents=True, exist_ok=True)
-        so_path = build_dir / "libholofield_s2_v22_sm86.so"
+        so_path = build_dir / "libholofield_s2_v23_sm86.so"
         if not so_path.exists() or so_path.stat().st_mtime < S2_CUDA_SRC.stat().st_mtime:
             cmd = [
                 nvcc,
@@ -245,6 +245,19 @@ def _load_s2_cuda_ext():
         ]
         lib.launch_s2_ex_dw_pw_wk_bwd.restype = ctypes.c_int
 
+        lib.launch_s2_cortex_infer_mega.argtypes = [ctypes.c_void_p] * 42 + [
+            ctypes.c_int,   # B
+            ctypes.c_int,   # k_ticks
+            ctypes.c_float, # dt
+            ctypes.c_float, # mu
+            ctypes.c_float, # damp
+            ctypes.c_float, # wk_kappa
+            ctypes.c_int,   # use_dilated
+            ctypes.c_int,   # use_mf
+            ctypes.c_void_p,# stream
+        ]
+        lib.launch_s2_cortex_infer_mega.restype = ctypes.c_int
+
         _S2_EXT_CACHE["ext"] = lib
         return lib
     except Exception as exc:
@@ -291,7 +304,13 @@ def compile_and_audit_s2_sm86_kernels(arch: str = "sm_86") -> Dict[str, object]:
                 current_name = m_fn.group(1)
                 kernels.setdefault(
                     current_name,
-                    {"registers": 0, "smem_bytes": 0, "spill_stores_bytes": 0, "spill_loads_bytes": 0},
+                    {
+                        "registers": 0,
+                        "smem_bytes": 0,
+                        "stack_bytes": 0,
+                        "spill_stores_bytes": 0,
+                        "spill_loads_bytes": 0,
+                    },
                 )
             if not current_name:
                 continue
@@ -301,6 +320,9 @@ def compile_and_audit_s2_sm86_kernels(arch: str = "sm_86") -> Dict[str, object]:
             m_smem = re.search(r"(\d+)\s+bytes\s+smem", line)
             if m_smem:
                 kernels[current_name]["smem_bytes"] = int(m_smem.group(1))
+            m_stack = re.search(r"(\d+)\s+bytes\s+stack\s+frame", line)
+            if m_stack:
+                kernels[current_name]["stack_bytes"] = int(m_stack.group(1))
             m_spill = re.search(r"(\d+)\s+bytes\s+spill\s+stores,\s+(\d+)\s+bytes\s+spill\s+loads", line)
             if m_spill:
                 kernels[current_name]["spill_stores_bytes"] = int(m_spill.group(1))
@@ -308,11 +330,13 @@ def compile_and_audit_s2_sm86_kernels(arch: str = "sm_86") -> Dict[str, object]:
         all_zero_spill = bool(kernels) and all(
             k["spill_stores_bytes"] == 0 and k["spill_loads_bytes"] == 0 for k in kernels.values()
         )
+        all_zero_stack = bool(kernels) and all(k["stack_bytes"] == 0 for k in kernels.values())
         return {
             "available": True,
             "compiled": True,
             "arch": arch,
             "all_zero_spill": all_zero_spill,
+            "all_zero_stack": all_zero_stack,
             "kernels": kernels,
         }
 
@@ -697,12 +721,14 @@ class CUDAGraphTrainer:
         device: torch.device | str = "cuda",
         with_lock_states: bool = True,
         warmup_steps: int = 3,
+        batch_fn=None,
     ) -> None:
         self.model = model
         self.loss_fn = loss_fn
         self.dev = torch.device(device)
         self.grad_clip = float(grad_clip)
         self.with_lock_states = bool(with_lock_states)
+        self.batch_fn = batch_fn
 
         B = int(batch_size)
         self.el_buf = torch.zeros((B, 24, 24, 3), device=self.dev, dtype=torch.float32)
@@ -725,13 +751,22 @@ class CUDAGraphTrainer:
         )
 
         def _one_step() -> Tensor:
-            out = self.model(self.el_buf, self.er_buf)
-            if self.with_lock_states:
-                loss = self.loss_fn(
-                    out, self.gt_p_buf, self.gt_off_buf, self.gt_db_buf, self.gt_dm_buf, self.gt_dl_buf, self.gt_sl_buf
-                )
+            if self.batch_fn is not None:
+                batch = self.batch_fn()
+                el_in, er_in, gp, go, gdb, gdm = batch[:6]
+                out = self.model(el_in, er_in)
+                if self.with_lock_states:
+                    loss = self.loss_fn(out, gp, go, gdb, gdm, batch[6], batch[7])
+                else:
+                    loss = self.loss_fn(out, gp, go, gdb, gdm)
             else:
-                loss = self.loss_fn(out, self.gt_p_buf, self.gt_off_buf, self.gt_db_buf, self.gt_dm_buf)
+                out = self.model(self.el_buf, self.er_buf)
+                if self.with_lock_states:
+                    loss = self.loss_fn(
+                        out, self.gt_p_buf, self.gt_off_buf, self.gt_db_buf, self.gt_dm_buf, self.gt_dl_buf, self.gt_sl_buf
+                    )
+                else:
+                    loss = self.loss_fn(out, self.gt_p_buf, self.gt_off_buf, self.gt_db_buf, self.gt_dm_buf)
             self.opt.zero_grad(set_to_none=False)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
@@ -808,6 +843,84 @@ def capture_cuda_graph_infer(model: torch.nn.Module, sample_el: Tensor, sample_e
     return _run, out_static
 
 
+def s2_cortex_infer_mega(
+    cortex: torch.nn.Module,
+    eye_left: Tensor,
+    eye_right: Tensor,
+    *,
+    k_override: int | None = None,
+) -> Dict[str, Tensor]:
+    """Single-launch SM_86 full-cortex eval() inference megakernel (c0=4, c1=5)."""
+    import math
+
+    lib = _load_s2_cuda_ext()
+    if lib is None:
+        raise RuntimeError("S2 CUDA extension unavailable")
+    if not (eye_left.is_cuda and eye_right.is_cuda):
+        raise ValueError("eye_left and eye_right must be CUDA float32 tensors")
+    if int(cortex.c0) != 4 or int(cortex.c1) != 5 or bool(getattr(cortex, "use_cl30_stereo", False)):
+        raise ValueError("s2_cortex_infer_mega requires c0=4, c1=5, use_cl30_stereo=False")
+
+    el = eye_left.contiguous()
+    er = eye_right.contiguous()
+    B = int(el.shape[0])
+    dev = el.device
+    k_ticks = int(cortex.k_ticks) if k_override is None else int(k_override)
+    dt = float(cortex.dt)
+    mu = float(cortex.mu)
+    damp = math.exp(-(2.0 * float(cortex.alpha) + 0.5) * dt)
+    wk_kappa = float(cortex.wk_kappa)
+    use_dil = 1 if bool(cortex.use_dilated_wave) else 0
+    use_mf = 1 if (bool(cortex.use_mean_field) and cortex.stage0.w_global is not None) else 0
+
+    def _p(t) -> int:
+        return int(t.data_ptr()) if t is not None else 0
+
+    logits_out = torch.empty((B, 8), device=dev, dtype=torch.float32)
+    bearing_out = torch.empty((B, 8, 2), device=dev, dtype=torch.float32)
+    dc_out = torch.empty((B,), device=dev, dtype=torch.float32)
+    dl_out = torch.empty((B,), device=dev, dtype=torch.float32)
+    sl_out = torch.empty((B,), device=dev, dtype=torch.float32)
+    disp_out = torch.empty((B,), device=dev, dtype=torch.float32)
+    gl_out = torch.empty((B,), device=dev, dtype=torch.float32)
+    wk_out = torch.empty((B,), device=dev, dtype=torch.float32)
+
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    err = lib.launch_s2_cortex_infer_mega(
+        _p(el), _p(er),
+        _p(cortex.proj0.weight), _p(cortex.proj0.bias),
+        _p(cortex.stage0.ex_dw.weight), _p(cortex.stage0.ex_pw.weight),
+        _p(cortex.stage0.aniso), _p(cortex.stage0.bias_s), _p(cortex.stage0.w_global if use_mf else None),
+        _p(cortex.proj1.weight), _p(cortex.proj1.bias),
+        _p(cortex.stage1.ex_dw.weight), _p(cortex.stage1.ex_pw.weight),
+        _p(cortex.stage1.aniso), _p(cortex.stage1.bias_s), _p(cortex.stage1.w_global if use_mf else None),
+        _p(cortex.proj2_dw.weight), _p(cortex.proj2_pw.weight), _p(cortex.proj2_pw.bias),
+        _p(cortex.stage2.ex_dw.weight), _p(cortex.stage2.ex_pw.weight),
+        _p(cortex.stage2.aniso), _p(cortex.stage2.bias_s), _p(cortex.stage2.w_global if use_mf else None),
+        _p(cortex.readout.weight), _p(cortex.readout.bias),
+        _p(cortex.door_color_head.weight), _p(cortex.door_color_head.bias),
+        _p(cortex.door_locked_head.weight), _p(cortex.door_locked_head.bias),
+        _p(cortex.switch_locked_head.weight), _p(cortex.switch_locked_head.bias),
+        _p(cortex.loc_head.weight), _p(cortex.loc_head.bias),
+        _p(logits_out), _p(bearing_out),
+        _p(dc_out), _p(dl_out), _p(sl_out),
+        _p(disp_out), _p(gl_out), _p(wk_out),
+        B, k_ticks, dt, mu, damp, wk_kappa, use_dil, use_mf, stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"launch_s2_cortex_infer_mega failed with CUDA error {err}")
+    return {
+        "logits": logits_out,
+        "bearing_xy": bearing_out,
+        "door_color_logit": dc_out,
+        "door_locked_logit": dl_out,
+        "switch_locked_logit": sl_out,
+        "disparity": disp_out,
+        "glial_ps": gl_out,
+        "wk_edef_ps": wk_out,
+    }
+
+
 __all__ = [
     "S2_CUDA_SRC",
     "s2_cuda_available",
@@ -817,4 +930,5 @@ __all__ = [
     "fused_s2_stage_mono",
     "CUDAGraphTrainer",
     "capture_cuda_graph_infer",
+    "s2_cortex_infer_mega",
 ]

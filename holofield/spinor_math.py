@@ -167,12 +167,36 @@ def poincare_mobius_step(
 ) -> Tensor:
     """Zero-sqrt Poincare-ball gyrovector update enforcing c * ||y||^2 <= max_sq."""
     cy2 = c * (y * y).sum(dim=-1, keepdim=True)
-    # Rational bounded tangent increment scaled by inverse conformal factor (1 - c||y||^2)/2
+    # Monotonic bounded tangent increment (rsqrt avoids large-gradient reversal at step_cy2 > 1)
     step = (0.5 * dt * (1.0 - cy2)) * v
     step_cy2 = c * (step * step).sum(dim=-1, keepdim=True)
-    step = step / (1.0 + step_cy2)
+    step = step * torch.rsqrt(1.0 + step_cy2)
     out = mobius_add_poincare(y, step, c=c)
     return clamp_poincare_rational(out, c=c, max_sq=max_sq)
+
+
+def poincare_conformal_mean(
+    points: Tensor,
+    weights: Tensor | None = None,
+    c: float = 1.0,
+    max_sq: float = 0.995,
+) -> Tensor:
+    """Exact Einstein/Klein-ball gyromidpoint mapped back to Poincare ball B^d_c.
+
+    Uses zero-sqrt Klein conversion x_K = 2y / (1 + c||y||^2), Lorentz weight
+    gamma_K = (1 + c||y||^2) / (1 - c||y||^2), and exact pull-back to B^d_c.
+    """
+    y2 = c * (points * points).sum(dim=-1, keepdim=True)
+    inv_one_minus = 1.0 / (1.0 - y2).clamp_min(1e-6)
+    gamma_k = (1.0 + y2) * inv_one_minus
+    w = torch.ones_like(gamma_k) if weights is None else weights.to(dtype=points.dtype, device=points.device).unsqueeze(-1)
+    # gamma_K * x_K == 2 * y / (1 - c||y||^2) exactly (no sqrt!)
+    num = (w * (2.0 * inv_one_minus) * points).sum(dim=-2)
+    den = (w * gamma_k).sum(dim=-2).clamp_min(1e-12)
+    u_k = num / den
+    u_k2 = c * (u_k * u_k).sum(dim=-1, keepdim=True)
+    y_star = u_k / (1.0 + torch.sqrt((1.0 - u_k2).clamp_min(1e-12)))
+    return clamp_poincare_rational(y_star, c=c, max_sq=max_sq)
 
 
 def poincare_distance(x: Tensor, y: Tensor, c: float = 1.0, eps: float = 1e-12) -> Tensor:
@@ -376,14 +400,14 @@ def baoab_step_su2(
     fric_arg = -(2.0 * alpha_c + 0.5) * dt
     fric = torch.exp(fric_arg) if isinstance(fric_arg, Tensor) else math.exp(fric_arg)
     v2 = fric * v_rot
-    # A2 (+ optional right U(1) Hopf fiber precession)
+    # A2
     q_next = quat_mul(cayley_su2(quarter_dt * v2), q_mid)
-    if fiber_rotor is not None:
-        q_next = quat_mul(q_next, fiber_rotor)
-    # B2
+    # B2 (evaluated BEFORE right U(1) fiber precession so equilibrium torque is exact)
     trq_next = quat_im(quat_mul(h_eff, quat_conj(q_next)))
     v_next = v2 + half_dt_mu * trq_next
     eq_res = (trq_next * trq_next).sum(dim=-1) + (1.0 / mu) * (v_next * v_next).sum(dim=-1)
+    if fiber_rotor is not None:
+        q_next = quat_mul(q_next, fiber_rotor)
     return q_next, v_next, eq_res
 
 
@@ -402,6 +426,7 @@ __all__ = [
     "mobius_add_poincare",
     "clamp_poincare_rational",
     "poincare_mobius_step",
+    "poincare_conformal_mean",
     "poincare_distance",
     "poincare_to_su2_cayley",
     "su2_to_poincare_cayley",

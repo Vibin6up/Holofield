@@ -212,4 +212,45 @@ To close the `2.05×` throughput gap transparently, we added:
 | `CNN (Eager)` | `14,093` | `120,257` | `99.32%` | **`98.49%`** | `110.8` (`9,024`/s) | `0.57` (`1.75M`/s) |
 | **`CNN (Graph)`** | **`22,695`** | **`193,620`** | **`99.44%`** | `96.92%` | **`58.4` (`17,128`/s)** | **`0.52` (`1.94M`/s)** |
 
-**Honest takeaway:** Mono-kernel + CUDA Graph pushed `S²` from `16.2K` (unfused) → **`86.9K` pairs/s (`5.38×` total speedup)** and **`3.05×` faster `B=1` inference**, while **beating CNN on both synthetic MAE (`0.701t` vs `0.722t`) and real 4-room MAE (`1.198t` vs `1.358t`)**, hard outlier ceiling (**`1.73×` vs `48.55×`, `28×` tighter**), `Glial+WK` OOD AUROC (**`1.0000` vs `0.9659`**), and **`K=2×` (`+0.29 pp`)**. When CNN also gets CUDA Graph, CNN leads raw throughput **`2.24×`** (`194.7K` vs `86.9K`/s) and—unexpectedly— beat clean `S²-V2.2` on uncalibrated per-tensor `W8A8` (`-0.56 pp` vs `-7.28 pp`, contrasting with Round 3's `--aug` `S²-V2.1` `+0.00 pp`). That flags `S²-V2.2` clean per-tensor PTQ sensitivity (likely `proj0/1/2` dynamic range without `--aug` or `dt=0.18` `w_global`) as the next focused experiment before deploying `S²-V2.2` to the live marmosets!
+**Honest takeaway:** Mono-kernel + CUDA Graph pushed `S²` from `16.2K` (unfused) → **`86.9K` pairs/s (`5.38×` total speedup)** and **`3.05×` faster `B=1` inference**, while **beating CNN on both synthetic MAE (`0.701t` vs `0.722t`) and real 4-room MAE (`1.198t` vs `1.358t`)**, hard outlier ceiling (**`1.73×` vs `48.55×`, `28×` tighter**), `Glial+WK` OOD AUROC (**`1.0000` vs `0.9659`**), and **`K=2×` (`+0.29 pp`)**. When CNN also gets CUDA Graph, CNN leads raw throughput **`2.24×`** (`194.7K` vs `86.9K`/s) and—unexpectedly—beat clean `S²-V2.2` on uncalibrated per-tensor `W8A8` (`-0.56 pp` vs `-7.28 pp`, contrasting with Round 3's `--aug` `S²-V2.1` `+0.00 pp`). That flags `S²-V2.2` clean per-tensor PTQ sensitivity (likely `proj0/1/2` dynamic range without `--aug` or `dt=0.18` `w_global`) as the next focused experiment before deploying `S²-V2.2` to the live marmosets!
+
+---
+
+## Round 5 — `S²-V2.3` `SM_86` `0 B` Stack/Spill SASS Purge, Full-Cortex Megakernel & Gauge-Folded `W8A8` (`v2.8.0`)
+
+Rewrote `holofield/cuda/s2_baoab_kernel.cu` (`libholofield_s2_v23_sm86.so`) and `holofield/cuda/su2_cayley_kernel.cu` (`libholofield_v23_sm86.so`) to eliminate hidden local-memory stack frames (`__sincosf`, templated `s2_stage_mono_fwd_tmpl<4,12,12>` / `<5,6,6>` at `BLOCK=192`, `HW_PAD=HW|1`, warp-parallel `s_mean` via `__shfl_xor_sync`, SMEM-only generic fallback) and added **`s2_cortex_infer_mega_kernel`** (`121` regs, `43,664 B` SMEM, **`0 B` stack, `0 B` spills** — entire `BinocularS2VisualCortex` `eval()` forward in **1 CUDA launch**; exact parity across all 4 `(mf, dil)` modes: `logits_err=0.00e+00`, `dc_err=0.00e+00`, `bearing_err<=1.03e-07`, `disp_err<=1.12e-08`, `gl_err<=2.38e-07`, `wk_err<=2.98e-08`).
+
+**`ptxas -v` audit (`SM_86`):** `S²` `16/16` kernels **`0 B` spill / `0 B` stack** (`all_zero_spill=True, all_zero_stack=True`); `SU(2)` `5/5` kernels **`0 B` spill / `0 B` stack** (`zero_spill=True, zero_stack=True`).
+
+### Matched-Data (`5,000` steps, `B=256`, clean, `test_seed=302642`)
+
+| Arm | Params | Train pairs/s | VRAM | SynthDet | MAE | RealDet | RealMAE | Outlier | `W8_PT` (`Δ`) | `K=2×` (`Δ`) | `OOD_sec` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `S²-V2.1 (Eager)` | `5,656` | `57,331` | `131M` | `96.00%` | `0.750t` | `89.75%` | `1.299t` | **`1.73×`** | `90.48%` (`-5.52`) | `96.12%` (`+0.12`) | **`1.0000`** |
+| `S²-V2.2 Mono (Eager)` | `5,698` | `65,686` | `114M` | `96.95%` | **`0.698t`** | `90.92%` | **`1.223t`** | **`1.73×`** | `93.43%` (`-3.52`) | `96.88%` (`-0.07`) | **`1.0000`** |
+| `S²-V2.2 Mono+Graph` | `5,698` | `89,428` | `106M` | `96.46%` | `0.762t` | `91.06%` | `1.361t` | **`1.73×`** | `83.86%` (`-12.60`) | `96.68%` (`+0.22`) | **`1.0000`** |
+| `CNN (Eager)` | `5,855` | `119,096` | `73M` | `99.17%` | `0.737t` | **`97.41%`** | `1.406t` | `33.14×` | `95.65%` (`-3.52`) | n/a | `0.9608` |
+| `CNN (Graph)` | `5,855` | **`195,954`** | **`73M`** | **`99.34%`** | `0.709t` | `97.12%` | `1.326t` | `36.95×` | **`98.61%` (`-0.73`)** | n/a | `0.9824` |
+
+*Fair `CNN (Graph)` per-channel + INT32-bias + static PTQ:* `93.41%` (`-5.93 pp`, `cos=0.907954`).
+
+### Wall-Clock (`25 s`) & Full-Cortex Inference Latency
+
+| Arm | `25 s` Steps | `25 s` Pairs/s | `25 s` SynthDet | `25 s` RealDet | Infer `B=1` (µs/pair) | Infer `B=256` (µs/pair) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `S²-V2.1 (Eager)` | `5,733` | `58,704` | `98.66%` | `95.65%` | `792.3` (`1,262`/s) | `3.16` (`316.7K`/s) |
+| `S²-V2.2 Mono (Eager)` | `6,515` | `66,710` | `97.78%` | `93.31%` | `633.8` (`1,578`/s) | `2.53` (`396.0K`/s) |
+| `S²-V2.2 Mono+Graph` | `8,598` | `88,001` | `97.85%` | `92.92%` | `249.9` (`4,002`/s) | `2.10` (`475.2K`/s) |
+| `CNN (Eager)` | `11,614` | `118,920` | `99.37%` | `96.97%` | `109.8` (`9,105`/s) | `0.57` (`1.76M`/s) |
+| `CNN (Graph)` | **`18,964`** | **`194,140`** | **`99.51%`** | **`98.05%`** | `58.7` (`17,026`/s) | `0.52` (`1.93M`/s) |
+| **`S²-V2.3 Megakernel`** | — | — | — | — | **`47.4` (`21,095`/s)** | **`0.43` (`2.34M`/s)** |
+
+**First win over graphed CNN on BOTH inference metrics:** `S²-V2.3 Megakernel` runs **`1.24×` faster than `CNN (Graph)` at `B=1`** (`47.4` vs `58.7 µs`, `16.7×` faster than `S²-V2.1`) and **`1.21×` faster at `B=256`** (`2.34M` vs `1.93M` pairs/s, `7.4×` faster than `S²-V2.1`), while holding `1.73×` outlier ceiling and `1.0000` `Glial+WK` OOD AUROC!
+
+### `120 s` `S²-V2.3` Burn (`--mono --cuda-graph --mean-field --dt 0.18 --alpha 2.0 --k-ticks 1 --aug`)
+
+- `40,371` steps, **`10,334,976` stereo pairs** (`86,124`/s, `97 MiB` VRAM, `69.5 °C`).
+- **Disjoint Synth Test (`test_seed=302642`):** **`98.85%`** Det, **`97.60%`** F1, **`0.603t`** MAE, `99.30%` DoorColor, `99.47%` DoorLock, **`100.00%`** SwitchLock, **`K=2×`: `98.95%` (`+0.10 pp`)**, `eq: 0.0055 -> 0.0052`, **`S²` norm err `1.79e-07`**, outlier **`1.732×`**.
+- **Gauge-Folded `W8A8 INT8`:** **`3.91×` compress | `cos=0.996635` | `drop=-0.073 pp`** (`57×` tighter than un-folded `S²-V2.2`'s `-4.175 pp`!).
+- **Real 4-Room Sim-to-Live (`256` frames):** `Partner-A=98.84%`, `Partner-B=97.53%`, `DoorColor=98.95%`, `DoorLock=96.46%`, `SwLock=99.27%`, `MAE=1.048t`, **`Det=95.21%`**.
+- **Promotion Gate Result:** `W8A8` (`-0.073 > -1.0 pp`), `Partner-A` (`98.84% >= 95%`), and `DoorLock` (`96.46% >= 95%`) all **PASS**; `real_det` (`95.21%` vs `>= 96.0%`) missed by **`-0.79 pp`**, so **`S²-V2.1` (`96.24%` real_det) stays live** while `S²-V2.3` weights are saved at `.holofield_state/live/vision_s2v23_rtx3090.pt`. Clean (un-augmented) PTQ sensitivity on `S²-V2.2 Mono+Graph` (`-12.60 pp` even after triplet folding) also remains transparently flagged as a real advantage for `CNN (Graph)` clean per-tensor PTQ (`-0.73 pp`).

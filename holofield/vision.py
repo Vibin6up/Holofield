@@ -77,6 +77,8 @@ def _get_eye_grid(size: int, view_radius: float, device: torch.device) -> Tuple[
     cached = _EYE_GRID_CACHE.get(key)
     if cached is not None:
         return cached
+    if len(_EYE_GRID_CACHE) >= 16:
+        _EYE_GRID_CACHE.pop(next(iter(_EYE_GRID_CACHE)))
     lin = torch.linspace(-view_radius, view_radius, size, device=device, dtype=torch.float32)
     gy, gx = torch.meshgrid(lin, lin, indexing="ij")
     _EYE_GRID_CACHE[key] = (gx.contiguous(), gy.contiguous())
@@ -335,6 +337,28 @@ def _q_sym_int8(x: Tensor) -> Tensor:
     return torch.clamp(torch.round(xf / scale), -127.0, 127.0) * scale
 
 
+def _q_s2_fixed(x: Tensor) -> Tensor:
+    """Fixed 1/127 symmetric INT8 quantization for unit S^2 spins (zero runtime scale drift)."""
+    return torch.clamp(torch.round(x.to(dtype=torch.float32) * 127.0), -127.0, 127.0) / 127.0
+
+
+def _fold_conv_triplet_gauge(weight: Tensor, bias: Optional[Tensor]) -> Tuple[Tensor, Optional[Tensor]]:
+    """Fold R_+^C triplet Frobenius scale gauge into unit-Frobenius triplets before W8A8.
+
+    For any linear map feeding _norm_s2_bc3hw, scaling each 3-channel output triplet (w_c, b_c)
+    by 1 / ||w_c||_F is mathematically exact on S^2 and eliminates cross-channel quantization cliffs.
+    """
+    d_out = weight.shape[0]
+    if d_out % 3 != 0:
+        return weight, bias
+    c = d_out // 3
+    w_grp = weight.view(c, 3, *weight.shape[1:])
+    norms = torch.sqrt((w_grp * w_grp).sum(dim=tuple(range(1, w_grp.ndim)), keepdim=True)).clamp_min(1e-8)
+    w_folded = (w_grp / norms).reshape_as(weight)
+    b_folded = (bias.view(c, 3) / norms.view(c, 1)).reshape_as(bias) if bias is not None else None
+    return w_folded, b_folded
+
+
 class S2ConvStage(nn.Module):
     """Native BC3HW pure-physics 2D S^2 stage: 3x3 directional spin exchange + WK + Glial + BAOAB.
 
@@ -474,12 +498,15 @@ class S2ConvStage(nn.Module):
                     pad[:, :, :-2, 1:-1] + pad[:, :, 2:, 1:-1] + pad[:, :, 1:-1, :-2] + pad[:, :, 1:-1, 2:]
                 )
                 diff_sq = ((s_nchw - n_avg) ** 2).view(B, C, 3, H, W).sum(dim=2)
+                e_def_ps = diff_sq.mean(dim=(1, 2, 3))
                 if k == 0:
-                    wk_edef_ps = diff_sq.detach().mean(dim=(1, 2, 3))
-                e_def = diff_sq.mean()
-                g_wk = 1.0 + self.wk_kappa * e_def
+                    wk_edef_ps = e_def_ps.detach()
+                if self.use_mono_kernel or quantize:
+                    g_wk = (1.0 + self.wk_kappa * e_def_ps).view(B, 1, 1, 1, 1)
+                else:
+                    g_wk = 1.0 + self.wk_kappa * e_def_ps.mean()
 
-                s_ex_in = qf(s_nchw) if quantize else s_nchw
+                s_ex_in = _q_s2_fixed(s_nchw) if quantize else s_nchw
                 ex_d = (
                     qf(F.conv2d(s_ex_in, ex_dw_w, padding=dil, dilation=dil, groups=self.d_spin))
                     if quantize
@@ -504,12 +531,12 @@ class S2ConvStage(nn.Module):
                 v2_t = _parallel_transport_s2(s_mid, s, v2, dim=2)
                 v = _project_tangent_s2(s, v2_t + (0.5 * dt * self.mu) * torch.linalg.cross(s, h_eff, dim=2), dim=2)
                 if quantize:
-                    s = qf(s)
+                    s = _q_s2_fixed(s)
 
         tens_ps = tens_full.mean(dim=(1, 2, 3)) if tens_full is not None else torch.zeros((B,), device=s.device)
         eq_loss = (torch.linalg.cross(s, h_eff, dim=2) ** 2).sum(dim=2).mean() + (v ** 2).sum(dim=2).mean() / self.mu
         fp_loss = ((s - s_prev) ** 2).sum(dim=2).mean()
-        s_out = qf(s) if quantize else s
+        s_out = _q_s2_fixed(s) if quantize else s
         return s_out, tens_ps, eq_loss, fp_loss, wk_edef_ps
 
 
@@ -534,10 +561,13 @@ class BinocularS2VisualCortex(nn.Module):
         k_ticks: int = 2,
         dt: float = 0.1,
         alpha: float = 2.2,
+        mu: float = 6.0,
+        wk_kappa: float = 0.25,
         use_fused_cuda: bool = True,
         use_dilated_wave: bool = False,
         use_mean_field: bool = False,
         use_mono_kernel: bool = False,
+        use_cl30_stereo: bool = False,
         seed: int = 37,
     ) -> None:
         super().__init__()
@@ -546,10 +576,13 @@ class BinocularS2VisualCortex(nn.Module):
         self.k_ticks = int(k_ticks)
         self.dt = float(dt)
         self.alpha = float(alpha)
+        self.mu = float(mu)
+        self.wk_kappa = float(wk_kappa)
         self.use_fused_cuda = bool(use_fused_cuda)
         self.use_dilated_wave = bool(use_dilated_wave)
         self.use_mean_field = bool(use_mean_field)
         self.use_mono_kernel = bool(use_mono_kernel)
+        self.use_cl30_stereo = bool(use_cl30_stereo)
         d0 = self.c0 * 3
         d1 = self.c1 * 3
 
@@ -560,19 +593,24 @@ class BinocularS2VisualCortex(nn.Module):
                 n_channels=self.c0,
                 k_ticks=k_ticks,
                 dt=self.dt,
+                mu=self.mu,
                 alpha=self.alpha,
+                wk_kappa=self.wk_kappa,
                 use_fused_cuda=self.use_fused_cuda,
                 use_dilated_wave=self.use_dilated_wave,
                 use_mean_field=self.use_mean_field,
                 use_mono_kernel=self.use_mono_kernel,
                 seed=seed + 1,
             )
-            self.proj1 = nn.Conv2d(2 * d0, d1, kernel_size=3, stride=2, padding=1, bias=True)
+            p1_in = (2 * d0 + self.c0) if self.use_cl30_stereo else (2 * d0)
+            self.proj1 = nn.Conv2d(p1_in, d1, kernel_size=3, stride=2, padding=1, bias=True)
             self.stage1 = S2ConvStage(
                 n_channels=self.c1,
                 k_ticks=k_ticks,
                 dt=self.dt,
+                mu=self.mu,
                 alpha=self.alpha,
+                wk_kappa=self.wk_kappa,
                 use_fused_cuda=self.use_fused_cuda,
                 use_dilated_wave=self.use_dilated_wave,
                 use_mean_field=self.use_mean_field,
@@ -585,7 +623,9 @@ class BinocularS2VisualCortex(nn.Module):
                 n_channels=self.c1,
                 k_ticks=k_ticks,
                 dt=self.dt,
+                mu=self.mu,
                 alpha=self.alpha,
+                wk_kappa=self.wk_kappa,
                 use_fused_cuda=self.use_fused_cuda,
                 use_dilated_wave=self.use_dilated_wave,
                 use_mean_field=self.use_mean_field,
@@ -622,6 +662,15 @@ class BinocularS2VisualCortex(nn.Module):
     def core_bytes(self) -> int:
         return int(sum(p.numel() * 2 for p in self.parameters()))  # FP16 active footprint
 
+    def fold_triplet_scale_gauge(self) -> None:
+        """In-place exact R_+^C triplet Frobenius norm folding on proj0/proj1/proj2_pw."""
+        with torch.no_grad():
+            for layer in (self.proj0, self.proj1, self.proj2_pw):
+                wf, bf = _fold_conv_triplet_gauge(layer.weight, layer.bias)
+                layer.weight.copy_(wf)
+                if layer.bias is not None and bf is not None:
+                    layer.bias.copy_(bf)
+
     def forward(
         self,
         eye_left: Tensor,
@@ -632,17 +681,21 @@ class BinocularS2VisualCortex(nn.Module):
     ) -> Dict[str, object]:
         """Forward pass for binocular (B, 24, 24, 3) stereo eye tensors."""
         qf = _q_sym_int8 if quantize else (lambda t: t)
+        qs2 = _q_s2_fixed if quantize else (lambda t: t)
         B = eye_left.shape[0]
         d0 = self.c0 * 3
         d1 = self.c1 * 3
 
         # Stage 0: batched Siamese L/R V1 pass in NCHW / BC3HW (zero transpose copies)
         eyes_cat = torch.cat([eye_left, eye_right], dim=0).permute(0, 3, 1, 2).contiguous()
-        p0_w = qf(self.proj0.weight.detach()) if quantize else self.proj0.weight
-        p0_b = qf(self.proj0.bias.detach()) if quantize else self.proj0.bias
-        h0 = F.conv2d(qf(eyes_cat), p0_w, p0_b, stride=2, padding=1)
         if quantize:
-            h0 = qf(h0)
+            p0_wf, p0_bf = _fold_conv_triplet_gauge(self.proj0.weight.detach(), self.proj0.bias.detach())
+            p0_w = qf(p0_wf)
+            p0_b = p0_bf  # keep bias FP32/INT32 inside fused _norm_s2_bc3hw
+        else:
+            p0_w, p0_b = self.proj0.weight, self.proj0.bias
+        h0 = F.conv2d(qf(eyes_cat), p0_w, p0_b, stride=2, padding=1)
+        # Do NOT fake-quantize unbounded h0 before _norm_s2_bc3hw (INT32 accum fuses directly into norm)
         s0_all, t0_all, eq0, fp0, wk0_all = self.stage0(_norm_s2_bc3hw(h0), quantize=quantize, k_override=k_override)
         s0_l, s0_r = s0_all[:B], s0_all[B:]
         tl0_ps, tr0_ps = t0_all[:B], t0_all[B:]
@@ -652,27 +705,35 @@ class BinocularS2VisualCortex(nn.Module):
         stereo_vec = torch.linalg.cross(s0_l, s0_r, dim=2)  # (B, C0, 3, 12, 12)
         disparity_mag = stereo_vec.norm(dim=2).mean(dim=(1, 2, 3))  # (B,)
         m0 = 0.5 * (s0_l + s0_r)
-        fuse0 = torch.cat([m0, stereo_vec], dim=1).view(B, 2 * d0, 12, 12)
+        if self.use_cl30_stereo:
+            stereo_dot = (s0_l * s0_r).sum(dim=2)  # (B, C0, 12, 12)
+            fuse0 = torch.cat([torch.cat([m0, stereo_vec], dim=1).view(B, 2 * d0, 12, 12), stereo_dot], dim=1)
+        else:
+            fuse0 = torch.cat([m0, stereo_vec], dim=1).view(B, 2 * d0, 12, 12)
 
         # Stage 1: Early binocular fusion (12x12 -> 6x6)
-        p1_w = qf(self.proj1.weight.detach()) if quantize else self.proj1.weight
-        p1_b = qf(self.proj1.bias.detach()) if quantize else self.proj1.bias
-        h1 = F.conv2d(qf(fuse0), p1_w, p1_b, stride=2, padding=1)
         if quantize:
-            h1 = qf(h1)
+            p1_wf, p1_bf = _fold_conv_triplet_gauge(self.proj1.weight.detach(), self.proj1.bias.detach())
+            p1_w = qf(p1_wf)
+            p1_b = p1_bf
+        else:
+            p1_w, p1_b = self.proj1.weight, self.proj1.bias
+        h1 = F.conv2d(qs2(fuse0), p1_w, p1_b, stride=2, padding=1)
         s1, t1_ps, eq1, fp1, _ = self.stage1(_norm_s2_bc3hw(h1), quantize=quantize, k_override=k_override)
         s1_nchw = s1.view(B, d1, 6, 6)
 
         # Stage 2: 6x6 factorized refinement
         p2dw_w = qf(self.proj2_dw.weight.detach()) if quantize else self.proj2_dw.weight
-        p2pw_w = qf(self.proj2_pw.weight.detach()) if quantize else self.proj2_pw.weight
-        p2pw_b = qf(self.proj2_pw.bias.detach()) if quantize else self.proj2_pw.bias
-        h2_d = F.conv2d(qf(s1_nchw), p2dw_w, padding=1, groups=d1)
+        if quantize:
+            p2pw_wf, p2pw_bf = _fold_conv_triplet_gauge(self.proj2_pw.weight.detach(), self.proj2_pw.bias.detach())
+            p2pw_w = qf(p2pw_wf)
+            p2pw_b = p2pw_bf
+        else:
+            p2pw_w, p2pw_b = self.proj2_pw.weight, self.proj2_pw.bias
+        h2_d = F.conv2d(qs2(s1_nchw), p2dw_w, padding=1, groups=d1)
         if quantize:
             h2_d = qf(h2_d)
         h2 = F.conv2d(h2_d, p2pw_w, p2pw_b)
-        if quantize:
-            h2 = qf(h2)
         s2, t2_ps, eq2, fp2, _ = self.stage2(_norm_s2_bc3hw(h2), quantize=quantize, k_override=k_override)
         s2_nchw = s2.view(B, d1, 6, 6)
 
@@ -680,25 +741,25 @@ class BinocularS2VisualCortex(nn.Module):
         ventral_feat = s2_nchw.mean(dim=(2, 3))
         pos_peak = s2_nchw.amax(dim=(2, 3))
         neg_peak = -s2_nchw.amin(dim=(2, 3))
-        feat = qf(torch.cat([ventral_feat, pos_peak, neg_peak], dim=-1))
+        feat = qs2(torch.cat([ventral_feat, pos_peak, neg_peak], dim=-1))
 
         # Unburied 1x1 linear vMF spatial softmax bearing readout (zero background dilution)
         lw = qf(self.loc_head.weight.detach()) if quantize else self.loc_head.weight
-        lb = qf(self.loc_head.bias.detach()) if quantize else self.loc_head.bias
-        loc_logits = F.conv2d(qf(s2_nchw), lw, lb).view(B, len(VISION_CLASSES), 36)
+        lb = self.loc_head.bias.detach() if quantize else self.loc_head.bias
+        loc_logits = F.conv2d(qs2(s2_nchw), lw, lb).view(B, len(VISION_CLASSES), 36)
         loc_probs = torch.softmax(loc_logits, dim=-1)
         bx = (loc_probs * self.grid_x).sum(dim=-1)
         by = (loc_probs * self.grid_y).sum(dim=-1)
         bearing_xy = torch.stack([bx, by], dim=-1)  # strictly in [-1, 1]
 
         rw = qf(self.readout.weight.detach()) if quantize else self.readout.weight
-        rb = qf(self.readout.bias.detach()) if quantize else self.readout.bias
+        rb = self.readout.bias.detach() if quantize else self.readout.bias
         dcw = qf(self.door_color_head.weight.detach()) if quantize else self.door_color_head.weight
-        dcb = qf(self.door_color_head.bias.detach()) if quantize else self.door_color_head.bias
+        dcb = self.door_color_head.bias.detach() if quantize else self.door_color_head.bias
         dlw = qf(self.door_locked_head.weight.detach()) if quantize else self.door_locked_head.weight
-        dlb = qf(self.door_locked_head.bias.detach()) if quantize else self.door_locked_head.bias
+        dlb = self.door_locked_head.bias.detach() if quantize else self.door_locked_head.bias
         slw = qf(self.switch_locked_head.weight.detach()) if quantize else self.switch_locked_head.weight
-        slb = qf(self.switch_locked_head.bias.detach()) if quantize else self.switch_locked_head.bias
+        slb = self.switch_locked_head.bias.detach() if quantize else self.switch_locked_head.bias
 
         logits = F.linear(feat, rw, rb)
         door_color_logit = F.linear(feat, dcw, dcb).squeeze(-1)
@@ -755,7 +816,6 @@ class BinocularS2VisualCortex(nn.Module):
         switch_is_locked: Optional[float] = None,
     ) -> None:
         """Zero-BPTT online delta-rule update on unburied readouts (strictly no_grad)."""
-        del dorsal_xy_feat, gt_offsets
         with torch.no_grad():
             f = feat.detach().reshape(-1)
             t = target_vec.detach().reshape(-1).to(dtype=f.dtype, device=f.device)
@@ -765,6 +825,25 @@ class BinocularS2VisualCortex(nn.Module):
             self.readout.bias.add_(lr * 0.35 * err)
             self.readout.weight.clamp_(-3.0, 3.0)
             self.readout.bias.clamp_(-3.0, 3.0)
+
+            # 4-line zero-BPTT vMF spatial-softmax delta update on loc_head
+            if dorsal_xy_feat is not None and gt_offsets:
+                s2_map = dorsal_xy_feat.detach()[0].reshape(self.c1 * 3, 36)  # (d1, 36)
+                gx = self.grid_x.reshape(36).to(dtype=s2_map.dtype, device=s2_map.device)
+                gy = self.grid_y.reshape(36).to(dtype=s2_map.dtype, device=s2_map.device)
+                lw_2d = self.loc_head.weight.view(len(VISION_CLASSES), self.c1 * 3)
+                for ci, cname in enumerate(VISION_CLASSES):
+                    off = gt_offsets.get(cname)
+                    if off is None or float(t[ci].item()) < 0.5:
+                        continue
+                    tx, ty = float(off[0]), float(off[1])
+                    tgt_p = torch.softmax(-6.0 * ((gx - tx) ** 2 + (gy - ty) ** 2), dim=0)
+                    cur_p = torch.softmax(lw_2d[ci] @ s2_map + self.loc_head.bias[ci], dim=0)
+                    d_loc = tgt_p - cur_p
+                    lw_2d[ci].add_(lr * 0.5 * (s2_map @ d_loc))
+                    self.loc_head.bias[ci].add_(lr * 0.1 * d_loc.sum())
+                self.loc_head.weight.clamp_(-3.0, 3.0)
+                self.loc_head.bias.clamp_(-3.0, 3.0)
 
             for val, head in (
                 (door_is_blue, self.door_color_head),
@@ -830,6 +909,8 @@ def _get_synth_cache(device: torch.device, size: int, view_radius: float) -> Dic
     cached = _SYNTH_CACHE.get(key)
     if cached is not None:
         return cached
+    if len(_SYNTH_CACHE) >= 16:
+        _SYNTH_CACHE.pop(next(iter(_SYNTH_CACHE)))
     lin = torch.linspace(-view_radius, view_radius, size, device=device, dtype=torch.float32)
     gy, gx = torch.meshgrid(lin, lin, indexing="ij")
     cache = {
@@ -1016,6 +1097,7 @@ def quantize_visual_cortex_w8a8(
 ) -> Dict[str, float]:
     """Full end-to-end symmetric per-tensor W8A8 INT8 audit across all stages & heads."""
     with torch.no_grad():
+        cortex.fold_triplet_scale_gauge()
         out_fp = cortex(eye_left, eye_right, quantize=False)
         out_q = cortex(eye_left, eye_right, quantize=True)
         logits_fp = out_fp["logits"].to(dtype=torch.float32)  # type: ignore[union-attr]

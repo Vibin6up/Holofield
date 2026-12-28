@@ -217,7 +217,7 @@ __device__ __forceinline__ void su2_update_single(
         const float qdot = fmaf(q_mid.x, h_tot.x, fmaf(q_mid.y, h_tot.y, fmaf(q_mid.z, h_tot.z, q_mid.w * h_tot.w)));
         const float theta = dt * baoab_coriolis * qdot;
         float s_th, c_th;
-        sincosf(theta, &s_th, &c_th);
+        __sincosf(theta, &s_th, &c_th);
         const float adot = fmaf(ax.x, vx, fmaf(ax.y, vy, ax.z * vz));
         const float cx = ax.y * vz - ax.z * vy;
         const float cy = ax.z * vx - ax.x * vz;

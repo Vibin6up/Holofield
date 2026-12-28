@@ -263,7 +263,7 @@ class AutonomousMarmosetAgent:
             v,
             source_tag=source_tag,  # type: ignore[arg-type]
             gloss=f"hazard_{tile[0]}_{tile[1]}",
-            allow_mitosis=True,
+            allow_mitosis=False,
         )
         if res["status"] == "WRITTEN":
             self._recorded_hazard_tiles.add(tile)
@@ -352,7 +352,7 @@ class AutonomousMarmosetAgent:
                 if cue_words:
                     cue = torch.stack([self._word_holon_key(cw) for cw in cue_words], dim=0).mean(dim=0)
                     cue = cue / cue.norm().clamp_min(1e-12)
-                    l_vec = lex_h.read("vocal_text_production", cue)
+                    l_vec = lex_h.read("vocal_text_production", cue, channel_id=None)
                     feat[13:16] = l_vec[:3].detach().to(dtype=torch.float32)
 
             nrm = float(feat.norm().item())
@@ -406,6 +406,25 @@ class AutonomousMarmosetAgent:
         self.last_emitted_mask = torch.cat((self.last_emitted_mask, z_one.clone()), dim=0)
         self.record_lexical_concept(w, seed_parts, source_tag="HUMAN_TEACHER")
         return idx
+
+    def clear_relocated_hazards(self) -> None:
+        """Reset transient tile hazards on episode respawn without zombie channel bloat."""
+        self.danger_nogo.clear()
+        self._recorded_hazard_tiles.clear()
+        sub = self.brain.holons.get("SubcorticalHolon")
+        if sub is None:
+            return
+        tap = sub.taps.get("basal_action_gate")
+        if tap is None:
+            return
+        for ch in sub.channels:
+            ch.weight.zero_()
+            tap.keys_for(ch.channel_id).clear()
+            tap.vals_for(ch.channel_id).clear()
+        sub.channels = sub.channels[:1]
+        sub.channels[0].maturity = "MATURE_ANCHOR"
+        sub.budget.hot_slots = 1
+        sub._invalidate_cache()
 
     def reset_episode_beliefs(self, start_pos: Tuple[float, float]) -> None:
         self.brain.position = [float(start_pos[0]), float(start_pos[1])]

@@ -74,7 +74,7 @@ def _load_cuda_ext():
     try:
         build_dir = REPO_ROOT / ".holofield_state" / "cuda_build"
         build_dir.mkdir(parents=True, exist_ok=True)
-        so_path = build_dir / "libholofield_sm86.so"
+        so_path = build_dir / "libholofield_v23_sm86.so"
         src_mtime = CUDA_SRC.stat().st_mtime
         if not so_path.exists() or so_path.stat().st_mtime < src_mtime:
             cmd = [
@@ -241,7 +241,13 @@ def compile_and_audit_sm86_kernels(arch: str = "sm_86") -> Dict[str, object]:
                 current_name = m_fn.group(1)
                 kernels.setdefault(
                     current_name,
-                    {"registers": 0, "smem_bytes": 0, "spill_stores_bytes": 0, "spill_loads_bytes": 0},
+                    {
+                        "registers": 0,
+                        "smem_bytes": 0,
+                        "stack_bytes": 0,
+                        "spill_stores_bytes": 0,
+                        "spill_loads_bytes": 0,
+                    },
                 )
             if not current_name:
                 continue
@@ -251,6 +257,9 @@ def compile_and_audit_sm86_kernels(arch: str = "sm_86") -> Dict[str, object]:
             m_smem = re.search(r"(\d+)\s+bytes smem", line)
             if m_smem:
                 kernels[current_name]["smem_bytes"] = int(m_smem.group(1))
+            m_stack = re.search(r"(\d+)\s+bytes\s+stack\s+frame", line)
+            if m_stack:
+                kernels[current_name]["stack_bytes"] = int(m_stack.group(1))
             m_spill = re.search(r"(\d+)\s+bytes spill stores,\s+(\d+)\s+bytes spill loads", line)
             if m_spill:
                 kernels[current_name]["spill_stores_bytes"] = int(m_spill.group(1))
@@ -258,12 +267,14 @@ def compile_and_audit_sm86_kernels(arch: str = "sm_86") -> Dict[str, object]:
         zero_spill = bool(kernels) and all(
             k["spill_stores_bytes"] == 0 and k["spill_loads_bytes"] == 0 for k in kernels.values()
         )
+        zero_stack = bool(kernels) and all(k["stack_bytes"] == 0 for k in kernels.values())
         return {
             "available": True,
             "compiled": True,
             "arch": arch,
             "cubin_bytes": cubin.stat().st_size,
             "zero_spill": zero_spill,
+            "zero_stack": zero_stack,
             "kernels": kernels,
         }
 

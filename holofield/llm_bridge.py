@@ -289,7 +289,7 @@ class QwenHolofieldBridge:
         self.last_verdict: str = "IDLE"
         self._pending_quarantine_idx: Optional[int] = None
         self._pending_holon: Optional[Holon] = None
-        self._pending_by_agent: Dict[str, Tuple[int, Holon]] = {}
+        self._pending_by_agent: Dict[str, Tuple[int, Holon]] = {}  # stores monotonic proposal_id
         self._last_call_by_agent: Dict[str, int] = {}
 
     def set_enabled(self, enabled: bool) -> None:
@@ -401,6 +401,8 @@ class QwenHolofieldBridge:
             "gates_locked": bool(world.gates_locked),
             "can_reach_switch": bool(sw_check["ok"]) if bool(world.gates_locked) else True,
             "rule_believed": agent.belief.believed_lever_rule,
+            "held_item": agent.belief.held_item or "",
+            "known_door_color": agent.belief.known_door_color or "",
         }
 
         # Phase 4C Recall-Before-Wake: check local certified Holon memories before waking external LLM
@@ -606,7 +608,8 @@ class QwenHolofieldBridge:
                 q_idx = int(q_res["quarantine_idx"])
                 self._pending_quarantine_idx = q_idx
                 self._pending_holon = lex_h
-                self._pending_by_agent[agent.brain.name] = (q_idx, lex_h)
+                p_id = int(q_res.get("proposal_id", -1))
+                self._pending_by_agent[agent.brain.name] = (p_id, lex_h)
         self.last_call_step = int(step)
         self._last_call_by_agent[agent.brain.name] = int(step)
 
@@ -663,12 +666,18 @@ class QwenHolofieldBridge:
         agent_name: Optional[str] = None,
     ) -> Dict[str, object]:
         """Certify the most recent quarantined LLM_PROPOSAL for agent_name after physical verification."""
+        proposal_id: Optional[int] = None
+        idx: int = -1
         if agent_name is not None:
             entry = self._pending_by_agent.pop(agent_name, None)
             if entry is None:
                 return {"certified": False, "status": "NONE_PENDING"}
-            idx, target_holon = entry
-            if self._pending_quarantine_idx == idx and self._pending_holon is target_holon:
+            p_id, target_holon = entry
+            if p_id >= 0:
+                proposal_id = p_id
+            else:
+                idx = p_id
+            if self._pending_holon is target_holon:
                 self._pending_quarantine_idx = None
                 self._pending_holon = None
         else:
@@ -678,12 +687,13 @@ class QwenHolofieldBridge:
             idx = self._pending_quarantine_idx
             self._pending_quarantine_idx = None
             self._pending_holon = None
-        if idx < 0 or idx >= len(target_holon.quarantine_episodes):
+        if proposal_id is None and (idx < 0 or idx >= len(target_holon.quarantine_episodes)):
             return {"certified": False, "status": "NONE_PENDING"}
         res = target_holon.certify_quarantined_proposal(
             quarantine_idx=idx,
             delta_surprise=delta_surprise,
             mdl_gate=self.mdl_gate,
+            proposal_id=proposal_id,
         )
         if res.get("certified"):
             self.certified_commits += 1

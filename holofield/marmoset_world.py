@@ -180,6 +180,7 @@ class DualMarmosetWorld:
         self.rule_revisions: int = 0
         self.sleep_cycles: int = 0
         self.checkpoint_count: int = 0
+        self._last_auto_ckpt_step: int = -10_000
         self._last_revision_entry_a: int | None = None
         self._last_revision_entry_b: int | None = None
         self.custom_aliases: Dict[str, str] = {}
@@ -262,6 +263,12 @@ class DualMarmosetWorld:
             srigl_rem_triage(g, n_rewire=1)
             if agent.last_cb_err_norm > 0.25 and bool((g.slot_state == 0).any().item()):
                 birth_dual_gradmax_spinor(g)
+        # Drain buffered Wake surprise episodes through SHY SVD compaction when present
+        if brain.sleep.inbox:
+            try:
+                brain.sleep.run_nrem_shy(use_shy=True)
+            except Exception:
+                pass
         # Track real multi-sleep vocal drift coherence via PythagoreanDriftTracker (detached CPU FP32)
         if not brain.sleep.inbox and hasattr(agent, "w_vocal"):
             cur_v = agent.w_vocal.detach().to(device="cpu", dtype=torch.float32).clone()
@@ -278,7 +285,8 @@ class DualMarmosetWorld:
             rns_residue=brain.wave_bus.clock.residue_key,
             wave_phase=brain.last_phase,
         )
-        if self.checkpoint_dir is not None:
+        if self.checkpoint_dir is not None and (self.step_num - self._last_auto_ckpt_step) >= 250:
+            self._last_auto_ckpt_step = int(self.step_num)
             self.save_checkpoint()
 
     def _build_objects(self) -> List[WorldObject]:
@@ -410,7 +418,7 @@ class DualMarmosetWorld:
             for ag in (self.agent_a, self.agent_b):
                 ag.belief.entities.clear()
                 ag.belief.known_door_color = None
-                ag.danger_nogo.clear()
+                ag.clear_relocated_hazards()
                 ag.belief.decay_uncertainty(rate=1.2)
                 ag.last_cb_input = None
                 ag.last_cb_pred = None
@@ -449,7 +457,7 @@ class DualMarmosetWorld:
         for ag in (self.agent_a, self.agent_b):
             ag.belief.entities.clear()
             ag.belief.known_door_color = None
-            ag.danger_nogo.clear()
+            ag.clear_relocated_hazards()
             ag.belief.decay_uncertainty(rate=1.2)
             ag.last_cb_input = None
             ag.last_cb_pred = None
@@ -865,6 +873,8 @@ class DualMarmosetWorld:
             self._total_attempts += 1
             self._total_hits += 1 if hit else 0
             self._stage_hits.append(1 if hit else 0)
+            if len(self._stage_hits) > 32:
+                self._stage_hits = self._stage_hits[-32:]
             if spk_agent is self.agent_a:
                 da_a = rpe
             else:
@@ -1259,6 +1269,10 @@ class DualMarmosetWorld:
             "ventral_what": max(0.65 if vis_a else 0.25, float(vis_res_a["ventral_sal"])),  # type: ignore[arg-type]
             "dorsal_where": max(0.60, float(vis_res_a["dorsal_sal"])),  # type: ignore[arg-type]
             "trn_thalamic_gate": 0.65,
+            "basal_action_gate": 0.55 if abs(da_a) > 0.1 else 0.30,
+            "interoceptive_drive": max(0.20, min(0.95, 0.5 * (self.brain_a.drives.hunger + self.brain_a.drives.thirst))),
+            "cerebellar_predictor": max(0.20, min(0.95, 0.25 + float(self.agent_a.last_cb_err_norm))),
+            "parietal_numeric_compute": 0.42 if self.agent_a.belief.held_item is not None else 0.22,
             "vocal_text_production": 0.90 if text_a else 0.20,
             "auditory_text_comprehension": 0.85 if text_b else 0.20,
             "granular_pfc_planner": 0.78 if self.stage in ("D4", "D5", "D6") else 0.45,
@@ -1271,6 +1285,10 @@ class DualMarmosetWorld:
             "ventral_what": max(0.65 if vis_b else 0.25, float(vis_res_b["ventral_sal"])),  # type: ignore[arg-type]
             "dorsal_where": max(0.60, float(vis_res_b["dorsal_sal"])),  # type: ignore[arg-type]
             "trn_thalamic_gate": 0.65,
+            "basal_action_gate": 0.55 if abs(da_b) > 0.1 else 0.30,
+            "interoceptive_drive": max(0.20, min(0.95, 0.5 * (self.brain_b.drives.hunger + self.brain_b.drives.thirst))),
+            "cerebellar_predictor": max(0.20, min(0.95, 0.25 + float(self.agent_b.last_cb_err_norm))),
+            "parietal_numeric_compute": 0.42 if self.agent_b.belief.held_item is not None else 0.22,
             "vocal_text_production": 0.90 if text_b else 0.20,
             "auditory_text_comprehension": 0.85 if text_a else 0.20,
             "granular_pfc_planner": 0.78 if self.stage in ("D4", "D5", "D6") else 0.45,
@@ -1387,10 +1405,19 @@ class DualMarmosetWorld:
             "dialogue": list(self.dialogue_log[-60:]),
             "overlap_count": self.channel.turn_ctrl.overlap_count,
         }
-        self.history.append(frame)
-        # O(1) overnight-safe ring buffers
-        if len(self.history) > 256:
-            self.history = self.history[-256:]
+        # O(1) overnight-safe ring buffers (strip large base64 eyes from archived history)
+        hist_frame = dict(frame)
+        for bk in ("brain_a", "brain_b"):
+            b_copy = dict(hist_frame[bk])  # type: ignore[arg-type]
+            if isinstance(b_copy.get("vision"), dict):
+                v_copy = dict(b_copy["vision"])
+                v_copy["eye_l"] = ""
+                v_copy["eye_r"] = ""
+                b_copy["vision"] = v_copy
+            hist_frame[bk] = b_copy
+        self.history.append(hist_frame)
+        if len(self.history) > 32:
+            self.history = self.history[-32:]
         if len(self.dialogue_log) > 1000:
             self.dialogue_log = self.dialogue_log[-1000:]
         if len(self.milestones) > 100:

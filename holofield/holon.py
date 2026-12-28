@@ -233,19 +233,38 @@ class Holon:
         ]
         self.quarantine_episodes: List[Dict[str, object]] = []
         self.episode_metadata: List[Dict[str, object]] = []
+        self.certified_registry: List[Dict[str, object]] = []
+        self._next_proposal_id: int = 1
         self.budget = MoRAMBudget(max_hot_slots=max_hot_slots, hot_slots=1, cold_slots=0)
         self.spawn_count: int = 0
         self.prune_count: int = 0
         self._rank_cache: Dict[int, int] = {}
         self._pjoint_cache: Dict[int, Tensor] = {}
+        self._centroid_cache: Dict[int, Tensor] = {}
 
     def _invalidate_cache(self, channel_id: int | None = None) -> None:
         if channel_id is None:
             self._rank_cache.clear()
             self._pjoint_cache.clear()
+            self._centroid_cache.clear()
         else:
             self._rank_cache.pop(channel_id, None)
             self._pjoint_cache.pop(channel_id, None)
+            self._centroid_cache.pop(channel_id, None)
+
+    def _channel_centroid(self, channel_id: int) -> Tensor | None:
+        if channel_id in self._centroid_cache:
+            return self._centroid_cache[channel_id]
+        k_all = self._stack_protected_keys(channel_id=channel_id)
+        if k_all.shape[1] == 0:
+            return None
+        c = k_all.mean(dim=1)
+        nrm = float(c.norm().item())
+        if nrm <= 1e-12:
+            return None
+        cu = c / nrm
+        self._centroid_cache[channel_id] = cu
+        return cu
 
     def attach_tap(self, name: str, d_in: int | None = None, align_r: Tensor | None = None) -> HolonTap:
         """Attach an isolated linear tap (zero shared post-tap normalization)."""
@@ -278,11 +297,37 @@ class Holon:
     def read(self, tap_name: str, raw_key: Tensor, channel_id: int | None = 0) -> Tensor:
         """Retrieve memory vector through isolated tap (zero cross-tap norm coupling)."""
         k = self.project_key(tap_name, raw_key)
-        if channel_id is None:
-            w = sum(ch.weight for ch in self.channels)
-        else:
+        if channel_id is not None:
             w = self.channels[channel_id].weight
-        return (w @ k.T).T if k.ndim == 2 else (w @ k)
+            return (w @ k.T).T if k.ndim == 2 else (w @ k)
+        if len(self.channels) == 1:
+            w = self.channels[0].weight
+            return (w @ k.T).T if k.ndim == 2 else (w @ k)
+
+        # Route across multi-channel Holon via cosine similarity to per-channel unit centroids
+        centroids: List[Tuple[int, Tensor]] = []
+        for ch in self.channels:
+            cu = self._channel_centroid(ch.channel_id)
+            if cu is not None:
+                centroids.append((ch.channel_id, cu))
+        if not centroids:
+            w = self.channels[0].weight
+            return (w @ k.T).T if k.ndim == 2 else (w @ k)
+
+        c_mat = torch.stack([cu for _, cu in centroids], dim=0).to(device=k.device, dtype=k.dtype)
+        c_ids = [cid for cid, _ in centroids]
+        if k.ndim == 1:
+            kn = k.norm().clamp_min(1e-12)
+            scores = c_mat @ (k / kn)
+            best_cid = c_ids[int(torch.argmax(scores).item())]
+            return self.channels[best_cid].weight @ k
+        kn = k.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        scores = (k / kn) @ c_mat.T
+        best_pos = torch.argmax(scores, dim=-1).tolist()
+        out = torch.empty((k.shape[0], self.d_out), dtype=k.dtype, device=k.device)
+        for row_i, bp in enumerate(best_pos):
+            out[row_i] = self.channels[c_ids[int(bp)]].weight @ k[row_i]
+        return out
 
     def _stack_protected_keys(self, exclude_tap: str | None = None, channel_id: int = 0) -> Tensor:
         cols: List[Tensor] = []
@@ -365,7 +410,10 @@ class Holon:
 
         # Sperber epistemic vigilance quarantine: PARTNER_TESTIMONY / LLM_PROPOSAL never write MATURE_ANCHOR
         if source_tag in ("PARTNER_TESTIMONY", "LLM_PROPOSAL"):
+            pid = self._next_proposal_id
+            self._next_proposal_id += 1
             rec = {
+                "proposal_id": pid,
                 "tap": tap_name,
                 "key": k.clone(),
                 "value": v.clone(),
@@ -376,7 +424,13 @@ class Holon:
             self.quarantine_episodes.append(rec)
             if len(self.quarantine_episodes) > 256:
                 self.quarantine_episodes = self.quarantine_episodes[-256:]
-            return {"status": "QUARANTINED", "channel_id": -1, "spawned": False, "quarantine_idx": len(self.quarantine_episodes) - 1}
+            return {
+                "status": "QUARANTINED",
+                "channel_id": -1,
+                "spawned": False,
+                "quarantine_idx": len(self.quarantine_episodes) - 1,
+                "proposal_id": pid,
+            }
 
         spawned = False
         if channel_id == 0:
@@ -386,7 +440,8 @@ class Holon:
         p_joint = self.joint_nullspace_projector(channel_id)
         k_proj = p_joint @ k
         denom = float((k_proj * k_proj).sum().item())
-        if denom <= 1e-12:
+        k_sq = float((k * k).sum().item())
+        if denom <= max(1e-12, 1e-4 * k_sq):
             return {"status": "RANK_SATURATED", "channel_id": channel_id, "spawned": spawned}
         err = v - (ch.weight @ k)
         # Update lies strictly inside P_joint: Delta_W K_protected == 0 identically
@@ -397,7 +452,12 @@ class Holon:
             tap = self.taps[tap_name]
             tap.keys_for(channel_id).append(k.clone())
             tap.vals_for(channel_id).append(v.clone())
-            self._invalidate_cache(channel_id)
+            # Incremental O(d_k^2) rank-1 projector update instead of full SVD rebuild
+            if channel_id in self._pjoint_cache and channel_id in self._rank_cache:
+                p_next = self._pjoint_cache[channel_id] - torch.outer(k_proj, k_proj) / denom
+                self._pjoint_cache[channel_id] = 0.5 * (p_next + p_next.T)
+                self._rank_cache[channel_id] += 1
+            self._centroid_cache.pop(channel_id, None)
         if gloss and not ch.gloss:
             ch.gloss = gloss
         if event_boundary_id is not None or wave_phase_stamp is not None or gloss:
@@ -423,14 +483,15 @@ class Holon:
         source_tag: SourceTag = "SELF_PERCEPT",
         gloss: str = "",
         match_cos_thresh: float = 0.92,
-        channel_id: int = 0,
+        channel_id: int | None = None,
         event_boundary_id: int | None = None,
         wave_phase_stamp: Tuple[int, ...] | None = None,
     ) -> Dict[str, object]:
         """Surgically revise an existing belief via oblique forget + AlphaEdit write.
 
         Quarantines PARTNER_TESTIMONY without touching mature anchors; preserves 0.0
-        drift on all untouched modalities and sibling anchors.
+        drift on all untouched modalities and sibling anchors. Scans all channels
+        when channel_id is None.
         """
         if source_tag in ("PARTNER_TESTIMONY", "LLM_PROPOSAL"):
             q_res = self.write_episode(
@@ -453,17 +514,22 @@ class Holon:
         k_proj = self.project_key(tap_name, raw_key).reshape(self.d_k)
         k_norm = k_proj.norm().clamp_min(1e-12)
         tap = self.taps[tap_name]
+        search_cids = [ch.channel_id for ch in self.channels] if channel_id is None else [channel_id]
         matched_idx: int | None = None
+        matched_cid: int = 0 if channel_id is None else channel_id
         best_cos = match_cos_thresh
-        for i, pk in enumerate(tap.protected_keys):
-            p_vec = pk.reshape(self.d_k)
-            cos = float(((k_proj * p_vec).sum() / (k_norm * p_vec.norm().clamp_min(1e-12))).item())
-            if cos >= best_cos:
-                best_cos = cos
-                matched_idx = i
+        for cid in search_cids:
+            for i, pk in enumerate(tap.keys_for(cid)):
+                p_vec = pk.reshape(self.d_k)
+                cos = float(((k_proj * p_vec).sum() / (k_norm * p_vec.norm().clamp_min(1e-12))).item())
+                if cos >= best_cos:
+                    best_cos = cos
+                    matched_idx = i
+                    matched_cid = cid
 
+        write_cid = matched_cid if matched_idx is not None else (0 if channel_id is None else channel_id)
         if matched_idx is not None:
-            self.forget_episode(tap_name=tap_name, anchor_idx=matched_idx, channel_id=channel_id)
+            self.forget_episode(tap_name=tap_name, anchor_idx=matched_idx, channel_id=matched_cid)
 
         w_res = self.write_episode(
             tap_name=tap_name,
@@ -472,7 +538,7 @@ class Holon:
             source_tag=source_tag,
             gloss=gloss,
             protect_anchor=True,
-            channel_id=channel_id,
+            channel_id=write_cid,
             event_boundary_id=event_boundary_id,
             wave_phase_stamp=wave_phase_stamp,
         )
@@ -634,6 +700,32 @@ class Holon:
         m = a.T @ b
         u, _, vt = torch.linalg.svd(m, full_matrices=False)
         r_mat = u @ vt
+        # Monotone Stiefel Generalized Power Iteration (GPI) for rectangular d_llm > d_k
+        # Warm-start from least-squares polar retraction when well-conditioned.
+        if d_llm > self.d_k:
+            ls_sol = torch.linalg.lstsq(a, b).solution
+            lu, _, lvt = torch.linalg.svd(ls_sol, full_matrices=False)
+            r_ls = lu @ lvt
+            loss_svd = float(((a @ r_mat - b) ** 2).sum().item())
+            loss_ls = float(((a @ r_ls - b) ** 2).sum().item())
+            if loss_ls < loss_svd:
+                r_mat = r_ls
+                best_loss = loss_ls
+            else:
+                best_loss = loss_svd
+            ata = a.T @ a
+            eig_max = float(torch.linalg.eigvalsh(ata)[-1].item())
+            alpha = 1.02 * max(eig_max, 1e-6)
+            for _ in range(32):
+                grad_step = alpha * r_mat - ata @ r_mat + m
+                gu, _, gvt = torch.linalg.svd(grad_step, full_matrices=False)
+                r_cand = gu @ gvt
+                cand_loss = float(((a @ r_cand - b) ** 2).sum().item())
+                if cand_loss <= best_loss:
+                    r_mat = r_cand
+                    best_loss = cand_loss
+                else:
+                    break
         aligned = a @ r_mat
         denom = float((aligned * aligned).sum().clamp_min(1e-18).item())
         scale = float((aligned * b).sum().item()) / denom
@@ -657,15 +749,25 @@ class Holon:
 
     def certify_quarantined_proposal(
         self,
-        quarantine_idx: int,
+        quarantine_idx: int = -1,
         delta_surprise: float = 1.0,
         mdl_gate: object | None = None,
         bits_per_weight: int = 8,
+        proposal_id: int | None = None,
     ) -> Dict[str, object]:
         """Graduate a quarantined proposal into MATURE_ANCHOR iff physical evidence & MDL pass."""
-        if quarantine_idx < 0 or quarantine_idx >= len(self.quarantine_episodes):
-            raise IndexError(f"quarantine_idx {quarantine_idx} out of range")
-        rec = self.quarantine_episodes[quarantine_idx]
+        rec: Dict[str, object] | None = None
+        if proposal_id is not None:
+            for cand in reversed(self.quarantine_episodes):
+                if cand.get("proposal_id") == proposal_id:
+                    rec = cand
+                    break
+            if rec is None:
+                return {"status": "PROPOSAL_NOT_FOUND", "certified": False, "mdl": None}
+        else:
+            if quarantine_idx < 0 or quarantine_idx >= len(self.quarantine_episodes):
+                raise IndexError(f"quarantine_idx {quarantine_idx} out of range")
+            rec = self.quarantine_episodes[quarantine_idx]
         if rec.get("status") != "AWAITING_ANCHOR":
             return {"status": str(rec.get("status")), "certified": False, "mdl": None}
 
@@ -683,10 +785,41 @@ class Holon:
         tap_name = str(rec["tap"])
         k = rec["key"].to(dtype=torch.float64).reshape(self.d_k)  # type: ignore[union-attr]
         v = rec["value"].to(dtype=torch.float64).reshape(self.d_out)  # type: ignore[union-attr]
+        gloss_str = str(rec.get("gloss", ""))
+
+        # Skip redundant rank consumption when an identical certified key already exists (cos > 0.995)
+        k_n = k.norm().clamp_min(1e-12)
+        tap = self.taps[tap_name]
+        for ch_existing in self.channels:
+            for pk in tap.keys_for(ch_existing.channel_id):
+                pn = pk.norm().clamp_min(1e-12)
+                if float(torch.dot(k / k_n, pk.reshape(self.d_k) / pn).item()) > 0.995:
+                    rec["status"] = "CERTIFIED_ANCHOR"
+                    if not any(
+                        e.get("gloss") == gloss_str and e.get("tap") == tap_name
+                        for e in self.certified_registry
+                    ):
+                        self.certified_registry.append(
+                            {
+                                "tap": tap_name,
+                                "channel_id": ch_existing.channel_id,
+                                "source_tag": "CERTIFIED_ANCHOR",
+                                "gloss": gloss_str,
+                            }
+                        )
+                    return {
+                        "status": "CERTIFIED_ANCHOR",
+                        "certified": True,
+                        "deduplicated": True,
+                        "channel_id": ch_existing.channel_id,
+                        "spawned": False,
+                        "mdl": mdl_info,
+                    }
+
         channel_id, spawned = self._select_active_channel(
             allow_mitosis=True,
             surprise_exceeded=True,
-            gloss=str(rec.get("gloss", "certified_llm")),
+            gloss=gloss_str or "certified_llm",
             source_tag="SELF_PERCEPT",
         )
 
@@ -694,26 +827,30 @@ class Holon:
         p_joint = self.joint_nullspace_projector(channel_id)
         k_proj = p_joint @ k
         denom = float((k_proj * k_proj).sum().item())
-        if denom <= 1e-12:
+        k_sq = float((k * k).sum().item())
+        if denom <= max(1e-12, 1e-4 * k_sq):
             rec["status"] = "RANK_SATURATED"
             return {"status": "RANK_SATURATED", "certified": False, "channel_id": channel_id, "spawned": spawned, "mdl": mdl_info}
         err = v - (ch.weight @ k)
         ch.weight = ch.weight + torch.outer(err, k_proj) / denom
-        tap = self.taps[tap_name]
         tap.keys_for(channel_id).append(k.clone())
         tap.vals_for(channel_id).append(v.clone())
-        self._invalidate_cache(channel_id)
+        if channel_id in self._pjoint_cache and channel_id in self._rank_cache:
+            p_next = self._pjoint_cache[channel_id] - torch.outer(k_proj, k_proj) / denom
+            self._pjoint_cache[channel_id] = 0.5 * (p_next + p_next.T)
+            self._rank_cache[channel_id] += 1
+        self._centroid_cache.pop(channel_id, None)
         rec["status"] = "CERTIFIED_ANCHOR"
-        self.episode_metadata.append(
-            {
-                "tap": tap_name,
-                "channel_id": channel_id,
-                "source_tag": "CERTIFIED_ANCHOR",
-                "gloss": str(rec.get("gloss", "")),
-                "event_boundary_id": None,
-                "wave_phase_stamp": None,
-            }
-        )
+        cert_entry = {
+            "tap": tap_name,
+            "channel_id": channel_id,
+            "source_tag": "CERTIFIED_ANCHOR",
+            "gloss": gloss_str,
+            "event_boundary_id": None,
+            "wave_phase_stamp": None,
+        }
+        self.certified_registry.append(cert_entry)
+        self.episode_metadata.append(dict(cert_entry))
         if len(self.episode_metadata) > 512:
             self.episode_metadata = self.episode_metadata[-512:]
         return {
@@ -728,7 +865,8 @@ class Holon:
         """List deduplicated certified advisor HINT anchors (newest first)."""
         seen: set[Tuple[str, int]] = set()
         out: List[Dict[str, object]] = []
-        for m in reversed(self.episode_metadata):
+        source_list = self.certified_registry if self.certified_registry else self.episode_metadata
+        for m in reversed(source_list):
             if m.get("source_tag") != "CERTIFIED_ANCHOR":
                 continue
             gloss = str(m.get("gloss", ""))
@@ -760,7 +898,8 @@ class Holon:
         if tap_name not in self.taps or not candidate_hint_vecs:
             return None
         by_ch: Dict[int, List[str]] = {}
-        for m in self.episode_metadata:
+        source_list = self.certified_registry if self.certified_registry else self.episode_metadata
+        for m in source_list:
             if m.get("source_tag") != "CERTIFIED_ANCHOR":
                 continue
             gloss = str(m.get("gloss", ""))
@@ -807,6 +946,8 @@ class Holon:
             "taps": {n: copy.deepcopy(t) for n, t in self.taps.items()},
             "quarantine": copy.deepcopy(self.quarantine_episodes),
             "episode_metadata": copy.deepcopy(self.episode_metadata),
+            "certified_registry": copy.deepcopy(self.certified_registry),
+            "next_proposal_id": self._next_proposal_id,
             "spawn_count": self.spawn_count,
             "prune_count": self.prune_count,
             "budget": copy.deepcopy(self.budget),
@@ -817,6 +958,8 @@ class Holon:
         self.taps = snap["taps"]  # type: ignore[assignment]
         self.quarantine_episodes = snap["quarantine"]  # type: ignore[assignment]
         self.episode_metadata = snap["episode_metadata"]  # type: ignore[assignment]
+        self.certified_registry = snap.get("certified_registry", [])  # type: ignore[assignment]
+        self._next_proposal_id = int(snap.get("next_proposal_id", self._next_proposal_id))  # type: ignore[arg-type]
         self.spawn_count = int(snap["spawn_count"])  # type: ignore[arg-type]
         self.prune_count = int(snap["prune_count"])  # type: ignore[arg-type]
         self.budget = snap["budget"]  # type: ignore[assignment]

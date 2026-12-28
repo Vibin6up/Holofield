@@ -22,6 +22,7 @@ and world state) with atomic temp-replace writes and strict SHA-256 verification
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -52,20 +53,36 @@ _INV_DTYPE_MAP: Dict[torch.dtype, str] = {v: k for k, v in _DTYPE_MAP.items()}
 
 
 def _tensor_to_json(t: Tensor) -> Dict[str, object]:
-    td = t.detach().cpu()
+    td = t.detach().cpu().contiguous()
     dtype_name = _INV_DTYPE_MAP.get(td.dtype, "float32")
     if td.dtype != _DTYPE_MAP[dtype_name]:
         td = td.to(dtype=_DTYPE_MAP[dtype_name])
+    arr = td.numpy()
+    raw_bytes = arr.astype(arr.dtype.newbyteorder("<"), copy=False).tobytes()
     return {
         "dtype": dtype_name,
         "shape": list(td.shape),
-        "data": td.reshape(-1).tolist(),
+        "b64_le": base64.b64encode(raw_bytes).decode("ascii"),
     }
 
 
 def _tensor_from_json(d: Dict[str, object]) -> Tensor:
-    dtype = _DTYPE_MAP[str(d["dtype"])]
+    dtype_name = str(d["dtype"])
+    dtype = _DTYPE_MAP[dtype_name]
     shape = [int(x) for x in d["shape"]]  # type: ignore[union-attr]
+    if "b64_le" in d:
+        np_dtype_map = {
+            "float64": np.dtype("<f8"),
+            "float32": np.dtype("<f4"),
+            "float16": np.dtype("<f2"),
+            "int64": np.dtype("<i8"),
+            "int32": np.dtype("<i4"),
+            "int8": np.dtype("i1"),
+            "bool": np.dtype("bool"),
+        }
+        raw = base64.b64decode(str(d["b64_le"]))
+        arr = np.frombuffer(raw, dtype=np_dtype_map[dtype_name]).copy().reshape(shape)
+        return torch.from_numpy(arr).to(dtype=dtype)
     data = d["data"]
     return torch.tensor(data, dtype=dtype).reshape(shape)
 
@@ -150,6 +167,8 @@ def _serialize_brain(brain: MarmosetBrain) -> Dict[str, object]:
             "taps": taps,
             "quarantine_episodes": quar_json,
             "episode_metadata": ep_meta,
+            "certified_registry": list(h.certified_registry),
+            "next_proposal_id": int(h._next_proposal_id),
             "spawn_count": int(h.spawn_count),
             "prune_count": int(h.prune_count),
             "hot_slots": int(h.budget.hot_slots),
@@ -199,6 +218,22 @@ def _serialize_brain(brain: MarmosetBrain) -> Dict[str, object]:
         "hemispheres": brain.hemispheres.snapshot(),
         "ganglia": ganglia_json,
         "holons": holons_json,
+        "vision_cfg": (
+            {
+                "c0": int(brain.vision.c0),
+                "c1": int(brain.vision.c1),
+                "k_ticks": int(brain.vision.k_ticks),
+                "dt": float(brain.vision.dt),
+                "alpha": float(brain.vision.alpha),
+                "mu": float(brain.vision.mu),
+                "wk_kappa": float(brain.vision.wk_kappa),
+                "use_dilated_wave": bool(brain.vision.use_dilated_wave),
+                "use_mean_field": bool(brain.vision.use_mean_field),
+                "use_mono_kernel": bool(getattr(brain.vision, "use_mono_kernel", False)),
+            }
+            if brain.vision is not None
+            else None
+        ),
         "vision": (
             {k: _tensor_to_json(v) for k, v in brain.vision.state_dict().items()}
             if brain.vision is not None
@@ -339,10 +374,52 @@ def _restore_brain(brain: MarmosetBrain, data: Dict[str, object]) -> None:
             }
             for m in hd.get("episode_metadata", [])
         ]
+        h.certified_registry = [dict(x) for x in hd.get("certified_registry", [])]
+        h._next_proposal_id = int(hd.get("next_proposal_id", h._next_proposal_id))
         h.spawn_count = int(hd["spawn_count"])
         h.prune_count = int(hd["prune_count"])
         h.budget.hot_slots = int(hd.get("hot_slots", len(h.channels)))
         h.budget.cold_slots = int(hd.get("cold_slots", 0))
+
+    vis_cfg = data.get("vision_cfg")
+    if isinstance(vis_cfg, dict) and brain.vision is not None:
+        from holofield.vision import BinocularS2VisualCortex
+
+        c0_v = int(vis_cfg.get("c0", brain.vision.c0))
+        c1_v = int(vis_cfg.get("c1", brain.vision.c1))
+        k_v = int(vis_cfg.get("k_ticks", brain.vision.k_ticks))
+        dt_v = float(vis_cfg.get("dt", brain.vision.dt))
+        al_v = float(vis_cfg.get("alpha", brain.vision.alpha))
+        mu_v = float(vis_cfg.get("mu", brain.vision.mu))
+        wk_v = float(vis_cfg.get("wk_kappa", brain.vision.wk_kappa))
+        dil_v = bool(vis_cfg.get("use_dilated_wave", brain.vision.use_dilated_wave))
+        mf_v = bool(vis_cfg.get("use_mean_field", brain.vision.use_mean_field))
+        mono_v = bool(vis_cfg.get("use_mono_kernel", getattr(brain.vision, "use_mono_kernel", False)))
+        if (
+            c0_v != brain.vision.c0
+            or c1_v != brain.vision.c1
+            or k_v != brain.vision.k_ticks
+            or abs(dt_v - brain.vision.dt) > 1e-6
+            or abs(al_v - brain.vision.alpha) > 1e-6
+            or abs(mu_v - brain.vision.mu) > 1e-6
+            or abs(wk_v - brain.vision.wk_kappa) > 1e-6
+            or dil_v != brain.vision.use_dilated_wave
+            or mf_v != brain.vision.use_mean_field
+            or mono_v != bool(getattr(brain.vision, "use_mono_kernel", False))
+        ):
+            brain.vision = BinocularS2VisualCortex(
+                c0=c0_v,
+                c1=c1_v,
+                k_ticks=k_v,
+                dt=dt_v,
+                alpha=al_v,
+                mu=mu_v,
+                wk_kappa=wk_v,
+                use_fused_cuda=brain.vision.use_fused_cuda,
+                use_dilated_wave=dil_v,
+                use_mean_field=mf_v,
+                use_mono_kernel=mono_v,
+            )
 
     vis_data = data.get("vision")
     if isinstance(vis_data, dict) and brain.vision is not None:

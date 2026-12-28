@@ -82,20 +82,59 @@ def _verify_record_sequence(raw_records: Sequence[Dict[str, object]]) -> Tuple[b
     return True, "OK"
 
 
+def _verify_file_streaming(path: Path) -> Tuple[bool, str, int, str]:
+    """Stream-verify a JSONL ledger in O(1) RAM. Returns (ok, msg, count, tip_hash)."""
+    if not path.exists():
+        return False, f"file does not exist: {path}", 0, GENESIS_HASH
+    prev = GENESIS_HASH
+    count = 0
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for lineno, line in enumerate(fh, start=1):
+                s = line.strip()
+                if not s:
+                    continue
+                raw = json.loads(s)
+                if not isinstance(raw, dict):
+                    return False, f"invalid JSON object at line {lineno}", count, prev
+                if raw.get("entry_id") != count:
+                    return (
+                        False,
+                        f"entry_id gap or reorder at index {count}: got {raw.get('entry_id')}",
+                        count,
+                        prev,
+                    )
+                if raw.get("prev_hash") != prev:
+                    return False, f"prev_hash mismatch at entry_id={count}", count, prev
+                stored_hash = raw.get("entry_hash")
+                if not isinstance(stored_hash, str):
+                    return False, f"missing entry_hash at entry_id={count}", count, prev
+                body = {k: v for k, v in raw.items() if k != "entry_hash"}
+                if stored_hash != _compute_record_hash(body):
+                    return False, f"SHA-256 tamper detected at entry_id={count}", count, prev
+                prev = stored_hash
+                count += 1
+    except Exception as exc:
+        return False, f"corrupt JSONL: {exc}", count, prev
+    return True, "OK", count, prev
+
+
 class EvidenceLedger:
     """Append-only SHA-256 hash-chained evidence log (in-memory or 0o600 JSONL)."""
 
-    def __init__(self, path: str | Path | None = None) -> None:
+    def __init__(self, path: str | Path | None = None, tail_limit: int = 256) -> None:
         self.path: Path | None = Path(path) if path is not None else None
+        self.tail_limit: int = max(16, int(tail_limit))
         self._lock = threading.Lock()
         self._append_fd: int | None = None
         self._records: List[EvidenceRecord] = []
+        self._total_count: int = 0
         self._verified_len: int = 0
         self._verified_tip_hash: str = GENESIS_HASH
         if self.path is not None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             if self.path.exists():
-                ok, msg = self.verify_file(self.path)
+                ok, msg, count, tip = _verify_file_streaming(self.path)
                 if not ok:
                     raise ValueError(f"Existing EvidenceLedger failed verification: {msg}")
                 with open(self.path, "r", encoding="utf-8") as fh:
@@ -105,14 +144,21 @@ class EvidenceLedger:
                             continue
                         raw = json.loads(line)
                         self._records.append(self._from_dict(raw))
+                        if len(self._records) > self.tail_limit:
+                            self._records = self._records[-self.tail_limit :]
+                self._total_count = count
+                self._verified_len = count
+                self._verified_tip_hash = tip
                 os.chmod(self.path, 0o600)
             else:
                 fd = os.open(str(self.path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 os.close(fd)
                 os.chmod(self.path, 0o600)
             self._append_fd = os.open(str(self.path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        self._verified_len = len(self._records)
-        self._verified_tip_hash = self._records[-1].entry_hash if self._records else GENESIS_HASH
+        else:
+            self._total_count = len(self._records)
+            self._verified_len = self._total_count
+            self._verified_tip_hash = self._records[-1].entry_hash if self._records else GENESIS_HASH
 
     def close(self) -> None:
         with self._lock:
@@ -156,7 +202,7 @@ class EvidenceLedger:
         )
 
     def __len__(self) -> int:
-        return len(self._records)
+        return self._total_count
 
     @property
     def records(self) -> Tuple[EvidenceRecord, ...]:
@@ -175,8 +221,8 @@ class EvidenceLedger:
         triggered_by_entry_id: int | None = None,
     ) -> EvidenceRecord:
         with self._lock:
-            entry_id = len(self._records)
-            prev_hash = self._records[-1].entry_hash if self._records else GENESIS_HASH
+            entry_id = self._total_count
+            prev_hash = self._records[-1].entry_hash if self._records else self._verified_tip_hash
             body: Dict[str, object] = {
                 "entry_id": entry_id,
                 "step": int(step),
@@ -211,6 +257,9 @@ class EvidenceLedger:
                     self._append_fd = os.open(str(self.path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
                 os.write(self._append_fd, line)
             self._records.append(rec)
+            if self.path is not None and len(self._records) > self.tail_limit:
+                self._records = self._records[-self.tail_limit :]
+            self._total_count = entry_id + 1
             if self._verified_len == entry_id and self._verified_tip_hash == prev_hash:
                 self._verified_len = entry_id + 1
                 self._verified_tip_hash = entry_hash
@@ -291,51 +340,52 @@ class EvidenceLedger:
         )
 
     def get_record(self, entry_id: int) -> EvidenceRecord:
-        if entry_id < 0 or entry_id >= len(self._records):
-            raise IndexError(f"entry_id {entry_id} out of range (len={len(self._records)})")
-        return self._records[entry_id]
+        if entry_id < 0 or entry_id >= self._total_count:
+            raise IndexError(f"entry_id {entry_id} out of range (len={self._total_count})")
+        offset = self._total_count - len(self._records)
+        if entry_id >= offset:
+            return self._records[entry_id - offset]
+        if self.path is not None and self.path.exists():
+            with open(self.path, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    raw = json.loads(s)
+                    if int(raw.get("entry_id", -1)) == entry_id:
+                        return self._from_dict(raw)
+        raise IndexError(f"entry_id {entry_id} not available")
 
     def verify_chain_fast(self) -> Tuple[bool, str]:
         """O(1) incremental chain check against verified tip (full check runs on load/periodic)."""
         with self._lock:
-            n = len(self._records)
+            n = self._total_count
             if n == 0:
                 return True, "OK"
-            if self._verified_len == n and self._records[-1].entry_hash == self._verified_tip_hash:
+            if self._verified_len == n and self._records and self._records[-1].entry_hash == self._verified_tip_hash:
                 return True, "OK"
-            ok, msg = _verify_record_sequence([r.to_dict() for r in self._records])
-            if ok:
-                self._verified_len = n
-                self._verified_tip_hash = self._records[-1].entry_hash
-            return ok, msg
+        return self.verify_chain()
 
     def verify_chain(self) -> Tuple[bool, str]:
         with self._lock:
+            if self.path is not None and self.path.exists():
+                ok, msg, count, tip = _verify_file_streaming(self.path)
+                if ok and count == self._total_count:
+                    self._verified_len = count
+                    self._verified_tip_hash = tip
+                elif ok and count != self._total_count:
+                    return False, f"ledger length mismatch: file={count} mem={self._total_count}"
+                return ok, msg
             ok, msg = _verify_record_sequence([r.to_dict() for r in self._records])
             if ok:
-                self._verified_len = len(self._records)
+                self._verified_len = self._total_count
                 self._verified_tip_hash = self._records[-1].entry_hash if self._records else GENESIS_HASH
             return ok, msg
 
     @classmethod
     def verify_file(cls, path: str | Path) -> Tuple[bool, str]:
-        p = Path(path)
-        if not p.exists():
-            return False, f"file does not exist: {p}"
-        raw_records: List[Dict[str, object]] = []
-        try:
-            with open(p, "r", encoding="utf-8") as fh:
-                for lineno, line in enumerate(fh, start=1):
-                    s = line.strip()
-                    if not s:
-                        continue
-                    obj = json.loads(s)
-                    if not isinstance(obj, dict):
-                        return False, f"invalid JSON object at line {lineno}"
-                    raw_records.append(obj)
-        except Exception as exc:
-            return False, f"corrupt JSONL: {exc}"
-        return _verify_record_sequence(raw_records)
+        ok, msg, _, _ = _verify_file_streaming(Path(path))
+        return ok, msg
 
     def trace_provenance(self, revision_entry_id: int) -> Dict[str, object]:
         chain_valid, chain_msg = self.verify_chain()

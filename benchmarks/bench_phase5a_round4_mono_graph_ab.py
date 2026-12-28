@@ -45,7 +45,7 @@ from benchmarks.train_phase5a_gpu_vision import (
     collect_real_4room_frames,
     eval_real_world_4room,
 )
-from holofield.s2_cuda import CUDAGraphTrainer, capture_cuda_graph_infer
+from holofield.s2_cuda import CUDAGraphTrainer, capture_cuda_graph_infer, s2_cortex_infer_mega
 from holofield.vision import BinocularS2VisualCortex, generate_gpu_binocular_batch
 
 
@@ -341,6 +341,32 @@ def main() -> None:
         us256, pps256 = _bench_infer(mod, dev, 256, use_g, iters=150)
         infer_rows.append((name, us1, pps1, us256, pps256))
         print(f"  [{name:<22}] B=1: {us1:>6.1f} us/pair ({pps1:>9,.0f}/s) | B=256: {us256:>5.2f} us/pair ({pps256:>10,.0f}/s)", flush=True)
+
+    # Full-cortex single-launch SM_86 megakernel inference row (S2-V2.3)
+    s2_v22 = [mod for nm, mod, _, _, _ in arms_a if nm == "S2-V2.2 Mono+Graph"][0]
+    s2_v22.eval()
+    el1_m = torch.rand((1, 24, 24, 3), device=dev)
+    er1_m = torch.rand((1, 24, 24, 3), device=dev)
+    el256_m = torch.rand((256, 24, 24, 3), device=dev)
+    er256_m = torch.rand((256, 24, 24, 3), device=dev)
+    for _ in range(20):
+        s2_cortex_infer_mega(s2_v22, el1_m, er1_m)
+        s2_cortex_infer_mega(s2_v22, el256_m, er256_m)
+    torch.cuda.synchronize(dev)
+    t0 = time.perf_counter()
+    for _ in range(300):
+        s2_cortex_infer_mega(s2_v22, el1_m, er1_m)
+    torch.cuda.synchronize(dev)
+    m_us1 = ((time.perf_counter() - t0) * 1e6) / 300.0
+    t0 = time.perf_counter()
+    for _ in range(150):
+        s2_cortex_infer_mega(s2_v22, el256_m, er256_m)
+    torch.cuda.synchronize(dev)
+    m_us256 = ((time.perf_counter() - t0) * 1e6) / (150.0 * 256.0)
+    print(
+        f"  [{'S2-V2.3 Megakernel':<22}] B=1: {m_us1:>6.1f} us/pair ({1e6/m_us1:>9,.0f}/s) | B=256: {m_us256:>5.2f} us/pair ({1e6/m_us256:>10,.0f}/s)",
+        flush=True,
+    )
 
     print("\n" + "=" * 124)
     print(f"ROUND 4 SUMMARY — MATCHED DATA ({args.steps:,d} steps, clean) & WALL-CLOCK ({args.wall_seconds:.0f}s)")

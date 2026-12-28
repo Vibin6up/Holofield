@@ -406,7 +406,7 @@ class TestPhase5ABinocularVision(unittest.TestCase):
 
             if v_scale > 0.0:
                 with torch.no_grad():
-                    eps = 1e-3
+                    eps = 2e-3
                     max_fd = 0.0
                     for ti, idx in ((0, (0, 1, 0, 2, 1)), (1, (1, 2, 2, 0, 1)), (2, (0, 0, 1, 2, 0)), (3, (1, 4, 2, 2, 3)), (4, (0, 2, 1, 0, 0)), (5, (0, 3, 0, 0, 0)), (6, (0,))):
                         base = [t.detach().clone() for t in cu_inputs]
@@ -415,10 +415,10 @@ class TestPhase5ABinocularVision(unittest.TestCase):
                         op = fused_s2_baoab_tick(*tp, dt, mu, damp)
                         om = fused_s2_baoab_tick(*tm, dt, mu, damp)
                         diff = (
-                            ((op[0] - om[0]) * ws).sum()
-                            + ((op[1] - om[1]) * wv).sum()
-                            + ((op[2] - om[2]) * wh).sum()
-                            + ((op[3] - om[3]) * wt).sum()
+                            ((op[0].double() - om[0].double()) * ws.double()).sum()
+                            + ((op[1].double() - om[1].double()) * wv.double()).sum()
+                            + ((op[2].double() - om[2].double()) * wh.double()).sum()
+                            + ((op[3].double() - om[3].double()) * wt.double()).sum()
                         )
                         fd = float(diff.item()) / (2.0 * eps)
                         max_fd = max(max_fd, abs(fd - float(cu_inputs[ti].grad[idx].item())))
@@ -570,6 +570,54 @@ class TestPhase5ABinocularVision(unittest.TestCase):
                         ag = float(cu_in[ti].grad[idx].item())  # type: ignore[union-attr]
                         max_fd = max(max_fd, abs(fd - ag))
                     self.assertLess(max_fd, 1e-3, f"Mono FD error too high: {max_fd}")
+
+
+    def test_p5a_14_zero_stack_megakernel_parity_and_gauge_folded_w8a8(self) -> None:
+        """Verify 0 B stack/spills on all SM_86 kernels, megakernel parity, and clean W8A8 gauge fold."""
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA unavailable")
+        from holofield.s2_cuda import compile_and_audit_s2_sm86_kernels, s2_cortex_infer_mega
+        from holofield.cuda_kernels import compile_and_audit_sm86_kernels
+
+        s2_audit = compile_and_audit_s2_sm86_kernels()
+        self.assertTrue(s2_audit.get("all_zero_spill"), f"S2 spills found: {s2_audit}")
+        self.assertTrue(s2_audit.get("all_zero_stack"), f"S2 stack frames found: {s2_audit}")
+        su2_audit = compile_and_audit_sm86_kernels()
+        self.assertTrue(su2_audit.get("zero_spill"), f"SU2 spills found: {su2_audit}")
+        self.assertTrue(su2_audit.get("zero_stack"), f"SU2 stack frames found: {su2_audit}")
+
+        dev = torch.device("cuda")
+        prev_c = torch.backends.cudnn.allow_tf32
+        prev_m = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cudnn.allow_tf32 = False
+        torch.backends.cuda.matmul.allow_tf32 = False
+        try:
+            gen = torch.Generator(device=dev).manual_seed(202614)
+            el, er, gt_p, *_ = generate_gpu_binocular_batch(32, dev, gen)
+            for mf in (False, True):
+                for dil in (False, True):
+                    m = BinocularS2VisualCortex(
+                        c0=4, c1=5, k_ticks=2, dt=0.18, alpha=2.0,
+                        use_dilated_wave=dil, use_mean_field=mf, use_mono_kernel=True, seed=1414,
+                    ).to(dev).eval()
+                    with torch.no_grad():
+                        ref = m(el, er)
+                        mega = s2_cortex_infer_mega(m, el, er)
+                    for k in ("logits", "bearing_xy", "door_color_logit", "door_locked_logit", "switch_locked_logit", "disparity", "glial_ps", "wk_edef_ps"):
+                        err = float((ref[k] - mega[k]).abs().max().item())
+                        self.assertLess(err, 1e-4, f"Megakernel mismatch {k} (mf={mf}, dil={dil}): {err}")
+            # Trained/untrained W8A8 gauge folding preserves logits identically in FP32
+            m_g = BinocularS2VisualCortex(c0=4, c1=5, k_ticks=1, dt=0.18, alpha=2.0, use_mean_field=True, use_mono_kernel=True, seed=1415).to(dev).eval()
+            with torch.no_grad():
+                ref_before = m_g(el, er)["logits"].clone()
+                m_g.fold_triplet_scale_gauge()
+                ref_after = m_g(el, er)["logits"].clone()
+            self.assertLess(float((ref_before - ref_after).abs().max().item()), 1e-5)
+            rep = quantize_visual_cortex_w8a8(m_g, el, er, gt_p)
+            self.assertLess(abs(float(rep["acc_drop_pp"])), 0.5, f"Unexpected W8A8 drop after gauge fold: {rep}")
+        finally:
+            torch.backends.cudnn.allow_tf32 = prev_c
+            torch.backends.cuda.matmul.allow_tf32 = prev_m
 
 
 if __name__ == "__main__":

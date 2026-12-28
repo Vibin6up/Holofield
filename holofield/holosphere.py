@@ -124,11 +124,19 @@ class GenericLyapunovHalter:
         e_anc = -lambda_anc * (state * anchor).sum(dim=(-2, -1))
         return e_coup + e_anc
 
-    def should_halt(self, step: int, prev_e: Tensor, curr_e: Tensor) -> bool:
+    def should_halt(
+        self,
+        step: int,
+        prev_e: Tensor,
+        curr_e: Tensor,
+        state_diff_sq: float | None = None,
+    ) -> bool:
         if step + 1 < self.min_steps:
             return False
         if step + 1 >= self.max_steps:
             return True
+        if state_diff_sq is not None:
+            return float(state_diff_sq) < self.tol
         delta = (prev_e - curr_e).abs().max().item()
         return delta < self.tol
 
@@ -557,7 +565,7 @@ class Holosphere(nn.Module):
         lambda_anc_override: float | None = None,
         include_fiber: bool = True,
         halter: GenericLyapunovHalter | None = None,
-        no_grad_loops: bool = False,
+        no_grad_loops: bool = True,
         streaming_beta_max: float = 0.0,
     ) -> Tuple[Tensor, list[float], int]:
         """Run K damped open-spinor loops; returns (final_state, energies, executed_steps)."""

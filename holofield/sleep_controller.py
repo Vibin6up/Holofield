@@ -224,6 +224,12 @@ class HomeostaticSleepController:
         self.mode: str = "WAKE"
         self.receipts: List[SleepReceipt] = []
 
+    def _record_receipt(self, rec: SleepReceipt) -> SleepReceipt:
+        self.receipts.append(rec)
+        if len(self.receipts) > 128:
+            self.receipts = self.receipts[-128:]
+        return rec
+
     def observe_wake_episode(
         self,
         tap_name: str,
@@ -314,8 +320,7 @@ class HomeostaticSleepController:
                 sha256=digest,
                 extra=extra,
             )
-            self.receipts.append(rec)
-            return rec
+            return self._record_receipt(rec)
 
         kappa_t = self.drift_tracker.commit_delta(delta_w0)
         mean_comp = float(sum(comp_ratios) / len(comp_ratios)) if comp_ratios else 0.0
@@ -354,8 +359,7 @@ class HomeostaticSleepController:
             sha256=digest,
             extra=extra,
         )
-        self.receipts.append(rec)
-        return rec
+        return self._record_receipt(rec)
 
     def run_shadow_rem_proposal(
         self,
@@ -409,8 +413,7 @@ class HomeostaticSleepController:
                 sha256=digest,
                 extra=extra or {},
             )
-            self.receipts.append(rec)
-            return rec
+            return self._record_receipt(rec)
 
         # Optional PGO-seeded Resonator factorization check
         if codebook_a is not None and codebook_b is not None and composite is not None:
@@ -494,8 +497,7 @@ class HomeostaticSleepController:
             sha256=digest,
             extra=extra,
         )
-        self.receipts.append(rec)
-        return rec
+        return self._record_receipt(rec)
 
 
 __all__ = [

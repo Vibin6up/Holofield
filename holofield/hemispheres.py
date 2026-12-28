@@ -170,28 +170,35 @@ class DualHemisphereController:
             soc_state = social_su2_sphere.state.to(dtype=torch.float32)
 
             # Logic -> Creative (H^3 -> SU(2)): exact Hopf section preserves all 3 axes (x, y, z)
+            # weighted by Gudermannian hyperbolic commitment tau = 2*sqrt(c)*||y||/(1+c||y||^2)
             if social_su2_sphere.cp_state != "PNN_LOCKED" and k_l2c > 0.0:
                 y_mean = (pfc_state * pfc_act.unsqueeze(-1)).sum(dim=0) / pfc_act.sum().clamp_min(1.0)
+                y_sq = float((y_mean * y_mean).sum().item())
+                sc = self.curvature_c ** 0.5
+                tau_commit = (2.0 * sc * (y_sq ** 0.5)) / (1.0 + self.curvature_c * y_sq)
+                k_l2c_eff = k_l2c * max(0.08, min(1.0, tau_commit))
                 q_logic = _s2_to_su2_hopf(y_mean)
                 q_logic = q_logic / q_logic.norm().clamp_min(1e-6)
 
                 anc = social_su2_sphere.last_anchor.to(dtype=torch.float32)
                 sgn = torch.where((anc * q_logic.unsqueeze(0)).sum(dim=-1, keepdim=True) >= 0.0, 1.0, -1.0)
-                new_anc = (1.0 - k_l2c) * anc + k_l2c * (sgn * q_logic.unsqueeze(0))
+                new_anc = (1.0 - k_l2c_eff) * anc + k_l2c_eff * (sgn * q_logic.unsqueeze(0))
                 new_anc = new_anc / new_anc.norm(dim=-1, keepdim=True).clamp_min(1e-6)
                 mask_s = soc_act.unsqueeze(-1)
                 blended_s = torch.where(mask_s > 0.0, new_anc, anc)
                 social_su2_sphere.last_anchor.copy_(blended_s.to(dtype=social_su2_sphere.last_anchor.dtype))
 
             # Creative -> Logic (SU(2) -> H^3): Hopf S^2 projection preserves all 3 axes (x, y, z)
-            # while remaining strictly invariant to right U(1) fiber phase
+            # and Bloch purity R = ||mean(pi(q))|| sets radial Poincaré depth (strictly right-U(1) invariant)
             if pfc_h3_sphere.cp_state != "PNN_LOCKED" and k_c2l > 0.0:
                 soc_unit = soc_state / soc_state.norm(dim=-1, keepdim=True).clamp_min(1e-6)
                 b_slots = hopf_project_s2(soc_unit)
                 b_creat = (b_slots * soc_act.unsqueeze(-1)).sum(dim=0) / soc_act.sum().clamp_min(1.0)
                 b_norm = b_creat.norm().clamp_min(1e-6)
+                r_purity = float(b_norm.clamp(0.0, 1.0).item())
+                r_depth = 0.85 * r_purity
                 y_creat = clamp_poincare_rational(
-                    (0.65 / (self.curvature_c ** 0.5)) * (b_creat / b_norm),
+                    (r_depth / (self.curvature_c ** 0.5)) * (b_creat / b_norm),
                     c=self.curvature_c,
                     max_sq=0.75,
                 )
