@@ -86,6 +86,33 @@ class LLMBridgeConfig:
     max_hint_words: int = 5
     d_llm: int = 64
     lambda_b: float = 1.0e-3
+    enable_holon_reuse: bool = True
+
+
+def encode_situation_key(state_summary: Dict[str, object], d_k: int = 32) -> Tensor:
+    """Hash discretized live room/drive situation into a deterministic unit FP64 key."""
+    sig = (
+        f"stage={state_summary.get('stage', '')}"
+        f"|layout={state_summary.get('layout', '')}"
+        f"|h={int(float(state_summary.get('hunger', 0.0)) >= 0.55)}"
+        f"|t={int(float(state_summary.get('thirst', 0.0)) >= 0.55)}"
+        f"|door={int(bool(state_summary.get('door_locked', False)))}"
+        f"|gates={int(bool(state_summary.get('gates_locked', False)))}"
+        f"|sw={int(bool(state_summary.get('can_reach_switch', True)))}"
+        f"|rule={state_summary.get('rule_believed', '')}"
+    )
+    digest = hashlib.sha256(sig.encode("utf-8")).digest()
+    raw = torch.tensor(
+        [((digest[i % len(digest)] / 127.5) - 1.0) for i in range(int(d_k))],
+        dtype=torch.float64,
+    )
+    return (raw / raw.norm().clamp_min(1e-12)).detach()
+
+
+def _encode_hint_vector(agent: AutonomousMarmosetAgent, tokens: Sequence[str]) -> Tensor:
+    vecs = [agent._word_holon_key(t) for t in tokens if t]
+    v_mean = torch.stack(vecs, dim=0).mean(dim=0)
+    return (v_mean / v_mean.norm().clamp_min(1e-12)).detach()
 
 
 class OfflineMockQwenAdvisor:
@@ -253,6 +280,8 @@ class QwenHolofieldBridge:
         self.rejected_unreachable: int = 0
         self.rejected_oov: int = 0
         self.certified_commits: int = 0
+        self.holon_recall_hits: int = 0
+        self.last_recalled_hint: str = ""
         self.last_call_step: int = -10_000
         self.last_proposal: str = ""
         self.last_verdict: str = "IDLE"
@@ -367,6 +396,66 @@ class QwenHolofieldBridge:
             "can_reach_switch": bool(sw_check["ok"]) if bool(world.gates_locked) else True,
             "rule_believed": agent.belief.believed_lever_rule,
         }
+
+        # Phase 4C Recall-Before-Wake: check local certified Holon memories before waking external LLM
+        lex_h = agent.brain.holons.get("LexicalSemanticHolon")
+        k_state = encode_situation_key(state_summary, d_k=lex_h.d_k) if lex_h is not None else None
+        if (
+            self.cfg.enable_holon_reuse
+            and not unknown_word
+            and not force
+            and lex_h is not None
+            and k_state is not None
+        ):
+            cert_entries = lex_h.list_certified_hints()
+            if cert_entries:
+                cand_vecs = {
+                    str(e["hint"]): _encode_hint_vector(agent, str(e["hint"]).split())
+                    for e in cert_entries
+                }
+                recalled = lex_h.recall_certified_hint(
+                    "vocal_text_production",
+                    k_state,
+                    cand_vecs,
+                    min_cos=0.80,
+                    min_norm=0.35,
+                )
+                if recalled is not None:
+                    hint_text, recall_cos, ch_id = recalled
+                    hint_toks = hint_text.split()
+                    contra_r = _check_contradiction_against_percept(agent, hint_toks)
+                    sheaf_r = self.sheaf_arbitrator.evaluate_agent_claim(
+                        agent, "HOLON_MEMORY", hint_toks, candidate_reliability=0.90
+                    )
+                    p_r = self.parietal_verifier.verify_hint_tokens(agent, world, hint_toks)
+                    if contra_r is None and not bool(sheaf_r.get("is_outlier")) and bool(p_r.get("ok")):
+                        self.holon_recall_hits += 1
+                        self.last_call_step = int(step)
+                        self.last_recalled_hint = hint_text
+                        self.last_proposal = f"HOLON: {hint_text}"
+                        self.last_verdict = "HOLON_RECALL_HIT"
+                        agent.receive_human_directive(hint_text, hint_text)
+                        agent.brain.evidence_ledger.append_observation(
+                            step=step,
+                            payload={
+                                "kind": "HOLON_RECALL_HIT",
+                                "hint": hint_text,
+                                "recall_cos": round(recall_cos, 4),
+                                "channel_id": ch_id,
+                            },
+                            source_tag="HOLON_MEMORY",
+                            rns_residue=agent.brain.wave_bus.clock.residue_key,
+                            wave_phase=agent.brain.last_phase,
+                        )
+                        return {
+                            "called": False,
+                            "recalled_from_holon": True,
+                            "verdict": "HOLON_RECALL_HIT",
+                            "filtered_text": hint_text,
+                            "recall_cos": round(recall_cos, 4),
+                            "channel_id": ch_id,
+                            "mdl": mdl_info,
+                        }
 
         advisor = self.http_advisor if (self.cfg.base_url and self.http_advisor is not None) else self.mock_advisor
         raw_reply = advisor.advise(state_summary, known_vocab, unknown_word=unknown_word)
@@ -491,18 +580,21 @@ class QwenHolofieldBridge:
                 }
 
         # Quarantine valid proposal in LexicalSemanticHolon (zero MATURE_ANCHOR mutation!)
-        lex_h = agent.brain.holons.get("LexicalSemanticHolon")
         q_idx: Optional[int] = None
         if lex_h is not None:
-            k_vec = agent._word_holon_key(str(parsed.get("word", toks[0])))
-            v_vec = torch.stack([agent._word_holon_key(t) for t in toks], dim=0).mean(dim=0)
-            v_vec = v_vec / v_vec.norm().clamp_min(1e-12)
+            if parsed["kind"] == "HINT" and k_state is not None:
+                k_vec = k_state
+                q_gloss = f"hint:{parsed['filtered_text']}"
+            else:
+                k_vec = agent._word_holon_key(str(parsed.get("word", toks[0])))
+                q_gloss = f"teach:{str(parsed['filtered_text'])[:32]}"
+            v_vec = _encode_hint_vector(agent, toks)
             q_res = lex_h.write_episode(
                 "vocal_text_production",
                 k_vec,
                 v_vec,
                 source_tag="LLM_PROPOSAL",
-                gloss=f"llm_{parsed['kind'].lower()}_{str(parsed['filtered_text'])[:32]}",
+                gloss=q_gloss,
             )
             if isinstance(q_res.get("quarantine_idx"), int):
                 q_idx = int(q_res["quarantine_idx"])
@@ -600,6 +692,7 @@ class QwenHolofieldBridge:
             "rejected_unreachable": self.rejected_unreachable,
             "rejected_oov": self.rejected_oov,
             "certified": self.certified_commits,
+            "holon_recalls": self.holon_recall_hits,
             "mdl_sleep": self.mdl_gate.wakes_suppressed,
             "mdl_wakes": self.mdl_gate.wakes_allowed,
             "trust": round(self.reliability.reliability, 3),
@@ -610,6 +703,7 @@ class QwenHolofieldBridge:
 
 __all__ = [
     "LLMBridgeConfig",
+    "encode_situation_key",
     "OfflineMockQwenAdvisor",
     "OpenAICompatibleAdvisor",
     "QwenHolofieldBridge",

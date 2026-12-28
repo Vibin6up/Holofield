@@ -250,6 +250,15 @@ _WEB_HTML = """<!doctype html>
   .mini-btn.on { color:var(--a); border-color:rgba(52,211,153,0.5); }
   .stats-list { max-height:260px; overflow-y:auto; font-size:12px; line-height:1.5; }
   .stat-item { border-bottom:1px solid #182235; padding:6px 2px; }
+  .lex-box { margin-top:6px; border:1px solid #1f2937; border-radius:8px; background:#0b1220; padding:6px 8px; }
+  .lex-box summary { cursor:pointer; font-size:11px; font-weight:700; color:#e2e8f0; list-style:none; display:flex; justify-content:space-between; align-items:center; }
+  .lex-row { display:flex; justify-content:space-between; gap:8px; font-size:11px; padding:2px 0; border-bottom:1px dashed #182235; }
+  .lex-row:last-child { border-bottom:none; }
+  .cos-hi { color:#34d399; font-weight:700; }
+  .cos-mid { color:#38bdf8; }
+  .lex-chips { display:flex; flex-wrap:wrap; gap:4px; margin-top:5px; }
+  .lex-chip { font-size:10px; padding:1px 6px; border-radius:999px; background:#111827; border:1px solid #263248; color:#cbd5e1; }
+  .mem-pill { font-size:10px; padding:1px 7px; border-radius:999px; background:rgba(167,139,250,0.14); border:1px solid rgba(167,139,250,0.45); color:#ddd6fe; }
   #room { cursor:grab; touch-action:none; }
   #room.dragging { cursor:grabbing; }
   .map-tools { display:inline-flex; align-items:center; gap:4px; }
@@ -398,6 +407,8 @@ let speedIdx = 0;
 let chatTargetIdx = 0;
 let paused = false;
 let autoScroll = true;
+let lexOpen = true;
+let seedOpen = false;
 let lastMsgKey = '';
 
 function cycleChatTarget() {
@@ -862,13 +873,35 @@ async function poll() {
     const btnAdv = document.getElementById('btnAdvisor');
     if (btnAdv) { btnAdv.classList.toggle('active', Boolean(llm.enabled)); btnAdv.textContent = llm.enabled ? 'Advisor ON' : 'Advisor'; }
     const advLast = llm.last_proposal ? ` · Last: "${escapeHtml(llm.last_proposal)}" [${escapeHtml(llm.last_verdict || '')}]` : '';
-    const llmLine = `Advisor(${escapeHtml(llm.model || llm.mode || 'mock')}): ${llm.enabled ? 'ON' : 'OFF'} · Q=${llm.queries || 0} · Sleep=${llm.mdl_sleep || 0} · Lies=${llm.rejected_lies || 0} · Unreach=${llm.rejected_unreachable || 0} · Cert=${llm.certified || 0} · T=${(llm.trust ?? 0.75).toFixed(2)}${advLast}`;
+    const llmLine = `Advisor(${escapeHtml(llm.model || llm.mode || 'mock')}): ${llm.enabled ? 'ON' : 'OFF'} · Q=${llm.queries || 0} · Recalls=${llm.holon_recalls || 0} · Sleep=${llm.mdl_sleep || 0} · Lies=${llm.rejected_lies || 0} · Unreach=${llm.rejected_unreachable || 0} · Cert=${llm.certified || 0} · T=${(llm.trust ?? 0.75).toFixed(2)}${advLast}`;
     const p4bLine = `Sheaf E=${(lrn.sheaf_energy_a ?? 0).toFixed(2)}/${(lrn.sheaf_energy_b ?? 0).toFixed(2)} · Sleep κ=${(lrn.sleep_kappa_a ?? 0).toFixed(2)}/${(lrn.sleep_kappa_b ?? 0).toFixed(2)} · Glial Byp=${lrn.glial_bypasses || 0}`;
-    document.getElementById('stats').innerHTML = `<div class="stat-item"><strong>Phase 4B State</strong> · Map: ${escapeHtml((lrn.layout || '2room').toUpperCase())} · Core: ${escapeHtml((lrn.integrator || 'BAOAB').toUpperCase())}+WK · Rule: ${escapeHtml(lrn.lever_rule || 'MATCH_COLOR')} · Rev: ${lrn.rule_revisions || 0} · Switches: ${lrn.switches_activated || 0}<br/><span style="color:#94a3b8;font-size:11px;">Hemi A: ${escapeHtml(lrn.dominant_a || 'LOGIC')} (${(lrn.alpha_logic_a ?? 0.65).toFixed(2)}) · B: ${escapeHtml(lrn.dominant_b || 'LOGIC')} (${(lrn.alpha_logic_b ?? 0.65).toFixed(2)}) · Coh: ${(lrn.callosal_coh_a ?? 0.7).toFixed(2)}/${(lrn.callosal_coh_b ?? 0.7).toFixed(2)} · Creative Wins: ${lrn.creative_breakthroughs || 0}<br/>Glial Tension: A=${(lrn.glial_tension_a ?? 0).toFixed(3)} B=${(lrn.glial_tension_b ?? 0).toFixed(3)} · OOD: ${(lrn.glial_ood_a ?? 0).toFixed(3)}/${(lrn.glial_ood_b ?? 0).toFixed(3)}<br/>${p4bLine}<br/>${llmLine}<br/>Taught: ${lrn.custom_words_taught || 0} · Spoken: ${lrn.custom_words_spoken || 0} · Mode: ${lrn.pragmatic_only ? 'PRAGMATIC' : 'GROUNDED'} (R=${lrn.pragmatic_rewards || 0})<br/>Trust(Human): A=${(lrn.human_trust_a ?? 0.8).toFixed(2)} B=${(lrn.human_trust_b ?? 0.8).toFixed(2)} · Lies: ${lrn.contradictions_caught || 0} · Grad: ${lrn.neurogenesis_graduated || 0} · Sleeps: ${lrn.sleep_cycles || 0}<br/>EvidenceLedger SHA-256: ${lrn.ledger_ok === false ? 'ERROR' : 'OK'} (A=${lrn.ledger_a || 0}, B=${lrn.ledger_b || 0}) · CB-Err ${(lrn.cb_err || 0).toFixed(3)} · RSS ${(lrn.rss_mib ?? 0).toFixed(0)} MiB</span></div>` + [frame.brain_a, frame.brain_b].map(b => {
+    const lex = lrn.lexicon || {};
+    const taughtList = lex.taught || [];
+    const certList = lex.certified_memories || [];
+    const baseList = lex.base_words || [];
+    const taughtHtml = taughtList.length
+      ? taughtList.map(it => {
+          const c = Number(it.cos_ab ?? 0);
+          const cc = c >= 0.85 ? 'cos-hi' : 'cos-mid';
+          return `<div class="lex-row"><span><strong>${escapeHtml(it.word)}</strong> <span style="color:#94a3b8">:= ${escapeHtml(it.definition)}</span></span><span class="${cc}">A↔B ${c.toFixed(2)}</span></div>`;
+        }).join('')
+      : '<div style="color:#64748b;font-size:10.5px;">No custom words taught yet.</div>';
+    const certHtml = certList.length
+      ? `<div class="lex-chips" style="margin-top:6px;">${certList.map(m => `<span class="mem-pill">${escapeHtml(m.brain)}[ch${m.ch}]: ${escapeHtml(m.hint)}</span>`).join('')}</div>`
+      : '<div style="color:#64748b;font-size:10.5px;margin-top:4px;">No certified advisor memories yet.</div>';
+    const baseHtml = baseList.length
+      ? `<details class="lex-box" id="seedDetails" ${seedOpen ? 'open' : ''}><summary><span>Base Seed Words (${baseList.length})</span><span style="color:#94a3b8">tap to toggle</span></summary><div class="lex-chips">${baseList.map(w => `<span class="lex-chip">${escapeHtml(w)}</span>`).join('')}</div></details>`
+      : '';
+    const lexSection = `<details class="lex-box" id="lexDetails" ${lexOpen ? 'open' : ''}><summary><span>Lexicon (${taughtList.length} taught · ${certList.length} certified)</span><span style="color:#94a3b8">A↔B align</span></summary><div style="margin-top:4px;">${taughtHtml}</div><div style="margin-top:6px;font-size:10px;color:#c4b5fd;font-weight:700;">Certified Holon Memories (Recall-Before-Wake)</div>${certHtml}${baseHtml}</details>`;
+    document.getElementById('stats').innerHTML = `<div class="stat-item"><strong>Phase 4C State</strong> · Map: ${escapeHtml((lrn.layout || '2room').toUpperCase())} · Core: ${escapeHtml((lrn.integrator || 'BAOAB').toUpperCase())}+WK · Rule: ${escapeHtml(lrn.lever_rule || 'MATCH_COLOR')} · Rev: ${lrn.rule_revisions || 0} · Switches: ${lrn.switches_activated || 0}<br/><span style="color:#94a3b8;font-size:11px;">Hemi A: ${escapeHtml(lrn.dominant_a || 'LOGIC')} (${(lrn.alpha_logic_a ?? 0.65).toFixed(2)}) · B: ${escapeHtml(lrn.dominant_b || 'LOGIC')} (${(lrn.alpha_logic_b ?? 0.65).toFixed(2)}) · Coh: ${(lrn.callosal_coh_a ?? 0.7).toFixed(2)}/${(lrn.callosal_coh_b ?? 0.7).toFixed(2)} · Creative Wins: ${lrn.creative_breakthroughs || 0}<br/>Glial Tension: A=${(lrn.glial_tension_a ?? 0).toFixed(3)} B=${(lrn.glial_tension_b ?? 0).toFixed(3)} · OOD: ${(lrn.glial_ood_a ?? 0).toFixed(3)}/${(lrn.glial_ood_b ?? 0).toFixed(3)}<br/>${p4bLine}<br/>${llmLine}<br/>Taught: ${lrn.custom_words_taught || 0} · Spoken: ${lrn.custom_words_spoken || 0} · Mode: ${lrn.pragmatic_only ? 'PRAGMATIC' : 'GROUNDED'} (R=${lrn.pragmatic_rewards || 0})<br/>Trust(Human): A=${(lrn.human_trust_a ?? 0.8).toFixed(2)} B=${(lrn.human_trust_b ?? 0.8).toFixed(2)} · Lies: ${lrn.contradictions_caught || 0} · Grad: ${lrn.neurogenesis_graduated || 0} · Sleeps: ${lrn.sleep_cycles || 0}<br/>EvidenceLedger SHA-256: ${lrn.ledger_ok === false ? 'ERROR' : 'OK'} (A=${lrn.ledger_a || 0}, B=${lrn.ledger_b || 0}) · CB-Err ${(lrn.cb_err || 0).toFixed(3)} · RSS ${(lrn.rss_mib ?? 0).toFixed(0)} MiB</span></div>` + [frame.brain_a, frame.brain_b].map(b => {
       const hs = Object.entries(b.holons).map(([k,v]) => `${k}: ${v.channels}ch/${v.spawns}sp`).join(' · ');
       const meanM = (b.ganglia.reduce((acc, g) => acc + g.myelin, 0) / b.ganglia.length).toFixed(3);
       return `<div class="stat-item"><strong>${escapeHtml(b.name)}</strong> (${b.sleep_mode}) · rel=${b.partner_reliability} · mean myelin=${meanM}<br/><span style="color:#94a3b8;font-size:11px;">${escapeHtml(hs)}</span></div>`;
-    }).join('');
+    }).join('') + lexSection;
+    const lexEl = document.getElementById('lexDetails');
+    if (lexEl) lexEl.addEventListener('toggle', () => { lexOpen = lexEl.open; });
+    const seedEl = document.getElementById('seedDetails');
+    if (seedEl) seedEl.addEventListener('toggle', () => { seedOpen = seedEl.open; });
   } catch (e) {}
 }
 setInterval(poll, 450);

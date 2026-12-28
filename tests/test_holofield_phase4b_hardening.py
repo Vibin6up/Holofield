@@ -266,7 +266,7 @@ class TestPhase4BHardening(unittest.TestCase):
         self.assertIn("Sleep κ=", _WEB_HTML)
         self.assertIn("Glial Byp=", _WEB_HTML)
         self.assertIn("Unreach=", _WEB_HTML)
-        self.assertIn("Phase 4B State", _WEB_HTML)
+        self.assertIn("Phase 4C State", _WEB_HTML)
 
     def test_p4b_06_phase4b_end_to_end_rss_memory_soak(self) -> None:
         world = DualMarmosetWorld(

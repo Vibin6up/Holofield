@@ -1157,10 +1157,20 @@ class DualMarmosetWorld:
                 world=self,
                 deadlock_ticks=self._ticks_since_progress,
             )
-            if adv_res.get("called"):
+            if adv_res.get("recalled_from_holon"):
+                self.milestones.append(
+                    {
+                        "step": t,
+                        "text": f'HOLON RECALL -> {active_ag.brain.name}: "{adv_res["filtered_text"]}" (cos={float(adv_res["recall_cos"]):.2f}, Qwen asleep)',
+                    }
+                )
+                if len(self.milestones) > 100:
+                    self.milestones = self.milestones[-100:]
+            elif adv_res.get("called"):
                 prop = str(adv_res.get("filtered_text") or self.llm_bridge.last_proposal or "")[:48]
                 verd = str(adv_res.get("verdict") or "")
-                self.milestones.append({"step": t, "text": f'ADVISOR -> {active_ag.brain.name}: "{prop}" [{verd}]'})
+                prefix = "ADVISOR HINT" if adv_res.get("kind") == "HINT" else "ADVISOR"
+                self.milestones.append({"step": t, "text": f'{prefix} -> {active_ag.brain.name}: "{prop}" [{verd}]'})
                 if len(self.milestones) > 100:
                     self.milestones = self.milestones[-100:]
 
@@ -1266,6 +1276,7 @@ class DualMarmosetWorld:
                 "sleep_kappa_b": round(self.brain_b.sleep.drift_tracker.last_kappa, 3),
                 "rss_mib": round(_process_rss_mib(), 1),
                 "llm": self.llm_bridge.snapshot(),
+                "lexicon": self._lexicon_telemetry(),
             },
             "milestones": list(self.milestones[-16:]),
             "room": {
@@ -1387,6 +1398,37 @@ class DualMarmosetWorld:
         if len(self.dialogue_log) > 1000:
             self.dialogue_log = self.dialogue_log[-1000:]
         return frame
+
+    def _lexicon_telemetry(self) -> Dict[str, object]:
+        """Compact live Lexicon, A<->B word alignment & certified Holon hint snapshot."""
+        base_words = sorted(self.agent_a.vocab[:32])
+        taught: List[Dict[str, object]] = []
+        with torch.no_grad():
+            for w, defn in sorted(self.custom_aliases.items()):
+                cos_ab = 0.0
+                ia = self.agent_a.word_to_idx.get(w)
+                ib = self.agent_b.word_to_idx.get(w)
+                if ia is not None and ib is not None:
+                    va = self.agent_a.w_vocal[:, ia].detach().to(dtype=torch.float32)
+                    vb = self.agent_b.w_vocal[:, ib].detach().to(dtype=torch.float32)
+                    na = float(va.norm().item())
+                    nb = float(vb.norm().item())
+                    if na > 1e-8 and nb > 1e-8:
+                        cos_ab = float(torch.dot(va / na, vb / nb).item())
+                taught.append({"word": w, "definition": defn, "cos_ab": round(cos_ab, 3)})
+        cert_mems: List[Dict[str, object]] = []
+        for lbl, br in (("A", self.brain_a), ("B", self.brain_b)):
+            lex_h = br.holons.get("LexicalSemanticHolon")
+            if lex_h is not None:
+                for entry in lex_h.list_certified_hints(limit=8):
+                    cert_mems.append(
+                        {"brain": lbl, "hint": str(entry["hint"]), "ch": int(entry["channel_id"])}
+                    )
+        return {
+            "base_words": base_words,
+            "taught": taught,
+            "certified_memories": cert_mems[:16],
+        }
 
     def run_4d_hyper_room_check(self, path_steps: Sequence[Tuple[float, float, float, float]] | None = None) -> Dict[str, float]:
         """Optional Aflalo-Ambinder 4D occluded hyper-maze path-integration OOD check."""

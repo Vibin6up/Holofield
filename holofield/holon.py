@@ -649,6 +649,83 @@ class Holon:
             "mdl": mdl_info,
         }
 
+    def list_certified_hints(self, limit: int = 32) -> List[Dict[str, object]]:
+        """List deduplicated certified advisor HINT anchors (newest first)."""
+        seen: set[Tuple[str, int]] = set()
+        out: List[Dict[str, object]] = []
+        for m in reversed(self.episode_metadata):
+            if m.get("source_tag") != "CERTIFIED_ANCHOR":
+                continue
+            gloss = str(m.get("gloss", ""))
+            if not gloss.startswith("hint:"):
+                continue
+            hint_text = gloss[len("hint:") :].strip()
+            ch_id = int(m.get("channel_id", 0))
+            if not hint_text or (hint_text, ch_id) in seen:
+                continue
+            seen.add((hint_text, ch_id))
+            out.append({"hint": hint_text, "channel_id": ch_id, "tap": str(m.get("tap", ""))})
+            if len(out) >= limit:
+                break
+        return out
+
+    def recall_certified_hint(
+        self,
+        tap_name: str,
+        raw_key: Tensor,
+        candidate_hint_vecs: Dict[str, Tensor],
+        min_cos: float = 0.80,
+        min_norm: float = 0.35,
+    ) -> Tuple[str, float, int] | None:
+        """Geometrically recall a certified hint directly from Holon weight matrices.
+
+        Reads v_rec = W_ch @ P_tap(raw_key) directly (zero cached shortcut): if W_ch
+        is zeroed or unaligned, returns None.
+        """
+        if tap_name not in self.taps or not candidate_hint_vecs:
+            return None
+        by_ch: Dict[int, List[str]] = {}
+        for m in self.episode_metadata:
+            if m.get("source_tag") != "CERTIFIED_ANCHOR":
+                continue
+            gloss = str(m.get("gloss", ""))
+            if not gloss.startswith("hint:"):
+                continue
+            hint_text = gloss[len("hint:") :].strip()
+            if hint_text not in candidate_hint_vecs:
+                continue
+            ch_id = int(m.get("channel_id", 0))
+            if 0 <= ch_id < len(self.channels):
+                bucket = by_ch.setdefault(ch_id, [])
+                if hint_text not in bucket:
+                    bucket.append(hint_text)
+        if not by_ch:
+            return None
+
+        best_text = ""
+        best_cos = -1.0
+        best_ch = -1
+        with torch.no_grad():
+            for ch_id, texts in by_ch.items():
+                v_rec = self.read(tap_name, raw_key, channel_id=ch_id).reshape(-1)
+                v_norm = float(v_rec.norm().item())
+                if v_norm < min_norm:
+                    continue
+                v_unit = v_rec / v_norm
+                for txt in texts:
+                    v_cand = candidate_hint_vecs[txt].to(dtype=v_unit.dtype, device=v_unit.device).reshape(-1)
+                    c_norm = float(v_cand.norm().item())
+                    if c_norm <= 1e-12:
+                        continue
+                    cos = float(torch.dot(v_unit, v_cand / c_norm).item())
+                    if cos > best_cos:
+                        best_cos = cos
+                        best_text = txt
+                        best_ch = ch_id
+        if best_ch >= 0 and best_cos >= min_cos:
+            return (best_text, best_cos, best_ch)
+        return None
+
     def snapshot(self) -> Dict[str, object]:
         return {
             "channels": copy.deepcopy(self.channels),
