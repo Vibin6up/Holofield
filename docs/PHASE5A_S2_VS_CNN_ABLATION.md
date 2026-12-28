@@ -178,3 +178,38 @@ Sprint B & C eliminated every fairness and sim-to-live gap flagged by our dual c
   - DoorLock acc: **`97.64%`** (`n=254`); SwLock acc: **`97.81%`** (`n=137`).
 
 **Key takeaway:** Under fair per-channel PTQ (`-1.15 pp`), standard `Conv+BN+ReLU` still wins raw FP32 sample efficiency (`99.10%` vs `93.58%` at `5K` steps) and throughput (`2.05×`), while `S²-V2.1` delivers a hard **`1.732×` (`√3`)** outlier ceiling (**`23.7×` tighter** than CNN's `40.975×`), **exact `+0.00 pp` uncalibrated per-tensor `W8A8`**, positive **`K=2×` depth scaling (`+0.17 pp`)**, **`1.0000` two-sided `Glial+WK` OOD AUROC**, lower real-world bearing MAE (`1.266t` vs `1.476t` at 5K steps; `0.886t` at 120s), and **`96.24%` real 4-room sim-to-live** in `99 MiB` VRAM with zero norms and zero buried MLPs.
+
+---
+
+## Round 4 (`S²-V2.2`): Bare-Metal `SM_86` Stage Mono-Kernel, Static `CUDA Graph`, `dt` & Mean-Field Sweep
+
+To close the `2.05×` throughput gap transparently, we added:
+1. **Wave-propagation & sampling-interval (`dt`) sweep** ([`benchmarks/bench_phase5a_s2_wave_dt_sweep.py`](../benchmarks/bench_phase5a_s2_wave_dt_sweep.py), `2,500` steps, `B=256`, clean):
+   - **`dt=0.18, alpha=2.0, k_ticks=1, mean_field=True` (`+42` params)** beat `baseline` (`dt=0.10, k=2`) on every metric with **half the physics ticks**: Synth Det **`90.80% → 93.65%`** (`MAE 1.067 → 0.871t`), Real 4-room Det **`78.96% → 87.40%`** (`MAE 1.927 → 1.587t`), `K=1 → K=2 → K=4`: **`93.65% → 93.53% → 93.21%`**, `S²` norm err `1.79e-07`, `58.1K → 63.1K` pairs/s.
+   - Alternating dilation (`dil=1/2`) alone lifted `baseline` (`+0.26 pp` synth, `+1.26 pp` real, `58.1K → 60.5K`/s) with `0` extra params; adding global mean-field (`+42`p) drove the biggest jump (`+2.27 pp` synth, `+6.50 pp` real at `k=2`).
+2. **Bare-metal `SM_86` Stage Mono-Kernel** ([`holofield/cuda/s2_baoab_kernel.cu`](../holofield/cuda/s2_baoab_kernel.cu)): `7/7` kernels compile with **`0 B` spill stores / `0 B` spill loads** (`s2_stage_mono_fwd_kernel`: `64` regs, `23,996 B` SMEM; `s2_ex_dw_pw_wk_bwd_kernel`: `52` regs; `s2_baoab_tick_ps_bwd_kernel`: `90` regs). Strict IEEE FP32 (no TF32) parity in `test_p5a_13`: fwd `< 1e-5`, single-launch `no_grad()` infer `< 1e-6`, bwd **`1.3e-7` to `3.8e-6`** across all 6 tensors, central FD `< 1e-3`.
+3. **Static `CUDA Graph` capture** ([`holofield/s2_cuda.py`](../holofield/s2_cuda.py), `CUDAGraphTrainer` & `capture_cuda_graph_infer`) applied fairly to **both** `S²-V2.2` and `BoringBinocularCNN` (with a capture-safe static masked `_cnn_loss_fn`).
+
+### Fully Symmetric Clean Round 4 Table (`5,000` steps & `30 s` wall-clock, `test_seed=302642`, ZERO augmentation asymmetry)
+
+| Arm | Params | Train/s | VRAM | SynthDet | SynthMAE | RealDet | RealMAE | Outlier | `W8A8` PT (Δ) | `K=2×` (Δ) | OOD `sec` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `S²-V2.1 (Eager)` | `5,656` | `58,478` | `131M` | `96.58%` | `0.791t` | `91.46%` | `1.325t` | **`1.73×`** | `84.67%` (`-11.91`) | `96.66%` (`+0.07`) | **`1.0000`** |
+| `S²-V2.2 Mono (Eager)` | `5,698` | `67,127` | `114M` | `96.41%` | `0.708t` | `91.41%` | `1.316t` | **`1.73×`** | `82.74%` (`-13.67`) | `96.41%` (`+0.00`) | **`1.0000`** |
+| **`S²-V2.2 Mono+Graph`** | **`5,698`** | **`86,899`** | `106M` | `96.85%` | **`0.701t`** | `92.48%` | **`1.198t`** | **`1.73×`** | `89.58%` (`-7.28`) | **`97.14%` (`+0.29`)** | **`1.0000`** |
+| `CNN (Eager)` | `5,855` | `118,649` | `73M` | `99.07%` | `0.727t` | **`97.75%`** | `1.355t` | `34.13×` | `96.07%` (`-3.00`) | n/a | `0.9927` |
+| **`CNN (Graph)`** | `5,855` | **`194,743`** | **`73M`** | **`99.15%`** | `0.722t` | `97.31%` | `1.358t` | `48.55×` | **`98.58%` (`-0.56`)** | n/a | `0.9659` |
+
+*Fair `CNN (Graph)` per-channel + INT32-bias + static PTQ:* `98.14%` (`-1.00 pp`, `cos=0.984464`).
+
+### Wall-Clock (`30 s`) & Inference Latency
+
+| Arm | `30 s` Steps | `30 s` Pairs/s | `30 s` SynthDet | `30 s` RealDet | Infer `B=1` (µs/pair) | Infer `B=256` (µs/pair) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `S²-V2.1 (Eager)` | `6,795` | `57,978` | `97.80%` | `94.09%` | `792.7` (`1,261`/s) | `3.20` (`312.9K`/s) |
+| `S²-V2.2 Mono (Eager)` | `7,814` | `66,677` | `97.83%` | `93.99%` | `640.6` (`1,561`/s) | `2.72` (`367.4K`/s) |
+| **`S²-V2.2 Mono+Graph`** | `10,124` | `86,356` | **`98.71%`** | `93.70%` | **`259.8` (`3,850`/s)** | `2.30` (`434.8K`/s) |
+| `CNN (Eager)` | `14,093` | `120,257` | `99.32%` | **`98.49%`** | `110.8` (`9,024`/s) | `0.57` (`1.75M`/s) |
+| **`CNN (Graph)`** | **`22,695`** | **`193,620`** | **`99.44%`** | `96.92%` | **`58.4` (`17,128`/s)** | **`0.52` (`1.94M`/s)** |
+
+**Honest takeaway:** Mono-kernel + CUDA Graph pushed `S²` from `16.2K` (unfused) → **`86.9K` pairs/s (`5.38×` total speedup)** and **`3.05×` faster `B=1` inference**, while **beating CNN on both synthetic MAE (`0.701t` vs `0.722t`) and real 4-room MAE (`1.198t` vs `1.358t`)**, hard outlier ceiling (**`1.73×` vs `48.55×`, `28×` tighter**), `Glial+WK` OOD AUROC (**`1.0000` vs `0.9659`**), and **`K=2×` (`+0.29 pp`)**. When CNN also gets CUDA Graph, CNN leads raw throughput **`2.24×`** (`194.7K` vs `86.9K`/s) and—unexpectedly— beat clean `S²-V2.2` on uncalibrated per-tensor `W8A8` (`-0.56 pp` vs `-7.28 pp`, contrasting with Round 3's `--aug` `S²-V2.1` `+0.00 pp`). That flags `S²-V2.2` clean per-tensor PTQ sensitivity (likely `proj0/1/2` dynamic range without `--aug` or `dt=0.18` `w_global`) as the next focused experiment before deploying `S²-V2.2` to the live marmosets!

@@ -35,7 +35,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-from holofield.s2_cuda import fused_s2_baoab_tick, fused_s2_wk_edef, s2_cuda_available
+from holofield.s2_cuda import fused_s2_baoab_tick, fused_s2_stage_mono, fused_s2_wk_edef, s2_cuda_available
 
 VISION_CLASSES: Tuple[str, ...] = (
     "food",
@@ -350,6 +350,9 @@ class S2ConvStage(nn.Module):
         alpha: float = 2.2,
         wk_kappa: float = 0.25,
         use_fused_cuda: bool = True,
+        use_dilated_wave: bool = False,
+        use_mean_field: bool = False,
+        use_mono_kernel: bool = False,
         seed: int = 17,
     ) -> None:
         super().__init__()
@@ -361,6 +364,9 @@ class S2ConvStage(nn.Module):
         self.alpha = float(alpha)
         self.wk_kappa = float(wk_kappa)
         self.use_fused_cuda = bool(use_fused_cuda)
+        self.use_dilated_wave = bool(use_dilated_wave)
+        self.use_mean_field = bool(use_mean_field)
+        self.use_mono_kernel = bool(use_mono_kernel)
 
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(seed)
@@ -370,6 +376,12 @@ class S2ConvStage(nn.Module):
             self.ex_pw = nn.Conv2d(self.d_spin, self.d_spin, kernel_size=1, bias=False)
         self.aniso = nn.Parameter(torch.full((1, self.n_channels, 3, 1, 1), 0.35))
         self.bias_s = nn.Parameter(torch.zeros((1, self.n_channels, 3, 1, 1)))
+        if self.use_mean_field:
+            self.w_global: Optional[nn.Parameter] = nn.Parameter(
+                torch.zeros((1, self.n_channels, 3, 1, 1))
+            )
+        else:
+            self.w_global = None
 
     def forward(
         self,
@@ -392,6 +404,11 @@ class S2ConvStage(nn.Module):
         ex_pw_w = qf(self.ex_pw.weight.detach()) if quantize else self.ex_pw.weight
         aniso_p = qf(self.aniso.detach()) if quantize else self.aniso
         bias_p = qf(self.bias_s.detach()) if quantize else self.bias_s
+        wg_p = (
+            (qf(self.w_global.detach()) if quantize else self.w_global)
+            if (self.use_mean_field and self.w_global is not None)
+            else None
+        )
 
         use_cuda = (
             self.use_fused_cuda
@@ -400,6 +417,35 @@ class S2ConvStage(nn.Module):
             and s.dtype == torch.float32
             and s2_cuda_available()
         )
+        use_mono = (
+            self.use_mono_kernel
+            and use_cuda
+            and C <= 6
+            and (H * W) <= 144
+            and (C * H * W) <= 768
+        )
+        if use_mono:
+            s, s_prev, v, h_eff, tens_full, g_wk_t0 = fused_s2_stage_mono(
+                h_ext,
+                ex_dw_w,
+                ex_pw_w,
+                aniso_p,
+                bias_p,
+                wg_p,
+                k_ticks,
+                dt,
+                self.mu,
+                damp,
+                self.wk_kappa,
+                self.use_dilated_wave,
+                bool(wg_p is not None),
+            )
+            wk_edef_ps = (g_wk_t0.detach() - 1.0) / max(1e-6, self.wk_kappa)
+            tens_ps = tens_full.mean(dim=(1, 2, 3))
+            eq_loss = (torch.linalg.cross(s, h_eff, dim=2) ** 2).sum(dim=2).mean() + (v ** 2).sum(dim=2).mean() / self.mu
+            fp_loss = ((s - s_prev) ** 2).sum(dim=2).mean()
+            return s, tens_ps, eq_loss, fp_loss, wk_edef_ps
+
         s_prev = s
         h_eff = s
         tens_full = None
@@ -408,12 +454,17 @@ class S2ConvStage(nn.Module):
         for k in range(k_ticks):
             s_prev = s
             s_nchw = s.view(B, self.d_spin, H, W)
+            dil = 2 if (self.use_dilated_wave and (k % 2 == 1)) else 1
+            he_eff = h_ext
+            if wg_p is not None:
+                s_mean = s.mean(dim=(3, 4), keepdim=True)
+                he_eff = h_ext + wg_p * s_mean
             if use_cuda:
                 g_wk = fused_s2_wk_edef(s, self.wk_kappa)
-                ex_d = F.conv2d(s_nchw, ex_dw_w, padding=1, groups=self.d_spin)
+                ex_d = F.conv2d(s_nchw, ex_dw_w, padding=dil, dilation=dil, groups=self.d_spin)
                 ex = F.conv2d(ex_d, ex_pw_w).view(B, C, 3, H, W)
                 s, v, h_eff, tens_full = fused_s2_baoab_tick(
-                    s, v, h_ext, ex, aniso_p, bias_p, g_wk, dt, self.mu, damp
+                    s, v, he_eff, ex, aniso_p, bias_p, g_wk, dt, self.mu, damp
                 )
                 if k == 0:
                     wk_edef_ps = ((g_wk.detach() - 1.0) / max(1e-6, self.wk_kappa)).expand(B)
@@ -429,10 +480,18 @@ class S2ConvStage(nn.Module):
                 g_wk = 1.0 + self.wk_kappa * e_def
 
                 s_ex_in = qf(s_nchw) if quantize else s_nchw
-                ex_d = qf(F.conv2d(s_ex_in, ex_dw_w, padding=1, groups=self.d_spin)) if quantize else F.conv2d(s_ex_in, ex_dw_w, padding=1, groups=self.d_spin)
-                ex = qf(F.conv2d(ex_d, ex_pw_w)).view(B, C, 3, H, W) if quantize else F.conv2d(ex_d, ex_pw_w).view(B, C, 3, H, W)
+                ex_d = (
+                    qf(F.conv2d(s_ex_in, ex_dw_w, padding=dil, dilation=dil, groups=self.d_spin))
+                    if quantize
+                    else F.conv2d(s_ex_in, ex_dw_w, padding=dil, dilation=dil, groups=self.d_spin)
+                )
+                ex = (
+                    qf(F.conv2d(ex_d, ex_pw_w)).view(B, C, 3, H, W)
+                    if quantize
+                    else F.conv2d(ex_d, ex_pw_w).view(B, C, 3, H, W)
+                )
 
-                h_raw = h_ext + bias_p + aniso_p * s + g_wk * ex
+                h_raw = he_eff + bias_p + aniso_p * s + g_wk * ex
                 h_eff, tens_full = _glial_bc3hw(h_raw)
 
                 # True 0.5*dt half-steps matching spinor_math.baoab_step_s2 & CUDA kernel
@@ -473,15 +532,24 @@ class BinocularS2VisualCortex(nn.Module):
         c0: int = 4,
         c1: int = 5,
         k_ticks: int = 2,
+        dt: float = 0.1,
         alpha: float = 2.2,
         use_fused_cuda: bool = True,
+        use_dilated_wave: bool = False,
+        use_mean_field: bool = False,
+        use_mono_kernel: bool = False,
         seed: int = 37,
     ) -> None:
         super().__init__()
         self.c0 = int(c0)
         self.c1 = int(c1)
+        self.k_ticks = int(k_ticks)
+        self.dt = float(dt)
         self.alpha = float(alpha)
         self.use_fused_cuda = bool(use_fused_cuda)
+        self.use_dilated_wave = bool(use_dilated_wave)
+        self.use_mean_field = bool(use_mean_field)
+        self.use_mono_kernel = bool(use_mono_kernel)
         d0 = self.c0 * 3
         d1 = self.c1 * 3
 
@@ -489,16 +557,40 @@ class BinocularS2VisualCortex(nn.Module):
             torch.manual_seed(seed)
             self.proj0 = nn.Conv2d(3, d0, kernel_size=3, stride=2, padding=1, bias=True)
             self.stage0 = S2ConvStage(
-                n_channels=self.c0, k_ticks=k_ticks, alpha=self.alpha, use_fused_cuda=self.use_fused_cuda, seed=seed + 1
+                n_channels=self.c0,
+                k_ticks=k_ticks,
+                dt=self.dt,
+                alpha=self.alpha,
+                use_fused_cuda=self.use_fused_cuda,
+                use_dilated_wave=self.use_dilated_wave,
+                use_mean_field=self.use_mean_field,
+                use_mono_kernel=self.use_mono_kernel,
+                seed=seed + 1,
             )
             self.proj1 = nn.Conv2d(2 * d0, d1, kernel_size=3, stride=2, padding=1, bias=True)
             self.stage1 = S2ConvStage(
-                n_channels=self.c1, k_ticks=k_ticks, alpha=self.alpha, use_fused_cuda=self.use_fused_cuda, seed=seed + 17
+                n_channels=self.c1,
+                k_ticks=k_ticks,
+                dt=self.dt,
+                alpha=self.alpha,
+                use_fused_cuda=self.use_fused_cuda,
+                use_dilated_wave=self.use_dilated_wave,
+                use_mean_field=self.use_mean_field,
+                use_mono_kernel=self.use_mono_kernel,
+                seed=seed + 17,
             )
             self.proj2_dw = nn.Conv2d(d1, d1, kernel_size=3, padding=1, groups=d1, bias=False)
             self.proj2_pw = nn.Conv2d(d1, d1, kernel_size=1, bias=True)
             self.stage2 = S2ConvStage(
-                n_channels=self.c1, k_ticks=k_ticks, alpha=self.alpha, use_fused_cuda=self.use_fused_cuda, seed=seed + 37
+                n_channels=self.c1,
+                k_ticks=k_ticks,
+                dt=self.dt,
+                alpha=self.alpha,
+                use_fused_cuda=self.use_fused_cuda,
+                use_dilated_wave=self.use_dilated_wave,
+                use_mean_field=self.use_mean_field,
+                use_mono_kernel=self.use_mono_kernel,
+                seed=seed + 37,
             )
 
         # Antipodal S^2 readout [mean, amax, -amin] -> 3 * d1 = 45 dims default

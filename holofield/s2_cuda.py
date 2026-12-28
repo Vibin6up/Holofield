@@ -57,7 +57,7 @@ def _load_s2_cuda_ext():
     try:
         build_dir = REPO_ROOT / ".holofield_state" / "cuda_build"
         build_dir.mkdir(parents=True, exist_ok=True)
-        so_path = build_dir / "libholofield_s2_bc3hw_sm86.so"
+        so_path = build_dir / "libholofield_s2_v22_sm86.so"
         if not so_path.exists() or so_path.stat().st_mtime < S2_CUDA_SRC.stat().st_mtime:
             cmd = [
                 nvcc,
@@ -153,6 +153,98 @@ def _load_s2_cuda_ext():
             ctypes.c_void_p,
         ]
         lib.launch_s2_baoab_tick_bwd.restype = ctypes.c_int
+
+        lib.launch_s2_stage_mono_fwd.argtypes = [
+            ctypes.c_void_p,  # h_ext_in
+            ctypes.c_void_p,  # w_dw
+            ctypes.c_void_p,  # w_pw
+            ctypes.c_void_p,  # aniso
+            ctypes.c_void_p,  # bias
+            ctypes.c_void_p,  # w_global
+            ctypes.c_void_p,  # s_out
+            ctypes.c_void_p,  # s_prev_out
+            ctypes.c_void_p,  # v_out
+            ctypes.c_void_p,  # h_eff_out
+            ctypes.c_void_p,  # tens_out
+            ctypes.c_void_p,  # g_wk_tick0_out
+            ctypes.c_void_p,  # s_traj
+            ctypes.c_void_p,  # v_traj
+            ctypes.c_void_p,  # ex_traj
+            ctypes.c_void_p,  # heff_traj
+            ctypes.c_void_p,  # smean_traj
+            ctypes.c_void_p,  # gwk_traj
+            ctypes.c_int,     # B
+            ctypes.c_int,     # C
+            ctypes.c_int,     # H
+            ctypes.c_int,     # W
+            ctypes.c_int,     # k_ticks
+            ctypes.c_float,   # dt
+            ctypes.c_float,   # mu
+            ctypes.c_float,   # damp
+            ctypes.c_float,   # wk_kappa
+            ctypes.c_int,     # use_dilated_wave
+            ctypes.c_int,     # use_mean_field
+            ctypes.c_int,     # save_traj
+            ctypes.c_void_p,  # stream
+        ]
+        lib.launch_s2_stage_mono_fwd.restype = ctypes.c_int
+
+        lib.launch_s2_baoab_tick_ps_bwd.argtypes = [
+            ctypes.c_void_p,  # s_in
+            ctypes.c_void_p,  # v_in
+            ctypes.c_void_p,  # h_ext
+            ctypes.c_void_p,  # ex
+            ctypes.c_void_p,  # aniso
+            ctypes.c_void_p,  # bias
+            ctypes.c_void_p,  # w_global
+            ctypes.c_void_p,  # s_mean
+            ctypes.c_void_p,  # g_wk_ps
+            ctypes.c_void_p,  # h_eff_saved
+            ctypes.c_void_p,  # d_s_out
+            ctypes.c_void_p,  # d_v_out
+            ctypes.c_void_p,  # d_h_eff_out
+            ctypes.c_void_p,  # d_tens_out
+            ctypes.c_void_p,  # d_s_in
+            ctypes.c_void_p,  # d_v_in
+            ctypes.c_void_p,  # d_h_ext_acc
+            ctypes.c_void_p,  # d_ex
+            ctypes.c_void_p,  # d_aniso
+            ctypes.c_void_p,  # d_bias
+            ctypes.c_void_p,  # d_w_global
+            ctypes.c_void_p,  # d_s_mean
+            ctypes.c_void_p,  # d_g_wk_ps
+            ctypes.c_int,     # B
+            ctypes.c_int,     # C
+            ctypes.c_int,     # HW
+            ctypes.c_float,   # dt
+            ctypes.c_float,   # mu
+            ctypes.c_float,   # damp
+            ctypes.c_int,     # use_mean_field
+            ctypes.c_void_p,  # stream
+        ]
+        lib.launch_s2_baoab_tick_ps_bwd.restype = ctypes.c_int
+
+        lib.launch_s2_ex_dw_pw_wk_bwd.argtypes = [
+            ctypes.c_void_p,  # s_in
+            ctypes.c_void_p,  # w_dw
+            ctypes.c_void_p,  # w_pw
+            ctypes.c_void_p,  # d_ex
+            ctypes.c_void_p,  # d_s_mean
+            ctypes.c_void_p,  # d_g_wk_ps
+            ctypes.c_void_p,  # d_s_inout
+            ctypes.c_void_p,  # d_w_dw
+            ctypes.c_void_p,  # d_w_pw
+            ctypes.c_int,     # B
+            ctypes.c_int,     # C
+            ctypes.c_int,     # H
+            ctypes.c_int,     # W
+            ctypes.c_int,     # dil
+            ctypes.c_float,   # wk_kappa
+            ctypes.c_int,     # use_mean_field
+            ctypes.c_void_p,  # stream
+        ]
+        lib.launch_s2_ex_dw_pw_wk_bwd.restype = ctypes.c_int
+
         _S2_EXT_CACHE["ext"] = lib
         return lib
     except Exception as exc:
@@ -373,10 +465,356 @@ def fused_s2_baoab_tick(
     return S2BaoabTickFunction.apply(s_in, v_in, h_ext, ex, aniso, bias, g_wk, dt, mu, damp)
 
 
+class S2StageMonoFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        h_ext: Tensor,
+        ex_dw_w: Tensor,
+        ex_pw_w: Tensor,
+        aniso: Tensor,
+        bias: Tensor,
+        w_global: Tensor | None,
+        k_ticks: int,
+        dt: float,
+        mu: float,
+        damp: float,
+        wk_kappa: float,
+        use_dilated_wave: bool,
+        use_mean_field: bool,
+    ):
+        """Fused SMEM/register S^2 stage mono-kernel (all K ticks in 1 launch!)."""
+        lib = _load_s2_cuda_ext()
+        he_c = h_ext.contiguous()
+        wdw_c = ex_dw_w.contiguous()
+        wpw_c = ex_pw_w.contiguous()
+        an_c = aniso.contiguous().reshape(-1, 3)
+        bi_c = bias.contiguous().reshape(-1, 3)
+        has_mf = bool(use_mean_field and w_global is not None)
+        wg_c = w_global.contiguous().reshape(-1, 3) if has_mf else None  # type: ignore[union-attr]
+
+        B, C, _, H, W = he_c.shape
+        K = int(k_ticks)
+        save_traj = bool(any(ctx.needs_input_grad[:6]))
+
+        s_out = torch.empty_like(he_c)
+        s_prev_out = torch.empty_like(he_c)
+        v_out = torch.empty_like(he_c)
+        h_eff_out = torch.empty_like(he_c)
+        tens_out = torch.empty((B, C, H, W), device=he_c.device, dtype=torch.float32)
+        g_wk_tick0 = torch.empty((B,), device=he_c.device, dtype=torch.float32)
+
+        if save_traj:
+            s_traj = torch.empty((K, B, C, 3, H, W), device=he_c.device, dtype=torch.float32)
+            v_traj = torch.empty((K, B, C, 3, H, W), device=he_c.device, dtype=torch.float32)
+            ex_traj = torch.empty((K, B, C, 3, H, W), device=he_c.device, dtype=torch.float32)
+            heff_traj = torch.empty((K, B, C, 3, H, W), device=he_c.device, dtype=torch.float32)
+            smean_traj = torch.empty((K, B, C, 3), device=he_c.device, dtype=torch.float32) if has_mf else None
+            gwk_traj = torch.empty((K, B), device=he_c.device, dtype=torch.float32)
+        else:
+            s_traj = v_traj = ex_traj = heff_traj = smean_traj = gwk_traj = None
+
+        stream = torch.cuda.current_stream(he_c.device).cuda_stream
+        err = lib.launch_s2_stage_mono_fwd(
+            he_c.data_ptr(),
+            wdw_c.data_ptr(),
+            wpw_c.data_ptr(),
+            an_c.data_ptr(),
+            bi_c.data_ptr(),
+            wg_c.data_ptr() if wg_c is not None else 0,
+            s_out.data_ptr(),
+            s_prev_out.data_ptr(),
+            v_out.data_ptr(),
+            h_eff_out.data_ptr(),
+            tens_out.data_ptr(),
+            g_wk_tick0.data_ptr(),
+            s_traj.data_ptr() if s_traj is not None else 0,
+            v_traj.data_ptr() if v_traj is not None else 0,
+            ex_traj.data_ptr() if ex_traj is not None else 0,
+            heff_traj.data_ptr() if heff_traj is not None else 0,
+            smean_traj.data_ptr() if smean_traj is not None else 0,
+            gwk_traj.data_ptr() if gwk_traj is not None else 0,
+            B, C, H, W, K,
+            float(dt), float(mu), float(damp), float(wk_kappa),
+            1 if use_dilated_wave else 0,
+            1 if has_mf else 0,
+            1 if save_traj else 0,
+            stream,
+        )
+        if err != 0:
+            raise RuntimeError(f"launch_s2_stage_mono_fwd failed with CUDA error {err}")
+
+        ctx.mark_non_differentiable(g_wk_tick0)
+        if save_traj:
+            ctx.save_for_backward(
+                he_c, wdw_c, wpw_c, an_c, bi_c,
+                wg_c if wg_c is not None else torch.empty(0, device=he_c.device),
+                s_traj, v_traj, ex_traj, heff_traj,
+                smean_traj if smean_traj is not None else torch.empty(0, device=he_c.device),
+                gwk_traj,
+            )
+            ctx.shapes = (ex_dw_w.shape, ex_pw_w.shape, aniso.shape, bias.shape, w_global.shape if has_mf else None)
+            ctx.params = (B, C, H, W, K, float(dt), float(mu), float(damp), float(wk_kappa), bool(use_dilated_wave), has_mf)
+        return s_out, s_prev_out, v_out, h_eff_out, tens_out, g_wk_tick0
+
+    @staticmethod
+    def backward(ctx, d_s_out, d_s_prev_out, d_v_out, d_h_eff_out, d_tens_out, _d_gwk0):
+        lib = _load_s2_cuda_ext()
+        he_c, wdw_c, wpw_c, an_c, bi_c, wg_c, s_traj, v_traj, ex_traj, heff_traj, smean_traj, gwk_traj = ctx.saved_tensors
+        wdw_shape, wpw_shape, an_shape, bi_shape, wg_shape = ctx.shapes
+        B, C, H, W, K, dt, mu, damp, wk_kappa, use_dil, has_mf = ctx.params
+        HW = H * W
+        dev = he_c.device
+
+        d_s_cur = d_s_out.contiguous() if d_s_out is not None else torch.zeros_like(he_c)
+        d_s_prev = d_s_prev_out.contiguous() if d_s_prev_out is not None else None
+        d_v_cur = d_v_out.contiguous() if d_v_out is not None else torch.zeros_like(he_c)
+        d_heff_final = d_h_eff_out.contiguous() if d_h_eff_out is not None else torch.zeros_like(he_c)
+        d_tens_final = d_tens_out.contiguous() if d_tens_out is not None else torch.zeros((B, C, H, W), device=dev, dtype=torch.float32)
+
+        zero_heff = torch.zeros_like(he_c)
+        zero_tens = torch.zeros((B, C, H, W), device=dev, dtype=torch.float32)
+
+        d_h_ext_acc = torch.zeros_like(he_c)
+        d_w_dw = torch.zeros_like(wdw_c)
+        d_w_pw = torch.zeros_like(wpw_c)
+        d_aniso = torch.zeros_like(an_c)
+        d_bias = torch.zeros_like(bi_c)
+        d_w_global = torch.zeros_like(wg_c) if has_mf else None
+        d_ex_buf = torch.empty_like(he_c)
+        d_s_next = torch.empty_like(he_c)
+        d_v_next = torch.empty_like(he_c)
+        d_g_wk_ps = torch.empty((B,), device=dev, dtype=torch.float32)
+        d_s_mean = torch.empty((B, C, 3), device=dev, dtype=torch.float32) if has_mf else None
+
+        stream = torch.cuda.current_stream(dev).cuda_stream
+        for k in range(K - 1, -1, -1):
+            d_ho = d_heff_final if k == K - 1 else zero_heff
+            d_to = d_tens_final if k == K - 1 else zero_tens
+            if k == K - 1 and d_s_prev is not None:
+                # s_prev_out equals s_in of final tick (handled right after BAOAB bwd below)
+                pass
+            d_g_wk_ps.zero_()
+            if d_s_mean is not None:
+                d_s_mean.zero_()
+            err1 = lib.launch_s2_baoab_tick_ps_bwd(
+                s_traj[k].data_ptr(),
+                v_traj[k].data_ptr(),
+                he_c.data_ptr(),
+                ex_traj[k].data_ptr(),
+                an_c.data_ptr(),
+                bi_c.data_ptr(),
+                wg_c.data_ptr() if has_mf else 0,
+                smean_traj[k].data_ptr() if has_mf else 0,
+                gwk_traj[k].data_ptr(),
+                heff_traj[k].data_ptr(),
+                d_s_cur.data_ptr(),
+                d_v_cur.data_ptr(),
+                d_ho.data_ptr(),
+                d_to.data_ptr(),
+                d_s_next.data_ptr(),
+                d_v_next.data_ptr(),
+                d_h_ext_acc.data_ptr(),
+                d_ex_buf.data_ptr(),
+                d_aniso.data_ptr(),
+                d_bias.data_ptr(),
+                d_w_global.data_ptr() if d_w_global is not None else 0,
+                d_s_mean.data_ptr() if d_s_mean is not None else 0,
+                d_g_wk_ps.data_ptr(),
+                B, C, HW, dt, mu, damp, 1 if has_mf else 0, stream,
+            )
+            if err1 != 0:
+                raise RuntimeError(f"launch_s2_baoab_tick_ps_bwd failed with CUDA error {err1}")
+
+            dil = 2 if (use_dil and (k % 2 == 1)) else 1
+            err2 = lib.launch_s2_ex_dw_pw_wk_bwd(
+                s_traj[k].data_ptr(),
+                wdw_c.data_ptr(),
+                wpw_c.data_ptr(),
+                d_ex_buf.data_ptr(),
+                d_s_mean.data_ptr() if d_s_mean is not None else 0,
+                d_g_wk_ps.data_ptr(),
+                d_s_next.data_ptr(),
+                d_w_dw.data_ptr(),
+                d_w_pw.data_ptr(),
+                B, C, H, W, dil, wk_kappa, 1 if has_mf else 0, stream,
+            )
+            if err2 != 0:
+                raise RuntimeError(f"launch_s2_ex_dw_pw_wk_bwd failed with CUDA error {err2}")
+
+            if k == K - 1 and d_s_prev is not None:
+                d_s_next.add_(d_s_prev)
+            d_s_cur, d_s_next = d_s_next, d_s_cur
+            d_v_cur, d_v_next = d_v_next, d_v_cur
+
+        # Initial s = h_ext feeds directly into tick 0
+        d_h_ext_acc.add_(d_s_cur)
+        return (
+            d_h_ext_acc,
+            d_w_dw.view(wdw_shape),
+            d_w_pw.view(wpw_shape),
+            d_aniso.view(an_shape),
+            d_bias.view(bi_shape),
+            d_w_global.view(wg_shape) if (has_mf and d_w_global is not None) else None,
+            None, None, None, None, None, None, None,
+        )
+
+
+def fused_s2_stage_mono(
+    h_ext: Tensor,
+    ex_dw_w: Tensor,
+    ex_pw_w: Tensor,
+    aniso: Tensor,
+    bias: Tensor,
+    w_global: Tensor | None,
+    k_ticks: int,
+    dt: float,
+    mu: float,
+    damp: float,
+    wk_kappa: float,
+    use_dilated_wave: bool = False,
+    use_mean_field: bool = False,
+):
+    return S2StageMonoFunction.apply(
+        h_ext, ex_dw_w, ex_pw_w, aniso, bias, w_global,
+        int(k_ticks), float(dt), float(mu), float(damp), float(wk_kappa),
+        bool(use_dilated_wave), bool(use_mean_field),
+    )
+
+
+class CUDAGraphTrainer:
+    """Captures full fwd + static masked loss + bwd + clip + AdamW into ONE static CUDA Graph."""
+
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        loss_fn,
+        *,
+        batch_size: int,
+        lr: float,
+        weight_decay: float = 1e-4,
+        grad_clip: float = 2.0,
+        device: torch.device | str = "cuda",
+        with_lock_states: bool = True,
+        warmup_steps: int = 3,
+    ) -> None:
+        self.model = model
+        self.loss_fn = loss_fn
+        self.dev = torch.device(device)
+        self.grad_clip = float(grad_clip)
+        self.with_lock_states = bool(with_lock_states)
+
+        B = int(batch_size)
+        self.el_buf = torch.zeros((B, 24, 24, 3), device=self.dev, dtype=torch.float32)
+        self.er_buf = torch.zeros((B, 24, 24, 3), device=self.dev, dtype=torch.float32)
+        self.gt_p_buf = torch.zeros((B, 8), device=self.dev, dtype=torch.float32)
+        self.gt_off_buf = torch.zeros((B, 8, 2), device=self.dev, dtype=torch.float32)
+        self.gt_db_buf = torch.zeros((B,), device=self.dev, dtype=torch.float32)
+        self.gt_dm_buf = torch.zeros((B,), device=self.dev, dtype=torch.float32)
+        self.gt_dl_buf = torch.zeros((B,), device=self.dev, dtype=torch.float32) if with_lock_states else None
+        self.gt_sl_buf = torch.zeros((B,), device=self.dev, dtype=torch.float32) if with_lock_states else None
+        self.lr_t = torch.tensor(float(lr), device=self.dev, dtype=torch.float32)
+        self.loss_out = torch.zeros((), device=self.dev, dtype=torch.float32)
+
+        self.opt = torch.optim.AdamW(
+            list(model.parameters()),
+            lr=self.lr_t,
+            weight_decay=float(weight_decay),
+            capturable=True,
+            foreach=True,
+        )
+
+        def _one_step() -> Tensor:
+            out = self.model(self.el_buf, self.er_buf)
+            if self.with_lock_states:
+                loss = self.loss_fn(
+                    out, self.gt_p_buf, self.gt_off_buf, self.gt_db_buf, self.gt_dm_buf, self.gt_dl_buf, self.gt_sl_buf
+                )
+            else:
+                loss = self.loss_fn(out, self.gt_p_buf, self.gt_off_buf, self.gt_db_buf, self.gt_dm_buf)
+            self.opt.zero_grad(set_to_none=False)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
+            self.opt.step()
+            self.loss_out.copy_(loss.detach())
+            return loss
+
+        # Side-stream warmup initializes AdamW moments & cuDNN workspaces before capture
+        self.model.train()
+        side = torch.cuda.Stream(device=self.dev)
+        side.wait_stream(torch.cuda.current_stream(self.dev))
+        with torch.cuda.stream(side):
+            for _ in range(int(warmup_steps)):
+                _one_step()
+        torch.cuda.current_stream(self.dev).wait_stream(side)
+
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph):
+            _one_step()
+
+    def step(
+        self,
+        el: Tensor,
+        er: Tensor,
+        gt_p: Tensor,
+        gt_off: Tensor,
+        gt_db: Tensor,
+        gt_dm: Tensor,
+        gt_dl: Tensor | None = None,
+        gt_sl: Tensor | None = None,
+        *,
+        lr_now: float | None = None,
+    ) -> Tensor:
+        self.el_buf.copy_(el)
+        self.er_buf.copy_(er)
+        self.gt_p_buf.copy_(gt_p)
+        self.gt_off_buf.copy_(gt_off)
+        self.gt_db_buf.copy_(gt_db)
+        self.gt_dm_buf.copy_(gt_dm)
+        if self.with_lock_states:
+            if gt_dl is not None:
+                self.gt_dl_buf.copy_(gt_dl)  # type: ignore[union-attr]
+            if gt_sl is not None:
+                self.gt_sl_buf.copy_(gt_sl)  # type: ignore[union-attr]
+        if lr_now is not None:
+            self.lr_t.fill_(float(lr_now))
+        self.graph.replay()
+        return self.loss_out
+
+
+def capture_cuda_graph_infer(model: torch.nn.Module, sample_el: Tensor, sample_er: Tensor):
+    """Capture eval-mode forward into a static CUDA Graph; returns (replay_fn, out_dict)."""
+    model.eval()
+    dev = sample_el.device
+    el_buf = sample_el.clone()
+    er_buf = sample_er.clone()
+    side = torch.cuda.Stream(device=dev)
+    side.wait_stream(torch.cuda.current_stream(dev))
+    with torch.cuda.stream(side), torch.no_grad():
+        for _ in range(3):
+            model(el_buf, er_buf)
+    torch.cuda.current_stream(dev).wait_stream(side)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph), torch.no_grad():
+        out_static = model(el_buf, er_buf)
+
+    def _run(el: Tensor, er: Tensor):
+        el_buf.copy_(el)
+        er_buf.copy_(er)
+        graph.replay()
+        return out_static
+
+    return _run, out_static
+
+
 __all__ = [
     "S2_CUDA_SRC",
     "s2_cuda_available",
     "compile_and_audit_s2_sm86_kernels",
     "fused_s2_wk_edef",
     "fused_s2_baoab_tick",
+    "fused_s2_stage_mono",
+    "CUDAGraphTrainer",
+    "capture_cuda_graph_infer",
 ]

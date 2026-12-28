@@ -323,6 +323,13 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=202651)
     parser.add_argument("--eval-every", type=float, default=20.0)
     parser.add_argument("--aug", action="store_true", help="Enable light photometric augmentation (gain + noise)")
+    parser.add_argument("--mono", action="store_true", help="Use SM_86 stage mono-kernel")
+    parser.add_argument("--cuda-graph", action="store_true", help="Capture full step in one static CUDA Graph")
+    parser.add_argument("--dilated", action="store_true", help="Alternate dilation=1/2 across ticks")
+    parser.add_argument("--mean-field", action="store_true", help="Add global mean-field coupling (42p)")
+    parser.add_argument("--dt", type=float, default=0.1, help="BAOAB sampling interval dt")
+    parser.add_argument("--alpha", type=float, default=2.2, help="BAOAB critical damping alpha")
+    parser.add_argument("--k-ticks", type=int, default=2, help="Inner physics ticks per stage")
     parser.add_argument("--save-weights", type=str, default="")
     parser.add_argument("--log-jsonl", type=str, default="")
     parser.add_argument("--quick", action="store_true")
@@ -339,8 +346,38 @@ def main() -> None:
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     torch.manual_seed(args.seed)
-    cortex = BinocularS2VisualCortex(c0=4, c1=5, k_ticks=2, alpha=2.2, seed=args.seed).to(dev)
-    opt = torch.optim.AdamW(cortex.parameters(), lr=args.lr, weight_decay=1e-4)
+    cortex = BinocularS2VisualCortex(
+        c0=4,
+        c1=5,
+        k_ticks=int(args.k_ticks),
+        dt=float(args.dt),
+        alpha=float(args.alpha),
+        use_dilated_wave=bool(args.dilated),
+        use_mean_field=bool(args.mean_field),
+        use_mono_kernel=bool(args.mono),
+        seed=args.seed,
+    ).to(dev)
+    use_graph = bool(args.cuda_graph and dev.type == "cuda")
+    graph_trainer = None
+    if use_graph:
+        from holofield.s2_cuda import CUDAGraphTrainer
+
+        def _s2_loss(out, gp, go, gdb, gdm, gdl, gsl):
+            ld = F.binary_cross_entropy_with_logits(out["logits"], gp)
+            mo = gp.unsqueeze(-1)
+            lb = (F.smooth_l1_loss(out["bearing_xy"], go, reduction="none") * mo).sum() / mo.sum().clamp_min(1.0)
+            ds = gdm.sum().clamp_min(1.0)
+            dml = gdm * gdl
+            ldc = (F.binary_cross_entropy_with_logits(out["door_color_logit"], gdb, reduction="none") * dml).sum() / dml.sum().clamp_min(1.0)
+            ldl = (F.binary_cross_entropy_with_logits(out["door_locked_logit"], gdl, reduction="none") * gdm).sum() / ds
+            sm = gp[:, 5]
+            lsl = (F.binary_cross_entropy_with_logits(out["switch_locked_logit"], gsl, reduction="none") * sm).sum() / sm.sum().clamp_min(1.0)
+            return ld + 1.2 * lb + 0.5 * ldc + 0.35 * ldl + 0.35 * lsl + 0.35 * out["eq_loss"] + 0.25 * out["fp_loss"]
+
+        graph_trainer = CUDAGraphTrainer(cortex, _s2_loss, batch_size=B, lr=args.lr, device=dev, with_lock_states=True)
+        opt = graph_trainer.opt
+    else:
+        opt = torch.optim.AdamW(cortex.parameters(), lr=args.lr, weight_decay=1e-4)
     gen = torch.Generator(device=dev).manual_seed(args.seed + 11)
     aug_gen = torch.Generator(device=dev).manual_seed(args.seed + 31)
 
@@ -392,31 +429,34 @@ def main() -> None:
             if args.aug:
                 el, er = apply_light_aug(el, er, aug_gen)
 
-            out = cortex(el, er)
-            logits = out["logits"]  # type: ignore[assignment]
-            bxy = out["bearing_xy"]  # type: ignore[assignment]
-            dc_logit = out["door_color_logit"]  # type: ignore[assignment]
-            dl_logit = out["door_locked_logit"]  # type: ignore[assignment]
-            sl_logit = out["switch_locked_logit"]  # type: ignore[assignment]
+            if graph_trainer is not None:
+                loss = graph_trainer.step(el, er, gt_p, gt_off, gt_db, gt_dm, gt_dl, gt_sl, lr_now=lr_now)
+            else:
+                out = cortex(el, er)
+                logits = out["logits"]  # type: ignore[assignment]
+                bxy = out["bearing_xy"]  # type: ignore[assignment]
+                dc_logit = out["door_color_logit"]  # type: ignore[assignment]
+                dl_logit = out["door_locked_logit"]  # type: ignore[assignment]
+                sl_logit = out["switch_locked_logit"]  # type: ignore[assignment]
 
-            # Static masked BCE losses (zero mid-loop host sync!)
-            loss_det = F.binary_cross_entropy_with_logits(logits, gt_p)
-            mask_o = gt_p.unsqueeze(-1)
-            loss_bear = (F.smooth_l1_loss(bxy, gt_off, reduction="none") * mask_o).sum() / mask_o.sum().clamp_min(1.0)
-            dm_sum = gt_dm.sum().clamp_min(1.0)
-            dm_locked = gt_dm * gt_dl
-            loss_dc = (F.binary_cross_entropy_with_logits(dc_logit, gt_db, reduction="none") * dm_locked).sum() / dm_locked.sum().clamp_min(1.0)
-            loss_dl = (F.binary_cross_entropy_with_logits(dl_logit, gt_dl, reduction="none") * gt_dm).sum() / dm_sum
-            sm = gt_p[:, 5]
-            loss_sl = (F.binary_cross_entropy_with_logits(sl_logit, gt_sl, reduction="none") * sm).sum() / sm.sum().clamp_min(1.0)
-            eq_loss = out["eq_loss"]  # type: ignore[assignment]
-            fp_loss = out["fp_loss"]  # type: ignore[assignment]
-            loss = loss_det + 1.2 * loss_bear + 0.5 * loss_dc + 0.35 * loss_dl + 0.35 * loss_sl + 0.35 * eq_loss + 0.25 * fp_loss
+                # Static masked BCE losses (zero mid-loop host sync!)
+                loss_det = F.binary_cross_entropy_with_logits(logits, gt_p)
+                mask_o = gt_p.unsqueeze(-1)
+                loss_bear = (F.smooth_l1_loss(bxy, gt_off, reduction="none") * mask_o).sum() / mask_o.sum().clamp_min(1.0)
+                dm_sum = gt_dm.sum().clamp_min(1.0)
+                dm_locked = gt_dm * gt_dl
+                loss_dc = (F.binary_cross_entropy_with_logits(dc_logit, gt_db, reduction="none") * dm_locked).sum() / dm_locked.sum().clamp_min(1.0)
+                loss_dl = (F.binary_cross_entropy_with_logits(dl_logit, gt_dl, reduction="none") * gt_dm).sum() / dm_sum
+                sm = gt_p[:, 5]
+                loss_sl = (F.binary_cross_entropy_with_logits(sl_logit, gt_sl, reduction="none") * sm).sum() / sm.sum().clamp_min(1.0)
+                eq_loss = out["eq_loss"]  # type: ignore[assignment]
+                fp_loss = out["fp_loss"]  # type: ignore[assignment]
+                loss = loss_det + 1.2 * loss_bear + 0.5 * loss_dc + 0.35 * loss_dl + 0.35 * loss_sl + 0.35 * eq_loss + 0.25 * fp_loss
 
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(cortex.parameters(), 2.0)
-            opt.step()
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(cortex.parameters(), 2.0)
+                opt.step()
             seen += B
 
             now = time.perf_counter() - t0

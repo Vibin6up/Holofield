@@ -444,6 +444,133 @@ class TestPhase5ABinocularVision(unittest.TestCase):
                 max_gdiff = max(max_gdiff, float((pc.grad - pp.grad).abs().max().item()))
         self.assertLess(max_gdiff, 1e-4)
 
+    def test_p5a_13_s2_mono_kernel_zero_spill_parity_and_gradcheck(self) -> None:
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA not available")
+        from holofield.s2_cuda import (
+            compile_and_audit_s2_sm86_kernels,
+            fused_s2_stage_mono,
+            s2_cuda_available,
+        )
+        from holofield.vision import _glial_bc3hw, _parallel_transport_s2, _project_tangent_s2, _rodrigues_s2_rotate
+
+        self.assertTrue(s2_cuda_available())
+        audit = compile_and_audit_s2_sm86_kernels()
+        self.assertTrue(audit["all_zero_spill"], f"Register spill detected: {audit}")
+
+        dev = torch.device("cuda")
+        old_cudnn_tf32 = torch.backends.cudnn.allow_tf32
+        old_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cudnn.allow_tf32 = False
+        torch.backends.cuda.matmul.allow_tf32 = False
+        try:
+            self._run_p5a_13_inner(dev, fused_s2_stage_mono, _glial_bc3hw, _parallel_transport_s2, _project_tangent_s2, _rodrigues_s2_rotate)
+        finally:
+            torch.backends.cudnn.allow_tf32 = old_cudnn_tf32
+            torch.backends.cuda.matmul.allow_tf32 = old_matmul_tf32
+
+    def _run_p5a_13_inner(self, dev, fused_s2_stage_mono, _glial_bc3hw, _parallel_transport_s2, _project_tangent_s2, _rodrigues_s2_rotate) -> None:
+        torch.manual_seed(513)
+
+        def _ref_stage(he, w_dw, w_pw, aniso, bias, w_glob, k_ticks, dt, mu, damp, wk_kappa, use_dil, use_mf):
+            B, C, _, H, W = he.shape
+            D = C * 3
+            s = he
+            v = torch.zeros_like(s)
+            s_prev = s
+            h_eff = s
+            tens = None
+            for k in range(k_ticks):
+                s_prev = s
+                sn = s.view(B, D, H, W)
+                pad = torch.nn.functional.pad(sn, (1, 1, 1, 1), mode="replicate")
+                navg = 0.25 * (pad[:, :, :-2, 1:-1] + pad[:, :, 2:, 1:-1] + pad[:, :, 1:-1, :-2] + pad[:, :, 1:-1, 2:])
+                edef_b = ((sn - navg) ** 2).view(B, C, 3, H, W).sum(dim=2).mean(dim=(1, 2, 3))
+                g_wk = (1.0 + wk_kappa * edef_b).view(B, 1, 1, 1, 1)
+                dil = 2 if (use_dil and (k % 2 == 1)) else 1
+                ex_d = torch.nn.functional.conv2d(sn, w_dw, padding=dil, dilation=dil, groups=D)
+                ex = torch.nn.functional.conv2d(ex_d, w_pw).view(B, C, 3, H, W)
+                he_eff = he + w_glob * s.mean(dim=(3, 4), keepdim=True) if (use_mf and w_glob is not None) else he
+                h_raw = he_eff + bias + aniso * s + g_wk * ex
+                h_eff, tens = _glial_bc3hw(h_raw)
+                v1 = _project_tangent_s2(s, v, dim=2) + (0.5 * dt * mu) * torch.linalg.cross(s, h_eff, dim=2)
+                sm = _rodrigues_s2_rotate(s, (0.5 * dt) * v1, dim=2)
+                v1t = _parallel_transport_s2(s, sm, v1, dim=2)
+                th = (0.25 * dt) * (sm * h_eff).sum(dim=2, keepdim=True)
+                v2 = damp * (torch.cos(th) * v1t + torch.sin(th) * torch.linalg.cross(sm, v1t, dim=2))
+                s = _rodrigues_s2_rotate(sm, (0.5 * dt) * v2, dim=2)
+                v2t = _parallel_transport_s2(sm, s, v2, dim=2)
+                v = _project_tangent_s2(s, v2t + (0.5 * dt * mu) * torch.linalg.cross(s, h_eff, dim=2), dim=2)
+            return s, s_prev, v, h_eff, tens
+
+        for B, C, H, W, K, use_dil, use_mf in (
+            (3, 4, 12, 12, 2, True, True),   # Stage 0 full dilated + mean-field
+            (4, 5, 6, 6, 1, False, True),    # Stage 1/2 dt=0.18 k=1 mean-field
+            (2, 5, 6, 6, 2, True, False),    # No mean-field
+        ):
+            D = C * 3
+            he0 = torch.randn((B, C, 3, H, W), device=dev)
+            he0 = he0 / he0.norm(dim=2, keepdim=True).clamp_min(1e-6)
+            wdw0 = torch.randn((D, 1, 3, 3), device=dev) * 0.12
+            wpw0 = torch.randn((D, D, 1, 1), device=dev) * 0.12
+            an0 = torch.full((1, C, 3, 1, 1), 0.35, device=dev) + 0.05 * torch.randn((1, C, 3, 1, 1), device=dev)
+            bi0 = torch.randn((1, C, 3, 1, 1), device=dev) * 0.05
+            wg0 = (torch.randn((1, C, 3, 1, 1), device=dev) * 0.15) if use_mf else None
+            dt, mu, damp, wk_kappa = 0.18, 6.0, math.exp(-(2.0 * 2.0 + 0.5) * 0.18), 0.25
+
+            cu_in = [t.clone().requires_grad_(True) for t in (he0, wdw0, wpw0, an0, bi0)] + ([wg0.clone().requires_grad_(True)] if wg0 is not None else [None])
+            py_in = [t.clone().requires_grad_(True) for t in (he0, wdw0, wpw0, an0, bi0)] + ([wg0.clone().requires_grad_(True)] if wg0 is not None else [None])
+
+            oc = fused_s2_stage_mono(*cu_in, K, dt, mu, damp, wk_kappa, use_dil, use_mf)
+            op = _ref_stage(*py_in, K, dt, mu, damp, wk_kappa, use_dil, use_mf)
+            for idx in range(5):
+                diff = float((oc[idx] - op[idx]).abs().max().item())
+                self.assertLess(diff, 1e-5, f"Mono fwd mismatch cfg={(B,C,H,K,use_dil,use_mf)} out={idx}: {diff}")
+
+            # Verify torch.no_grad() inference path (save_traj=0) matches training forward identically
+            with torch.no_grad():
+                oi = fused_s2_stage_mono(he0, wdw0, wpw0, an0, bi0, wg0, K, dt, mu, damp, wk_kappa, use_dil, use_mf)
+                for idx in range(5):
+                    self.assertLess(float((oi[idx] - oc[idx].detach()).abs().max().item()), 1e-6)
+
+            # Analytical backward parity (includes eq_loss + fp_loss style weights on ALL 5 outputs)
+            ws = [torch.randn_like(op[i]) * 0.3 for i in range(5)]
+            lc = sum((oc[i] * ws[i]).sum() for i in range(5))
+            lp = sum((op[i] * ws[i]).sum() for i in range(5))
+            lc.backward()
+            lp.backward()
+            for ti, nm in enumerate(("h_ext", "w_dw", "w_pw", "aniso", "bias", "w_global")):
+                if cu_in[ti] is None:
+                    continue
+                gdiff = float((cu_in[ti].grad - py_in[ti].grad).abs().max().item())  # type: ignore[union-attr]
+                self.assertLess(gdiff, 1e-4, f"Mono bwd mismatch cfg={(B,C,H,K,use_dil,use_mf)} {nm}: {gdiff}")
+
+            # Central finite-difference check on the (B=3, C=4, 12x12, K=2, dil, mf) case
+            if B == 3 and use_mf:
+                with torch.no_grad():
+                    eps = 2e-3
+                    max_fd = 0.0
+                    for ti, idx in (
+                        (0, (1, 2, 0, 5, 4)),
+                        (1, (3, 0, 1, 2)),
+                        (2, (2, 5, 0, 0)),
+                        (3, (0, 1, 2, 0, 0)),
+                        (4, (0, 0, 1, 0, 0)),
+                        (5, (0, 2, 1, 0, 0)),
+                    ):
+                        base = [t.detach().clone() if t is not None else None for t in cu_in]
+                        tp = [t.clone() if t is not None else None for t in base]
+                        tm = [t.clone() if t is not None else None for t in base]
+                        tp[ti][idx] += eps  # type: ignore[index]
+                        tm[ti][idx] -= eps  # type: ignore[index]
+                        op_p = fused_s2_stage_mono(*tp, K, dt, mu, damp, wk_kappa, use_dil, use_mf)
+                        op_m = fused_s2_stage_mono(*tm, K, dt, mu, damp, wk_kappa, use_dil, use_mf)
+                        dsum = sum((((op_p[i] - op_m[i]).double() * ws[i].double()).sum()) for i in range(5))
+                        fd = float(dsum.item()) / (2.0 * eps)
+                        ag = float(cu_in[ti].grad[idx].item())  # type: ignore[union-attr]
+                        max_fd = max(max_fd, abs(fd - ag))
+                    self.assertLess(max_fd, 1e-3, f"Mono FD error too high: {max_fd}")
+
 
 if __name__ == "__main__":
     unittest.main()
