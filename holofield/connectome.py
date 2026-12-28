@@ -312,10 +312,23 @@ class MarmosetBrain:
         eye_r: Tensor,
         gt_present: Dict[str, float] | None = None,
         learn_readout: bool = True,
-    ) -> Dict[str, float]:
+        gt_offsets: Dict[str, Tuple[float, float]] | None = None,
+        door_is_blue: float | None = None,
+        width: float = 16.0,
+        height: float = 12.0,
+    ) -> Dict[str, object]:
         """Process Left & Right 24x24 RGB eyes through binocular S^2 Kadanoff V1 cortex."""
         if self.vision is None:
-            return {"disparity": 0.0, "v1_l_sal": 0.0, "v1_r_sal": 0.0, "ventral_sal": 0.0, "dorsal_sal": 0.0, "vis_acc": 0.0}
+            return {
+                "disparity": 0.0,
+                "v1_l_sal": 0.0,
+                "v1_r_sal": 0.0,
+                "ventral_sal": 0.0,
+                "dorsal_sal": 0.0,
+                "vis_acc": 0.0,
+                "pixel_vis_objs": [],
+                "pixel_partner_pos": None,
+            }
         with torch.no_grad():
             out = self.vision(eye_l.unsqueeze(0), eye_r.unsqueeze(0))
             s1_l: Tensor = out["s1_l"]  # type: ignore[assignment]
@@ -324,13 +337,13 @@ class MarmosetBrain:
             gl = float(out["glial_l"])  # type: ignore[arg-type]
             gr = float(out["glial_r"])  # type: ignore[arg-type]
             feat: Tensor = out["feat"]  # type: ignore[assignment]
+            dorsal_xy_feat: Tensor = out["dorsal_xy_feat"]  # type: ignore[assignment]
             probs = torch.sigmoid(out["logits"].reshape(-1))  # type: ignore[union-attr]
 
             # Anchor visual_v1_left & visual_v1_right directly onto pooled S^2 eye spins
             for g_name, s_eye in (("visual_v1_left", s1_l), ("visual_v1_right", s1_r)):
                 g = self.ganglia.get(g_name)
                 if g is not None:
-                    # (4, 4, C1, 3) -> mean per spatial block -> tile cleanly onto ganglion slot count
                     flat_s = s_eye[0].mean(dim=2).reshape(-1, 3).to(dtype=g.last_anchor.dtype)
                     n_tot = g.last_anchor.shape[0]
                     reps = (n_tot + flat_s.shape[0] - 1) // flat_s.shape[0]
@@ -338,6 +351,12 @@ class MarmosetBrain:
                     tiled = tiled / tiled.norm(dim=-1, keepdim=True).clamp_min(1e-8)
                     g.last_anchor.copy_(tiled.detach())
 
+            pixel_objs, pixel_partner = self.vision.decode_pixel_percepts(
+                out,
+                self.position,
+                width=width,
+                height=height,
+            )
             self.last_visual_disparity = disp
             self.last_visual_glial_l = gl
             self.last_visual_glial_r = gr
@@ -355,7 +374,14 @@ class MarmosetBrain:
                 self._vis_att += len(VISION_CLASSES)
                 self.last_visual_acc = (0.90 * self.last_visual_acc + 0.10 * step_acc) if self._vis_att > len(VISION_CLASSES) else step_acc
                 if learn_readout:
-                    self.vision.online_visual_update(feat, gt_vec, lr=0.06)
+                    self.vision.online_visual_update(
+                        feat,
+                        gt_vec,
+                        lr=0.06,
+                        dorsal_xy_feat=dorsal_xy_feat,
+                        gt_offsets=gt_offsets,
+                        door_is_blue=door_is_blue,
+                    )
 
             max_p = float(probs.max().item())
             return {
@@ -365,6 +391,8 @@ class MarmosetBrain:
                 "ventral_sal": max(0.25, min(0.98, 0.35 + 0.55 * max_p)),
                 "dorsal_sal": max(0.25, min(0.98, 0.35 + 0.90 * disp)),
                 "vis_acc": self.last_visual_acc,
+                "pixel_vis_objs": pixel_objs,
+                "pixel_partner_pos": pixel_partner,
             }
 
     def allowed_direct_edge(self, src_name: str, dst_name: str) -> bool:

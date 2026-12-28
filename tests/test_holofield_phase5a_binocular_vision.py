@@ -34,6 +34,8 @@ from holofield.vision import (
     VISION_CLASSES,
     BinocularS2VisualCortex,
     encode_rgb_b64,
+    generate_gpu_binocular_batch,
+    quantize_visual_cortex_w8a8,
     render_binocular_eye_views,
 )
 
@@ -180,6 +182,87 @@ class TestPhase5ABinocularVision(unittest.TestCase):
             world.step()
         rss_1 = _process_rss_mib()
         self.assertLess(rss_1 - rss_0, 25.0, f"RSS leak: {rss_0:.1f} -> {rss_1:.1f} MiB")
+
+    def test_p5a_07_pixel_only_mode_uses_zero_symbolic_coordinates(self) -> None:
+        w = DualMarmosetWorld(seed=57, stage="D5", layout="4room", brain_layer=3, pixel_only=True)
+        w.teach_d6()
+
+        def _forbid(*_a, **_kw):
+            raise AssertionError("Symbolic _visible_objects_for MUST NOT be called in pixel_only mode!")
+
+        w._visible_objects_for = _forbid  # type: ignore[method-assign]
+        frame = {}
+        for _ in range(20):
+            frame = w.step()
+        self.assertTrue(frame["learning"]["pixel_only"])
+        self.assertTrue(frame["brain_a"]["vision"]["enabled"])
+        self.assertIsNone(w.brain_a.vision.readout.weight.grad_fn)  # type: ignore[union-attr]
+
+    def test_p5a_08_gpu_batched_stereo_renderer_and_bearing_training(self) -> None:
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        cortex = BinocularS2VisualCortex(c0=6, c1=8, k_ticks=2, seed=58).to(dev)
+        opt = torch.optim.AdamW(cortex.parameters(), lr=6e-3)
+        gen = torch.Generator(device=dev).manual_seed(58)
+
+        el, er, gt_p, gt_off, gt_db, gt_dm = generate_gpu_binocular_batch(32, dev, gen)
+        self.assertEqual(el.shape, (32, 24, 24, 3))
+        self.assertEqual(er.shape, (32, 24, 24, 3))
+        self.assertEqual(gt_off.shape, (32, len(VISION_CLASSES), 2))
+
+        losses = []
+        for _ in range(15):
+            out = cortex(el, er)
+            l_det = torch.nn.functional.binary_cross_entropy_with_logits(out["logits"], gt_p)
+            mask = gt_p.unsqueeze(-1)
+            l_bear = (torch.nn.functional.smooth_l1_loss(out["bearing_xy"], gt_off, reduction="none") * mask).sum() / mask.sum().clamp_min(1.0)
+            loss = l_det + l_bear
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+            losses.append(float(loss.item()))
+        self.assertLess(losses[-1], losses[0])
+
+        # decode_pixel_percepts produces room-clamped objects strictly from visual output
+        with torch.no_grad():
+            o1 = cortex(el[:1], er[:1])
+            objs, _ = cortex.decode_pixel_percepts(o1, (5.0, 5.0), prob_thresh=0.0)
+            self.assertGreaterEqual(len(objs), 1)
+            for ob in objs:
+                self.assertTrue(0 <= ob["pos"][0] <= 15)
+                self.assertTrue(0 <= ob["pos"][1] <= 11)
+
+    def test_p5a_09_visual_cortex_w8a8_int8_lossless_parity(self) -> None:
+        cortex = BinocularS2VisualCortex(c0=6, c1=8, k_ticks=2, seed=59)
+        gen = torch.Generator().manual_seed(59)
+        el, er, gt_p, _, _, _ = generate_gpu_binocular_batch(32, torch.device("cpu"), gen)
+        rep = quantize_visual_cortex_w8a8(cortex, el, er, gt_p)
+        self.assertGreaterEqual(rep["compression_ratio"], 3.5)
+        self.assertGreater(rep["cosine_sim"], 0.99)
+        self.assertLess(abs(rep["acc_drop_pp"]), 1.0)
+
+    def test_p5a_10_observatory_pixel_only_toggle_roundtrip(self) -> None:
+        import json
+        import threading
+        import urllib.request
+        from holofield.observatory import create_web_server
+
+        self.assertIn("btnPixels", _WEB_HTML)
+        self.assertIn("PIXEL-ONLY", _WEB_HTML)
+        srv = create_web_server(host="127.0.0.1", port=0, seed=510, auto_step=False)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/api/control?cmd=pixel_only", method="POST")
+            with urllib.request.urlopen(req, timeout=5) as r:
+                self.assertEqual(r.status, 200)
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=5) as r:
+                st = json.loads(r.read().decode("utf-8"))
+            self.assertTrue(st["learning"]["pixel_only"])
+        finally:
+            srv.stop_event.set()
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

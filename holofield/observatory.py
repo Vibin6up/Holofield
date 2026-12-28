@@ -356,6 +356,7 @@ _WEB_HTML = """<!doctype html>
       <button onclick="act('pragmatic')" id="btnPragmatic">Pragmatic</button>
       <button onclick="act('layout')" id="btnLayout">4-Room</button>
       <button onclick="act('advisor')" id="btnAdvisor">Advisor</button>
+      <button onclick="act('pixel_only')" id="btnPixels">Pixels</button>
       <button onclick="toggleAllEyes()" id="btnEyes">Eyes</button>
       <button onclick="act('save')">Save</button>
       <button onclick="act('reset')">Reset D0</button>
@@ -976,6 +977,8 @@ async function poll() {
       if (autoScroll) logEl.scrollTop = logEl.scrollHeight;
     }
     document.getElementById('btnPragmatic').classList.toggle('active', Boolean(lrn.pragmatic_only));
+    const btnPx = document.getElementById('btnPixels');
+    if (btnPx) { btnPx.classList.toggle('active', Boolean(lrn.pixel_only)); btnPx.textContent = lrn.pixel_only ? 'Pixels ONLY' : 'Pixels'; }
     const btnLay = document.getElementById('btnLayout');
     if (btnLay) { btnLay.textContent = (lrn.layout === '4room') ? '2-Room' : '4-Room'; btnLay.classList.toggle('active', lrn.layout === '4room'); }
     const llm = lrn.llm || {};
@@ -1002,7 +1005,7 @@ async function poll() {
       ? `<details class="lex-box" id="seedDetails" ${seedOpen ? 'open' : ''}><summary><span>Base Seed Words (${baseList.length})</span><span style="color:#94a3b8">tap to toggle</span></summary><div class="lex-chips">${baseList.map(w => `<span class="lex-chip">${escapeHtml(w)}</span>`).join('')}</div></details>`
       : '';
     const lexSection = `<details class="lex-box" id="lexDetails" ${lexOpen ? 'open' : ''}><summary><span>Lexicon (${taughtList.length} taught · ${certList.length} certified)</span><span style="color:#94a3b8">A↔B align</span></summary><div style="margin-top:4px;">${taughtHtml}</div><div style="margin-top:6px;font-size:10px;color:#c4b5fd;font-weight:700;">Certified Holon Memories (Recall-Before-Wake)</div>${certHtml}${baseHtml}</details>`;
-    document.getElementById('stats').innerHTML = `<div class="stat-item"><strong>Phase 5A State</strong> · Map: ${escapeHtml((lrn.layout || '2room').toUpperCase())} · Core: ${escapeHtml((lrn.integrator || 'BAOAB').toUpperCase())}+WK · Rule: ${escapeHtml(lrn.lever_rule || 'MATCH_COLOR')} · Rev: ${lrn.rule_revisions || 0} · Switches: ${lrn.switches_activated || 0}<br/><span style="color:#94a3b8;font-size:11px;">Hemi A: ${escapeHtml(lrn.dominant_a || 'LOGIC')} (${(lrn.alpha_logic_a ?? 0.65).toFixed(2)}) · B: ${escapeHtml(lrn.dominant_b || 'LOGIC')} (${(lrn.alpha_logic_b ?? 0.65).toFixed(2)}) · Coh: ${(lrn.callosal_coh_a ?? 0.7).toFixed(2)}/${(lrn.callosal_coh_b ?? 0.7).toFixed(2)} · Creative Wins: ${lrn.creative_breakthroughs || 0}<br/>Glial Tension: A=${(lrn.glial_tension_a ?? 0).toFixed(3)} B=${(lrn.glial_tension_b ?? 0).toFixed(3)} · OOD: ${(lrn.glial_ood_a ?? 0).toFixed(3)}/${(lrn.glial_ood_b ?? 0).toFixed(3)}<br/>Vision S² Disp: A=${(lrn.vision_disparity_a ?? 0).toFixed(3)} B=${(lrn.vision_disparity_b ?? 0).toFixed(3)} · VisAcc: ${Math.round((lrn.vision_acc_a ?? 0)*100)}%/${Math.round((lrn.vision_acc_b ?? 0)*100)}%<br/>${p4bLine}<br/>${llmLine}<br/>Taught: ${lrn.custom_words_taught || 0} · Spoken: ${lrn.custom_words_spoken || 0} · Mode: ${lrn.pragmatic_only ? 'PRAGMATIC' : 'GROUNDED'} (R=${lrn.pragmatic_rewards || 0})<br/>Trust(Human): A=${(lrn.human_trust_a ?? 0.8).toFixed(2)} B=${(lrn.human_trust_b ?? 0.8).toFixed(2)} · Lies: ${lrn.contradictions_caught || 0} · Grad: ${lrn.neurogenesis_graduated || 0} · Sleeps: ${lrn.sleep_cycles || 0}<br/>EvidenceLedger SHA-256: ${lrn.ledger_ok === false ? 'ERROR' : 'OK'} (A=${lrn.ledger_a || 0}, B=${lrn.ledger_b || 0}) · CB-Err ${(lrn.cb_err || 0).toFixed(3)} · RSS ${(lrn.rss_mib ?? 0).toFixed(0)} MiB</span></div>` + [frame.brain_a, frame.brain_b].map(b => {
+    document.getElementById('stats').innerHTML = `<div class="stat-item"><strong>Phase 5A State</strong> · Map: ${escapeHtml((lrn.layout || '2room').toUpperCase())} · Core: ${escapeHtml((lrn.integrator || 'BAOAB').toUpperCase())}+WK · Vision: ${lrn.pixel_only ? 'PIXEL-ONLY' : 'HYBRID'} · Rule: ${escapeHtml(lrn.lever_rule || 'MATCH_COLOR')} · Rev: ${lrn.rule_revisions || 0} · Switches: ${lrn.switches_activated || 0}<br/><span style="color:#94a3b8;font-size:11px;">Hemi A: ${escapeHtml(lrn.dominant_a || 'LOGIC')} (${(lrn.alpha_logic_a ?? 0.65).toFixed(2)}) · B: ${escapeHtml(lrn.dominant_b || 'LOGIC')} (${(lrn.alpha_logic_b ?? 0.65).toFixed(2)}) · Coh: ${(lrn.callosal_coh_a ?? 0.7).toFixed(2)}/${(lrn.callosal_coh_b ?? 0.7).toFixed(2)} · Creative Wins: ${lrn.creative_breakthroughs || 0}<br/>Glial Tension: A=${(lrn.glial_tension_a ?? 0).toFixed(3)} B=${(lrn.glial_tension_b ?? 0).toFixed(3)} · OOD: ${(lrn.glial_ood_a ?? 0).toFixed(3)}/${(lrn.glial_ood_b ?? 0).toFixed(3)}<br/>Vision S² Disp: A=${(lrn.vision_disparity_a ?? 0).toFixed(3)} B=${(lrn.vision_disparity_b ?? 0).toFixed(3)} · VisAcc: ${Math.round((lrn.vision_acc_a ?? 0)*100)}%/${Math.round((lrn.vision_acc_b ?? 0)*100)}%<br/>${p4bLine}<br/>${llmLine}<br/>Taught: ${lrn.custom_words_taught || 0} · Spoken: ${lrn.custom_words_spoken || 0} · Mode: ${lrn.pragmatic_only ? 'PRAGMATIC' : 'GROUNDED'} (R=${lrn.pragmatic_rewards || 0})<br/>Trust(Human): A=${(lrn.human_trust_a ?? 0.8).toFixed(2)} B=${(lrn.human_trust_b ?? 0.8).toFixed(2)} · Lies: ${lrn.contradictions_caught || 0} · Grad: ${lrn.neurogenesis_graduated || 0} · Sleeps: ${lrn.sleep_cycles || 0}<br/>EvidenceLedger SHA-256: ${lrn.ledger_ok === false ? 'ERROR' : 'OK'} (A=${lrn.ledger_a || 0}, B=${lrn.ledger_b || 0}) · CB-Err ${(lrn.cb_err || 0).toFixed(3)} · RSS ${(lrn.rss_mib ?? 0).toFixed(0)} MiB</span></div>` + [frame.brain_a, frame.brain_b].map(b => {
       const hs = Object.entries(b.holons).map(([k,v]) => `${k}: ${v.channels}ch/${v.spawns}sp`).join(' · ');
       const meanM = (b.ganglia.reduce((acc, g) => acc + g.myelin, 0) / b.ganglia.length).toFixed(3);
       return `<div class="stat-item"><strong>${escapeHtml(b.name)}</strong> (${b.sleep_mode}) · rel=${b.partner_reliability} · mean myelin=${meanM}<br/><span style="color:#94a3b8;font-size:11px;">${escapeHtml(hs)}</span></div>`;
@@ -1036,6 +1039,7 @@ def create_web_server(
     pragmatic_only: bool = False,
     layout: str | None = None,
     llm_config: object | None = None,
+    pixel_only: bool = False,
 ):
     """Create a zero-dependency web Observatory HTTP server with private-LAN guard."""
     world = DualMarmosetWorld(
@@ -1045,6 +1049,7 @@ def create_web_server(
         pragmatic_only=pragmatic_only,
         layout=layout,  # type: ignore[arg-type]
         llm_config=llm_config,  # type: ignore[arg-type]
+        pixel_only=pixel_only,
     )
     bus = TelemetryBus(jsonl_path=jsonl_path)
     state_flag = {"paused": False, "interval": float(step_interval)}
@@ -1168,6 +1173,9 @@ def create_web_server(
                 bus.publish(world.step())
             elif "cmd=advisor" in self.path:
                 world.llm_bridge.set_enabled(not world.llm_bridge.cfg.enabled)
+                bus.publish(world.step())
+            elif "cmd=pixel_only" in self.path:
+                world.pixel_only = not world.pixel_only
                 bus.publish(world.step())
             elif "cmd=save" in self.path:
                 world.save_checkpoint()
@@ -1389,6 +1397,7 @@ def main(argv: List[str] | None = None) -> None:
     parser.add_argument("--checkpoint-dir", type=str, default="", help="Optional 0o600 NVMe checkpoint & EvidenceLedger dir")
     parser.add_argument("--rule-flips", action="store_true", help="Enable periodic MATCH_COLOR <-> INVERT_COLOR rule reversals")
     parser.add_argument("--pragmatic-only", action="store_true", help="Pure pragmatic language rewards (zero perceptual-target grading)")
+    parser.add_argument("--pixel-only", action="store_true", help="Drive perception strictly from binocular 24x24 RGB eyes (zero symbolic coordinates)")
     parser.add_argument("--world", type=str, choices=("2room", "4room"), default="", help="Optional room layout override (2room or 4room)")
     parser.add_argument("--llm-mock", action="store_true", help="Enable offline deterministic mock Qwen advisor")
     parser.add_argument("--llm-url", type=str, default="", help="Optional OpenAI-compatible local LLM base URL (e.g. http://127.0.0.1:11434/v1)")
@@ -1425,6 +1434,7 @@ def main(argv: List[str] | None = None) -> None:
             pragmatic_only=args.pragmatic_only,
             layout=(args.world or None),
             llm_config=llm_cfg,
+            pixel_only=args.pixel_only,
         )
         display_ip = detect_lan_ip() if bind_host == "0.0.0.0" else bind_host
         print(f"Holofield Observatory live at http://{display_ip}:{args.port}/ (private LAN/loopback only, Ctrl+C to stop)")

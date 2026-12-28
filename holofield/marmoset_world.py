@@ -103,7 +103,9 @@ class DualMarmosetWorld:
         layout: WorldLayout | None = None,
         llm_config: LLMBridgeConfig | None = None,
         brain_layer: int = 3,
+        pixel_only: bool = False,
     ) -> None:
+        self.pixel_only: bool = bool(pixel_only)
         self._explicit_layout: WorldLayout | None = layout
         self.layout: WorldLayout = layout if layout in ("2room", "4room") else "2room"
         if self.layout == "4room":
@@ -873,16 +875,63 @@ class DualMarmosetWorld:
         if not b_speaks and not any(d["speaker_agent"] is self.agent_b for d in due):
             self.agent_b.apply_delayed_vocal_feedback(0.0, grounded_hit=False, advance_trace=True)
 
-        # 2. Local occluded perception + online cerebellar forward model update
-        vis_a = self._visible_objects_for(self.brain_a)
-        vis_b = self._visible_objects_for(self.brain_b)
-        p_dist = math.hypot(self.brain_a.position[0] - self.brain_b.position[0], self.brain_a.position[1] - self.brain_b.position[1])
-        can_see_partner = (not door.locked) or p_dist <= 2.6
+        # 2. Binocular S^2 Kadanoff visual cortex pass (raw 24x24 RGB eyes!)
+        vis_res_a: Dict[str, object] = {"disparity": 0.0, "v1_l_sal": 0.25, "v1_r_sal": 0.25, "ventral_sal": 0.25, "dorsal_sal": 0.60, "vis_acc": 0.0, "pixel_vis_objs": [], "pixel_partner_pos": None}
+        vis_res_b: Dict[str, object] = {"disparity": 0.0, "v1_l_sal": 0.25, "v1_r_sal": 0.25, "ventral_sal": 0.25, "dorsal_sal": 0.60, "vis_acc": 0.0, "pixel_vis_objs": [], "pixel_partner_pos": None}
+        door_is_blue_f = 1.0 if door.color == "blue" else 0.0
+        if self.brain_a.vision is not None:
+            if self.pixel_only:
+                el_a, er_a, _ = render_binocular_eye_views(
+                    self.brain_a.position, self, partner_pos=self.brain_b.position, partner_is_a=False
+                )
+                vis_res_a = self.brain_a.observe_binocular_eyes(
+                    el_a, er_a, gt_present=None, learn_readout=False, width=float(self.width), height=float(self.height)
+                )
+            else:
+                el_a, er_a, gt_a, off_a = render_binocular_eye_views(
+                    self.brain_a.position, self, partner_pos=self.brain_b.position, partner_is_a=False, return_offsets=True
+                )
+                vis_res_a = self.brain_a.observe_binocular_eyes(
+                    el_a, er_a, gt_present=gt_a, learn_readout=True, gt_offsets=off_a,
+                    door_is_blue=(door_is_blue_f if gt_a.get("door", 0.0) > 0.5 else None),
+                    width=float(self.width), height=float(self.height),
+                )
+        if self.brain_b.vision is not None:
+            if self.pixel_only:
+                el_b, er_b, _ = render_binocular_eye_views(
+                    self.brain_b.position, self, partner_pos=self.brain_a.position, partner_is_a=True
+                )
+                vis_res_b = self.brain_b.observe_binocular_eyes(
+                    el_b, er_b, gt_present=None, learn_readout=False, width=float(self.width), height=float(self.height)
+                )
+            else:
+                el_b, er_b, gt_b, off_b = render_binocular_eye_views(
+                    self.brain_b.position, self, partner_pos=self.brain_a.position, partner_is_a=True, return_offsets=True
+                )
+                vis_res_b = self.brain_b.observe_binocular_eyes(
+                    el_b, er_b, gt_present=gt_b, learn_readout=True, gt_offsets=off_b,
+                    door_is_blue=(door_is_blue_f if gt_b.get("door", 0.0) > 0.5 else None),
+                    width=float(self.width), height=float(self.height),
+                )
+
+        # In pixel_only mode, ZERO calls to _visible_objects_for(): agents perceive pixels only!
+        if self.pixel_only and self.brain_a.vision is not None:
+            vis_a = list(vis_res_a["pixel_vis_objs"])  # type: ignore[arg-type]
+            vis_b = list(vis_res_b["pixel_vis_objs"])  # type: ignore[arg-type]
+            partner_a = vis_res_a["pixel_partner_pos"]
+            partner_b = vis_res_b["pixel_partner_pos"]
+        else:
+            vis_a = self._visible_objects_for(self.brain_a)
+            vis_b = self._visible_objects_for(self.brain_b)
+            p_dist = math.hypot(self.brain_a.position[0] - self.brain_b.position[0], self.brain_a.position[1] - self.brain_b.position[1])
+            can_see_partner = (not door.locked) or p_dist <= 2.6
+            partner_a = tuple(self.brain_b.position) if can_see_partner else None
+            partner_b = tuple(self.brain_a.position) if can_see_partner else None
         ctx_a, _, targets_a = self.agent_a.update_perception(
-            vis_a, tuple(self.brain_b.position) if can_see_partner else None, self.width, self.height, stage=self.stage
+            vis_a, partner_a, self.width, self.height, stage=self.stage  # type: ignore[arg-type]
         )
         ctx_b, _, targets_b = self.agent_b.update_perception(
-            vis_b, tuple(self.brain_a.position) if can_see_partner else None, self.width, self.height, stage=self.stage
+            vis_b, partner_b, self.width, self.height, stage=self.stage  # type: ignore[arg-type]
         )
 
         # 3. Antiphase unscripted speaking (A speaks on odd ticks, B speaks on even ticks)
@@ -1181,27 +1230,13 @@ class DualMarmosetWorld:
         if promo:
             event = promo
 
-        # Binocular S^2 Kadanoff visual cortex pass (real occluded 24x24 RGB eyes!)
-        vis_res_a = {"disparity": 0.0, "v1_l_sal": 0.25, "v1_r_sal": 0.25, "ventral_sal": 0.65 if vis_a else 0.25, "dorsal_sal": 0.60, "vis_acc": 0.0}
-        vis_res_b = {"disparity": 0.0, "v1_l_sal": 0.25, "v1_r_sal": 0.25, "ventral_sal": 0.65 if vis_b else 0.25, "dorsal_sal": 0.60, "vis_acc": 0.0}
-        if self.brain_a.vision is not None:
-            el_a, er_a, gt_a = render_binocular_eye_views(
-                self.brain_a.position, self, partner_pos=self.brain_b.position, partner_is_a=False
-            )
-            vis_res_a = self.brain_a.observe_binocular_eyes(el_a, er_a, gt_present=gt_a, learn_readout=True)
-        if self.brain_b.vision is not None:
-            el_b, er_b, gt_b = render_binocular_eye_views(
-                self.brain_b.position, self, partner_pos=self.brain_a.position, partner_is_a=True
-            )
-            vis_res_b = self.brain_b.observe_binocular_eyes(el_b, er_b, gt_present=gt_b, learn_readout=True)
-
         # Step PyTorch brain dynamics
         sal_a = {
             "sensory_colliculus": 0.45 + 0.45 * float(ctx_a[0].item()),
-            "visual_v1_left": vis_res_a["v1_l_sal"],
-            "visual_v1_right": vis_res_a["v1_r_sal"],
-            "ventral_what": max(0.65 if vis_a else 0.25, vis_res_a["ventral_sal"]),
-            "dorsal_where": max(0.60, vis_res_a["dorsal_sal"]),
+            "visual_v1_left": float(vis_res_a["v1_l_sal"]),  # type: ignore[arg-type]
+            "visual_v1_right": float(vis_res_a["v1_r_sal"]),  # type: ignore[arg-type]
+            "ventral_what": max(0.65 if vis_a else 0.25, float(vis_res_a["ventral_sal"])),  # type: ignore[arg-type]
+            "dorsal_where": max(0.60, float(vis_res_a["dorsal_sal"])),  # type: ignore[arg-type]
             "trn_thalamic_gate": 0.65,
             "vocal_text_production": 0.90 if text_a else 0.20,
             "auditory_text_comprehension": 0.85 if text_b else 0.20,
@@ -1210,10 +1245,10 @@ class DualMarmosetWorld:
         }
         sal_b = {
             "sensory_colliculus": 0.45 + 0.45 * float(ctx_b[0].item()),
-            "visual_v1_left": vis_res_b["v1_l_sal"],
-            "visual_v1_right": vis_res_b["v1_r_sal"],
-            "ventral_what": max(0.65 if vis_b else 0.25, vis_res_b["ventral_sal"]),
-            "dorsal_where": max(0.60, vis_res_b["dorsal_sal"]),
+            "visual_v1_left": float(vis_res_b["v1_l_sal"]),  # type: ignore[arg-type]
+            "visual_v1_right": float(vis_res_b["v1_r_sal"]),  # type: ignore[arg-type]
+            "ventral_what": max(0.65 if vis_b else 0.25, float(vis_res_b["ventral_sal"])),  # type: ignore[arg-type]
+            "dorsal_where": max(0.60, float(vis_res_b["dorsal_sal"])),  # type: ignore[arg-type]
             "trn_thalamic_gate": 0.65,
             "vocal_text_production": 0.90 if text_b else 0.20,
             "auditory_text_comprehension": 0.85 if text_a else 0.20,
@@ -1298,6 +1333,7 @@ class DualMarmosetWorld:
                 "vision_disparity_b": round(self.brain_b.last_visual_disparity, 3),
                 "vision_acc_a": round(self.brain_a.last_visual_acc, 3),
                 "vision_acc_b": round(self.brain_b.last_visual_acc, 3),
+                "pixel_only": self.pixel_only,
                 "rss_mib": round(_process_rss_mib(), 1),
                 "llm": self.llm_bridge.snapshot(),
                 "lexicon": self._lexicon_telemetry(),

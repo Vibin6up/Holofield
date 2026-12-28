@@ -305,7 +305,7 @@ def _restore_brain(brain: MarmosetBrain, data: Dict[str, object]) -> None:
         sd = brain.vision.state_dict()
         with torch.no_grad():
             for vk, vd in vis_data.items():
-                if vk in sd:
+                if vk in sd and vk not in ("grid_x", "grid_y"):
                     vt = _tensor_from_json(vd)
                     if vt.shape == sd[vk].shape:
                         sd[vk].copy_(vt)

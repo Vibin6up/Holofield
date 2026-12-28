@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import base64
 import math
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -114,7 +114,7 @@ def _render_single_eye(
     partner_is_a: bool = False,
     size: int = 24,
     view_radius: float = 4.8,
-) -> Tuple[Tensor, Dict[str, float]]:
+) -> Tuple[Tensor, Dict[str, float], Dict[str, Tuple[float, float]]]:
     """Render one occluded egocentric (size, size, 3) RGB view centered on eye_xy."""
     ex, ey = float(eye_xy[0]), float(eye_xy[1])
     width = float(getattr(world, "width", 16.0))
@@ -170,6 +170,7 @@ def _render_single_eye(
     img[occluded] = torch.tensor([0.025, 0.035, 0.06], dtype=torch.float32)
 
     present: Dict[str, float] = {cls: 0.0 for cls in VISION_CLASSES}
+    offsets: Dict[str, Tuple[float, float]] = {}
 
     def _is_point_occluded(ox: float, oy: float) -> bool:
         if door_locked and ((oy - wall_y) * (ey - wall_y) < 0.0):
@@ -177,6 +178,12 @@ def _render_single_eye(
         if wall_x_f is not None and gates_locked and ((ox - wall_x_f) * (ex - wall_x_f) < 0.0):
             return True
         return False
+
+    def _set_off(cls_name: str, ox: float, oy: float) -> None:
+        dx = max(-1.0, min(1.0, (ox - ex) / max(1e-6, view_radius)))
+        dy = max(-1.0, min(1.0, (oy - ey) / max(1e-6, view_radius)))
+        if cls_name not in offsets or (dx * dx + dy * dy) < (offsets[cls_name][0] ** 2 + offsets[cls_name][1] ** 2):
+            offsets[cls_name] = (dx, dy)
 
     # Draw visible room objects
     for o in objects:
@@ -195,16 +202,23 @@ def _render_single_eye(
             img[mask] = rgb
             if kind == "food":
                 present["food"] = 1.0
+                _set_off("food", ox, oy)
             elif kind == "drink":
                 present["drink"] = 1.0
+                _set_off("drink", ox, oy)
             elif kind == "key":
-                present["red_key" if color == "red" else "blue_key"] = 1.0
+                kc = "red_key" if color == "red" else "blue_key"
+                present[kc] = 1.0
+                _set_off(kc, ox, oy)
             elif kind == "door":
                 present["door"] = 1.0
+                _set_off("door", ox, oy)
             elif kind == "switch":
                 present["switch"] = 1.0
+                _set_off("switch", ox, oy)
             elif kind == "danger":
                 present["danger"] = 1.0
+                _set_off("danger", ox, oy)
 
     # Draw partner if visible & unoccluded
     if partner_pos is not None:
@@ -215,11 +229,12 @@ def _render_single_eye(
                 p_rgb = [0.20, 0.83, 0.60] if partner_is_a else [0.91, 0.47, 0.98]
                 img[pmask] = torch.tensor(p_rgb, dtype=torch.float32)
                 present["partner"] = 1.0
+                _set_off("partner", px, py)
 
     # Tiny center fovea crosshair pixel showing self center
     mid = size // 2
     img[mid, mid] = torch.tensor([0.92, 0.95, 0.98], dtype=torch.float32)
-    return img, present
+    return img, present, offsets
 
 
 def render_binocular_eye_views(
@@ -231,10 +246,11 @@ def render_binocular_eye_views(
     size: int = 24,
     view_radius: float = 4.8,
     stereo_baseline: float = 0.25,
-) -> Tuple[Tensor, Tensor, Dict[str, float]]:
+    return_offsets: bool = False,
+):
     """Render binocular stereo Left & Right 24x24 RGB eyes with true wall occlusion."""
     half_b = 0.5 * float(stereo_baseline)
-    eye_l, p_l = _render_single_eye(
+    eye_l, p_l, off_l = _render_single_eye(
         (float(pos[0]) - half_b, float(pos[1])),
         world,
         partner_pos=partner_pos,
@@ -242,7 +258,7 @@ def render_binocular_eye_views(
         size=size,
         view_radius=view_radius,
     )
-    eye_r, p_r = _render_single_eye(
+    eye_r, p_r, off_r = _render_single_eye(
         (float(pos[0]) + half_b, float(pos[1])),
         world,
         partner_pos=partner_pos,
@@ -251,7 +267,17 @@ def render_binocular_eye_views(
         view_radius=view_radius,
     )
     present = {cls: (1.0 if (p_l[cls] > 0.5 or p_r[cls] > 0.5) else 0.0) for cls in VISION_CLASSES}
-    return eye_l, eye_r, present
+    if not return_offsets:
+        return eye_l, eye_r, present
+    offsets: Dict[str, Tuple[float, float]] = {}
+    for cls in VISION_CLASSES:
+        if cls in off_l and cls in off_r:
+            offsets[cls] = (0.5 * (off_l[cls][0] + off_r[cls][0]), 0.5 * (off_l[cls][1] + off_r[cls][1]))
+        elif cls in off_l:
+            offsets[cls] = off_l[cls]
+        elif cls in off_r:
+            offsets[cls] = off_r[cls]
+    return eye_l, eye_r, present, offsets
 
 
 class KadanoffS2Stage(nn.Module):
@@ -354,11 +380,21 @@ class BinocularS2VisualCortex(nn.Module):
         # Stage 1: Kadanoff 2x2 block-spin pooling: 8x8 -> 4x4 (4 * c0 * 3 dims)
         self.l_stage1 = KadanoffS2Stage(d_in=4 * c0 * 3, n_channels=c1, k_ticks=k_ticks, seed=seed + 17)
         self.r_stage1 = KadanoffS2Stage(d_in=4 * c0 * 3, n_channels=c1, k_ticks=k_ticks, seed=seed + 118)
-        # Unburied linear readout directly off pooled binocular spins + stereo cross-product
+        # Unburied linear readouts directly off pooled binocular spins + stereo cross-product
         self.readout = nn.Linear(c1 * 6, len(VISION_CLASSES), bias=True)
+        self.bearing_head = nn.Linear(c1 * 6, len(VISION_CLASSES) * 2, bias=True)
+        self.door_color_head = nn.Linear(c1 * 6, 1, bias=True)
+        g_lin = torch.linspace(-1.0, 1.0, 4, dtype=torch.float32)
+        gy, gx = torch.meshgrid(g_lin, g_lin, indexing="ij")
+        self.register_buffer("grid_x", gx.contiguous().view(1, 4, 4, 1))
+        self.register_buffer("grid_y", gy.contiguous().view(1, 4, 4, 1))
         with torch.no_grad():
             self.readout.weight.zero_()
             self.readout.bias.fill_(-0.5)
+            self.bearing_head.weight.zero_()
+            self.bearing_head.bias.zero_()
+            self.door_color_head.weight.zero_()
+            self.door_color_head.bias.zero_()
 
     @property
     def core_bytes(self) -> int:
@@ -398,6 +434,14 @@ class BinocularS2VisualCortex(nn.Module):
         feat = torch.cat([ventral_feat, dorsal_feat], dim=-1)
         logits = self.readout(feat)
 
+        # Retinotopic spatial moments over settled 4x4 S^2 grid for (dx, dy) bearing
+        s_mean = (0.5 * (s1_l + s1_r)).reshape(eye_left.shape[0], 4, 4, -1)
+        mx = (s_mean * self.grid_x).mean(dim=(1, 2))
+        my = (s_mean * self.grid_y).mean(dim=(1, 2))
+        dorsal_xy_feat = torch.cat([mx, my], dim=-1)  # (B, C1*6)
+        bearing_xy = torch.tanh(self.bearing_head(dorsal_xy_feat)).view(eye_left.shape[0], len(VISION_CLASSES), 2)
+        door_color_logit = self.door_color_head(feat).squeeze(-1)
+
         return {
             "s1_l": s1_l,
             "s1_r": s1_r,
@@ -405,14 +449,25 @@ class BinocularS2VisualCortex(nn.Module):
             "disparity": disparity_mag,
             "ventral_feat": ventral_feat,
             "dorsal_feat": dorsal_feat,
+            "dorsal_xy_feat": dorsal_xy_feat,
             "feat": feat,
             "logits": logits,
+            "bearing_xy": bearing_xy,
+            "door_color_logit": door_color_logit,
             "glial_l": 0.5 * (tl0 + tl1),
             "glial_r": 0.5 * (tr0 + tr1),
         }
 
-    def online_visual_update(self, feat: Tensor, target_vec: Tensor, lr: float = 0.08) -> None:
-        """Zero-BPTT online delta-rule update on unburied readout (strictly no_grad)."""
+    def online_visual_update(
+        self,
+        feat: Tensor,
+        target_vec: Tensor,
+        lr: float = 0.08,
+        dorsal_xy_feat: Optional[Tensor] = None,
+        gt_offsets: Optional[Dict[str, Tuple[float, float]]] = None,
+        door_is_blue: Optional[float] = None,
+    ) -> None:
+        """Zero-BPTT online delta-rule update on unburied readouts (strictly no_grad)."""
         with torch.no_grad():
             f = feat.detach().reshape(-1)
             t = target_vec.detach().reshape(-1).to(dtype=f.dtype, device=f.device)
@@ -423,11 +478,207 @@ class BinocularS2VisualCortex(nn.Module):
             self.readout.weight.clamp_(-3.0, 3.0)
             self.readout.bias.clamp_(-3.0, 3.0)
 
+            if dorsal_xy_feat is not None and gt_offsets:
+                df = dorsal_xy_feat.detach().reshape(-1).to(dtype=f.dtype, device=f.device)
+                pred_b = torch.tanh(self.bearing_head(df)).view(len(VISION_CLASSES), 2)
+                for ci, cname in enumerate(VISION_CLASSES):
+                    if cname in gt_offsets:
+                        tx, ty = gt_offsets[cname]
+                        ex = float(tx) - float(pred_b[ci, 0].item())
+                        ey = float(ty) - float(pred_b[ci, 1].item())
+                        self.bearing_head.weight[2 * ci].add_(lr * 0.6 * ex * df)
+                        self.bearing_head.weight[2 * ci + 1].add_(lr * 0.6 * ey * df)
+                        self.bearing_head.bias[2 * ci].add_(lr * 0.25 * ex)
+                        self.bearing_head.bias[2 * ci + 1].add_(lr * 0.25 * ey)
+                self.bearing_head.weight.clamp_(-3.0, 3.0)
+                self.bearing_head.bias.clamp_(-3.0, 3.0)
+
+            if door_is_blue is not None:
+                p_blue = float(torch.sigmoid(self.door_color_head(f)).item())
+                e_dc = float(door_is_blue) - p_blue
+                self.door_color_head.weight.add_(lr * 0.6 * e_dc * f.unsqueeze(0))
+                self.door_color_head.bias.add_(lr * 0.25 * e_dc)
+                self.door_color_head.weight.clamp_(-3.0, 3.0)
+                self.door_color_head.bias.clamp_(-3.0, 3.0)
+
+    def decode_pixel_percepts(
+        self,
+        out: Dict[str, object],
+        self_pos: Sequence[float],
+        *,
+        view_radius: float = 4.8,
+        prob_thresh: float = 0.50,
+        width: float = 16.0,
+        height: float = 12.0,
+    ) -> Tuple[List[Dict[str, object]], Optional[Tuple[float, float]]]:
+        """Reconstruct perceived objects & partner position 100% from S^2 pixel outputs."""
+        probs = torch.sigmoid(out["logits"].reshape(-1))  # type: ignore[union-attr]
+        bxy = out["bearing_xy"].reshape(len(VISION_CLASSES), 2)  # type: ignore[union-attr]
+        p_door_blue = float(torch.sigmoid(out["door_color_logit"].reshape(-1)[0]).item())  # type: ignore[union-attr]
+        sx, sy = float(self_pos[0]), float(self_pos[1])
+        objs: List[Dict[str, object]] = []
+        partner_pos: Optional[Tuple[float, float]] = None
+
+        for ci, cname in enumerate(VISION_CLASSES):
+            if float(probs[ci].item()) < prob_thresh:
+                continue
+            px = max(0.35, min(width - 0.35, sx + float(bxy[ci, 0].item()) * view_radius))
+            py = max(0.35, min(height - 0.35, sy + float(bxy[ci, 1].item()) * view_radius))
+            gx, gy = int(px), int(py)
+            if cname == "partner":
+                partner_pos = (px, py)
+            elif cname == "food":
+                objs.append({"name": "food", "kind": "food", "color": "red", "pos": [gx, gy], "locked": False})
+            elif cname == "drink":
+                objs.append({"name": "drink", "kind": "drink", "color": "blue", "pos": [gx, gy], "locked": False})
+            elif cname == "red_key":
+                objs.append({"name": "red_key", "kind": "key", "color": "red", "pos": [gx, gy], "locked": False})
+            elif cname == "blue_key":
+                objs.append({"name": "blue_key", "kind": "key", "color": "blue", "pos": [gx, gy], "locked": False})
+            elif cname == "door":
+                dcol = "blue" if p_door_blue >= 0.5 else "red"
+                objs.append({"name": "door", "kind": "door", "color": dcol, "pos": [gx, gy], "locked": True})
+            elif cname == "switch":
+                objs.append({"name": "switch", "kind": "switch", "color": "amber", "pos": [gx, gy], "locked": True})
+            elif cname == "danger":
+                objs.append({"name": "danger", "kind": "danger", "color": "red", "pos": [gx, gy], "locked": False})
+        return objs, partner_pos
+
+
+def generate_gpu_binocular_batch(
+    batch_size: int,
+    device: torch.device,
+    generator: torch.Generator,
+    *,
+    size: int = 24,
+    view_radius: float = 4.8,
+    stereo_baseline: float = 0.25,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Synthesize B randomized occluded 24x24 stereo RGB scenes directly in VRAM."""
+    B = int(batch_size)
+    dev = device
+    lin = torch.linspace(-view_radius, view_radius, size, device=dev, dtype=torch.float32)
+    gy, gx = torch.meshgrid(lin, lin, indexing="ij")
+    gx = gx.view(1, size, size)
+    gy = gy.view(1, size, size)
+
+    # Randomized occlusion wall distance (horizontal or vertical locked barrier per scene)
+    half_b = 0.5 * float(stereo_baseline)
+    eye_l = torch.zeros((B, size, size, 3), device=dev, dtype=torch.float32)
+    eye_r = torch.zeros((B, size, size, 3), device=dev, dtype=torch.float32)
+    eye_l[..., 0], eye_l[..., 1], eye_l[..., 2] = 0.05, 0.08, 0.14
+    eye_r[..., 0], eye_r[..., 1], eye_r[..., 2] = 0.05, 0.08, 0.14
+
+    gt_present = torch.zeros((B, len(VISION_CLASSES)), device=dev, dtype=torch.float32)
+    gt_offsets = torch.zeros((B, len(VISION_CLASSES), 2), device=dev, dtype=torch.float32)
+    gt_door_blue = (torch.rand((B,), generator=generator, device=dev) < 0.5).float()
+
+    # Draw occasional wall band
+    has_wall = torch.rand((B,), generator=generator, device=dev) < 0.70
+    wall_off = (torch.rand((B,), generator=generator, device=dev) * 2.0 - 1.0) * (view_radius * 0.65)
+    wall_band = has_wall.view(B, 1, 1) & ((gy - wall_off.view(B, 1, 1)).abs() < 0.28)
+    wall_rgb = torch.tensor([0.42, 0.50, 0.62], device=dev)
+    eye_l = torch.where(wall_band.unsqueeze(-1), wall_rgb, eye_l)
+    eye_r = torch.where(wall_band.unsqueeze(-1), wall_rgb, eye_r)
+
+    class_colors = torch.tensor(
+        [
+            [0.29, 0.87, 0.50],  # food
+            [0.22, 0.74, 0.97],  # drink
+            [0.97, 0.35, 0.35],  # red_key
+            [0.38, 0.65, 0.98],  # blue_key
+            [0.97, 0.35, 0.35],  # door (overridden per sample red/blue)
+            [0.98, 0.75, 0.14],  # switch
+            [0.99, 0.18, 0.18],  # danger
+            [0.91, 0.47, 0.98],  # partner
+        ],
+        device=dev,
+        dtype=torch.float32,
+    )
+    door_blue_rgb = torch.tensor([0.38, 0.65, 0.98], device=dev)
+    door_red_rgb = torch.tensor([0.97, 0.35, 0.35], device=dev)
+
+    for ci in range(len(VISION_CLASSES)):
+        vis = torch.rand((B,), generator=generator, device=dev) < 0.42
+        ox = (torch.rand((B,), generator=generator, device=dev) * 2.0 - 1.0) * (view_radius * 0.82)
+        oy = (torch.rand((B,), generator=generator, device=dev) * 2.0 - 1.0) * (view_radius * 0.82)
+        rad = 0.62 if ci in (4, 5) else 0.52
+        ml = vis.view(B, 1, 1) & (((gx - (ox + half_b).view(B, 1, 1)) ** 2 + (gy - oy.view(B, 1, 1)) ** 2) <= rad * rad)
+        mr = vis.view(B, 1, 1) & (((gx - (ox - half_b).view(B, 1, 1)) ** 2 + (gy - oy.view(B, 1, 1)) ** 2) <= rad * rad)
+        if ci == 4:
+            rgb = torch.where(gt_door_blue.view(B, 1, 1, 1) > 0.5, door_blue_rgb, door_red_rgb)
+            eye_l = torch.where(ml.unsqueeze(-1), rgb, eye_l)
+            eye_r = torch.where(mr.unsqueeze(-1), rgb, eye_r)
+        else:
+            rgb = class_colors[ci]
+            eye_l = torch.where(ml.unsqueeze(-1), rgb, eye_l)
+            eye_r = torch.where(mr.unsqueeze(-1), rgb, eye_r)
+        gt_present[:, ci] = (ml.any(dim=(1, 2)) | mr.any(dim=(1, 2))).float()
+        gt_offsets[:, ci, 0] = (ox / view_radius).clamp(-1.0, 1.0)
+        gt_offsets[:, ci, 1] = (oy / view_radius).clamp(-1.0, 1.0)
+
+    mid = size // 2
+    eye_l[:, mid, mid, :] = 0.94
+    eye_r[:, mid, mid, :] = 0.94
+    return eye_l, eye_r, gt_present, gt_offsets, gt_door_blue, gt_present[:, 4]
+
+
+def quantize_visual_cortex_w8a8(
+    cortex: BinocularS2VisualCortex,
+    eye_left: Tensor,
+    eye_right: Tensor,
+    gt_present: Tensor,
+) -> Dict[str, float]:
+    """Audit lossless per-tensor symmetric W8A8 INT8 quantization on visual readouts."""
+    from holofield.quantization import dequantize_symmetric_int8, quantize_symmetric_int8
+
+    with torch.no_grad():
+        out = cortex(eye_left, eye_right)
+        feat_fp = out["feat"].to(dtype=torch.float32)  # type: ignore[union-attr]
+        w_fp = cortex.readout.weight.to(dtype=torch.float32)
+        b_fp = cortex.readout.bias.to(dtype=torch.float32)
+        logits_fp = feat_fp @ w_fp.T + b_fp
+
+        q_f, sc_f = quantize_symmetric_int8(feat_fp)
+        q_w, sc_w = quantize_symmetric_int8(w_fp)
+        q_b, sc_b = quantize_symmetric_int8(b_fp)
+        logits_q = (
+            dequantize_symmetric_int8(q_f, sc_f) @ dequantize_symmetric_int8(q_w, sc_w).T
+            + dequantize_symmetric_int8(q_b, sc_b)
+        )
+
+        # Also count packed INT8 bytes across all 3 heads + stage projections
+        all_fp = [p for p in cortex.parameters()]
+        fp32_bytes = sum(p.numel() * 4 for p in all_fp)
+        int8_bytes = sum(p.numel() * 1 for p in all_fp) + 4 * len(all_fp)
+
+        cos = float(
+            (
+                (logits_fp * logits_q).sum(dim=-1)
+                / (logits_fp.norm(dim=-1) * logits_q.norm(dim=-1)).clamp_min(1e-12)
+            )
+            .mean()
+            .item()
+        )
+        gt_b = (gt_present.to(dtype=torch.float32) >= 0.5).float()
+        acc_fp = float(((torch.sigmoid(logits_fp) >= 0.5).float() == gt_b).float().mean().item()) * 100.0
+        acc_q = float(((torch.sigmoid(logits_q) >= 0.5).float() == gt_b).float().mean().item()) * 100.0
+        return {
+            "compression_ratio": round(float(fp32_bytes) / float(max(1, int8_bytes)), 2),
+            "max_logit_err": round(float((logits_fp - logits_q).abs().max().item()), 6),
+            "cosine_sim": round(cos, 6),
+            "acc_fp_pct": round(acc_fp, 2),
+            "acc_int8_pct": round(acc_q, 2),
+            "acc_drop_pp": round(acc_q - acc_fp, 3),
+        }
+
 
 __all__ = [
     "VISION_CLASSES",
     "encode_rgb_b64",
     "render_binocular_eye_views",
+    "generate_gpu_binocular_batch",
+    "quantize_visual_cortex_w8a8",
     "KadanoffS2Stage",
     "BinocularS2VisualCortex",
 ]

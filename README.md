@@ -3,7 +3,7 @@
 **Brain-inspired modular neural architecture uniting specialized [Helion](https://github.com/Vibin6up/Helion) S² / `SU(2)` / `S^(D-1)` spinor `Holospheres` with orthogonal [Solis](https://github.com/Vibin6up/Solis) memory `Holons` through a shared holographic wave field—enabling natural temporal ordering, zero-forgetting cross-modal binding, and self-paced Wake/NREM/REM consolidation on consumer GPUs.**
 
 > [!TIP]
-> **Project Status: PHASE 5A 14-GANGLION BINOCULAR `S²` KADANOFF VISUAL CORTEX (`98/98` Tests Passing on CPU & RTX 3090 CUDA, Live `L/R` Occluded `24×24` RGB Eye Views, Stereo Disparity `s_L × s_R`, Seamless `12→14` Checkpoint Upgrade, Recall-Before-Wake `Holon` Reuse, Live `A↔B` Lexicon Inspector, Pythagorean Sleep-Drift Guard, 5-Node Sheaf Arbitrator, Stateless Glial Bypass, Parietal Verifier, `MDLBitBudgetGate`, `BAOAB`+`Glial`+`WK`, `SM_86` Adaptive-K, `W8A8 INT8`, Lean `v4.14.0` Proofs) — `v2.6.0`.**
+> **Project Status: PHASE 5A-2 TRUE PIXEL-ONLY BINOCULAR `S²` VISION (`102/102` Tests Passing on CPU & RTX 3090 CUDA, `--pixel-only` Zero-Symbolic-Read Mode, Retinotopic Bearing Head, `999K` Stereo Pairs RTX 3090 Trainer, `W8A8 INT8` `3.93×` Lossless Visual Quantization, Live `L/R` Eye Views & Full-Size `Eyes`/`Brain`/`Pixels` Toggle, `14` Ganglia, `12→14` Upgrade, Recall-Before-Wake `Holon` Reuse, `MDLBitBudgetGate`, `BAOAB`+`Glial`+`WK`, `SM_86` Adaptive-K, Lean `v4.14.0` Proofs) — `v2.6.1`.**
 > All clean-room modules in `holofield/` (`spinor_math`, `frame_readout`, `holosphere`, `wave_bus`, `holon`, `evidence_ledger`, `checkpoint`, `cuda_kernels`, `quantization`, `gpu_batched_world`, `hemispheres`, `growth`, `neuromodulation`, `verify`, `sleep_controller`, `connectome`, `grounded_language`, `developmental_agent`, `llm_bridge`, `marmoset_world`, and `observatory`) pass **`80/80` deterministic proof & falsification tests** on both CPU-only and RTX 3090 CUDA, backed by **4 self-contained Lean `v4.14.0` formal proof modules** (`lean/HolofieldInvariants/`, zero Mathlib, zero `sorry`), plus an interactive zoom/pan desktop & mobile Observatory with **optional MDL-gated Qwen / frozen-LLM advisor**, **4-room cooperative puzzles**, **fiber-invariant bidirectional `Logic`/`Creative` callosal coupling**, **live `Glial Tension` & `RSS` monitoring**, **dynamic spoken vocabulary**, **human epistemic vigilance**, **neurogenesis graduation**, and **`--pragmatic-only` mode**.
 
 ---
@@ -42,6 +42,9 @@ python3 benchmarks/bench_phase4_llm_bridge.py
 
 # 10. Phase 4C 60s RTX 3090 hard-curriculum No-Qwen vs Qwen-distilled Holon A/B (~45M steps)
 PYTHONPATH=. python3 benchmarks/bench_phase4c_gpu_60s_hard_curriculum.py --seconds 60 --batch-per-arm 2048
+
+# 11. Phase 5A-2 60s RTX 3090 binocular S^2 Kadanoff visual cortex trainer (~1M stereo pairs)
+PYTHONPATH=. python3 benchmarks/train_phase5a_gpu_vision.py --seconds 60 --batch-size 256
 ```
 
 **Verified Quick Benchmark (`RTX 3090` + CPU, December 27, 2026):**
@@ -60,6 +63,7 @@ PYTHONPATH=. python3 benchmarks/bench_phase4c_gpu_60s_hard_curriculum.py --secon
   - **Trap-5** fresh peak plasticity boost (`2.50×` on newly graduated spinors) & parallel-vs.-sequential **`O(1)` equivalence** (`0.0` state/readout diff)
 - **Lean `v4.14.0` (`lean/HolofieldInvariants/`):** `4/4` modules compiled offline (zero Mathlib, zero `sorry`, `SPEC_LOCK.json` verified)
 - **Phase 4C 60s RTX 3090 Hard-Curriculum A/B (`44.85M` room-steps, live frozen Qwen sidecar over LAN):** **`744,259` room-steps/s**, **`25.3 MiB`** peak VRAM, `51.7 °C` GPU temp, **`16`** LLM calls (`14` certified, `2` rejected) → **`43.77M`** local `Holon` GPU recalls; held-out `2,048`-room OOD eval (`0` LLM calls): **`+28.3%`** doors (`2.172 -> 2.786`, `d=+0.231`), **`+20.0%`** switches (`2.936 -> 3.522`, `d=+0.244`), **`+42.6%`** barters (`1.241 -> 1.770`, `d=+0.174`), **`-3.9%`** hazards (`7.956 -> 7.648`).
+- **Phase 5A-2 60s RTX 3090 Binocular `S²` Kadanoff Visual Cortex (`5,877` params, `999,168` stereo `24×24` RGB pairs):** **`16,653` pairs/s**, `225 MiB` peak VRAM, `61.1 °C`; held-out `512`-room unseen stereo eval: **`84.62%`** detection acc (`82.95%` F1, peaking `89.1%`), **`91.94%`** door-color acc, **`1.398`** tile bearing MAE, `S²` norm err **`1.19e-07`**, lossless **`W8A8 INT8`** (`3.93×` compress, `cos=0.999748`, **`-0.171 pp`** drop), closed-loop `--pixel-only` verified with `0` symbolic coordinate reads.
 
 ---
 
