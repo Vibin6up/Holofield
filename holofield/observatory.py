@@ -260,8 +260,19 @@ _WEB_HTML = """<!doctype html>
   .lex-chip { font-size:10px; padding:1px 6px; border-radius:999px; background:#111827; border:1px solid #263248; color:#cbd5e1; }
   .mem-pill { font-size:10px; padding:1px 7px; border-radius:999px; background:rgba(167,139,250,0.14); border:1px solid rgba(167,139,250,0.45); color:#ddd6fe; }
   .eye-row { display:flex; align-items:center; justify-content:space-between; gap:6px; margin-top:5px; font-size:10px; color:#94a3b8; }
-  .eye-pair { display:inline-flex; align-items:center; gap:4px; }
+  .eye-pair { display:inline-flex; align-items:center; gap:5px; }
+  .eye-slot { display:inline-flex; flex-direction:column; align-items:center; gap:3px; }
+  .eye-lbl { font-size:9.5px; color:#94a3b8; }
   .eye-cv { width:38px; height:38px; image-rendering:pixelated; border:1px solid #334155; border-radius:4px; background:#05080f; display:inline-block; }
+  .eye-tags { display:none; flex-wrap:wrap; justify-content:center; gap:4px; max-width:100%; }
+  .eye-tag { font-size:10px; padding:1px 7px; border-radius:999px; background:rgba(56,189,248,0.14); border:1px solid rgba(56,189,248,0.45); color:#bae6fd; }
+  .panel-brain.show-eyes #brainA, .panel-brain.show-eyes #brainB { display:none; }
+  .panel-brain.show-eyes .eye-row { flex:1 1 auto; min-height:0; flex-direction:column; justify-content:center; align-items:center; gap:8px; margin-top:4px; }
+  .panel-brain.show-eyes .eye-pair { width:100%; justify-content:center; gap:14px; flex:1 1 auto; min-height:0; align-items:center; }
+  .panel-brain.show-eyes .eye-slot { flex:1 1 0; max-width:46%; height:100%; justify-content:center; }
+  .panel-brain.show-eyes .eye-cv { width:min(100%, 230px); height:auto; aspect-ratio:1 / 1; max-height:calc(100% - 18px); border-width:2px; border-color:#475569; border-radius:8px; }
+  .panel-brain.show-eyes .eye-lbl { font-size:11px; font-weight:700; color:#e2e8f0; }
+  .panel-brain.show-eyes .eye-tags { display:flex; }
   #room { cursor:grab; touch-action:none; }
   #room.dragging { cursor:grabbing; }
   .map-tools { display:inline-flex; align-items:center; gap:4px; }
@@ -345,6 +356,7 @@ _WEB_HTML = """<!doctype html>
       <button onclick="act('pragmatic')" id="btnPragmatic">Pragmatic</button>
       <button onclick="act('layout')" id="btnLayout">4-Room</button>
       <button onclick="act('advisor')" id="btnAdvisor">Advisor</button>
+      <button onclick="toggleAllEyes()" id="btnEyes">Eyes</button>
       <button onclick="act('save')">Save</button>
       <button onclick="act('reset')">Reset D0</button>
     </div>
@@ -382,21 +394,29 @@ _WEB_HTML = """<!doctype html>
     <canvas id="room" width="360" height="240"></canvas>
     <canvas id="bus" width="360" height="54" style="margin-top:8px;"></canvas>
   </section>
-  <section class="card panel-brain panel-brain-a">
-    <h2><span style="color:var(--a)" id="titleA">Marmoset-A · 14 Ganglia</span><span id="infoA"></span></h2>
+  <section class="card panel-brain panel-brain-a" id="panelBrainA">
+    <h2><span style="color:var(--a)" id="titleA">Marmoset-A · 14 Ganglia</span><span style="display:inline-flex;align-items:center;gap:6px;"><button class="mini-btn" id="btnEyeA" onclick="toggleBrainEyes('A')">Eyes</button><span id="infoA"></span></span></h2>
     <canvas id="brainA" width="460" height="320"></canvas>
     <div class="eye-row">
-      <span class="eye-pair">L <canvas class="eye-cv" id="eyeAL" width="24" height="24"></canvas> R <canvas class="eye-cv" id="eyeAR" width="24" height="24"></canvas></span>
+      <span class="eye-pair">
+        <span class="eye-slot"><span class="eye-lbl">L-Eye</span><canvas class="eye-cv" id="eyeAL" width="24" height="24"></canvas></span>
+        <span class="eye-slot"><span class="eye-lbl">R-Eye</span><canvas class="eye-cv" id="eyeAR" width="24" height="24"></canvas></span>
+      </span>
       <span id="visInfoA">V1 S² waiting...</span>
+      <div class="eye-tags" id="visTagsA"></div>
     </div>
     <div class="bars" id="barsA"></div>
   </section>
-  <section class="card panel-brain panel-brain-b">
-    <h2><span style="color:var(--b)" id="titleB">Marmoset-B · 14 Ganglia</span><span id="infoB"></span></h2>
+  <section class="card panel-brain panel-brain-b" id="panelBrainB">
+    <h2><span style="color:var(--b)" id="titleB">Marmoset-B · 14 Ganglia</span><span style="display:inline-flex;align-items:center;gap:6px;"><button class="mini-btn" id="btnEyeB" onclick="toggleBrainEyes('B')">Eyes</button><span id="infoB"></span></span></h2>
     <canvas id="brainB" width="460" height="320"></canvas>
     <div class="eye-row">
-      <span class="eye-pair">L <canvas class="eye-cv" id="eyeBL" width="24" height="24"></canvas> R <canvas class="eye-cv" id="eyeBR" width="24" height="24"></canvas></span>
+      <span class="eye-pair">
+        <span class="eye-slot"><span class="eye-lbl">L-Eye</span><canvas class="eye-cv" id="eyeBL" width="24" height="24"></canvas></span>
+        <span class="eye-slot"><span class="eye-lbl">R-Eye</span><canvas class="eye-cv" id="eyeBR" width="24" height="24"></canvas></span>
+      </span>
       <span id="visInfoB">V1 S² waiting...</span>
+      <div class="eye-tags" id="visTagsB"></div>
     </div>
     <div class="bars" id="barsB"></div>
   </section>
@@ -421,6 +441,49 @@ let paused = false;
 let autoScroll = true;
 let lexOpen = true;
 let seedOpen = false;
+const eyesMode = { A: false, B: false };
+function syncEyeButtons() {
+  const bA = document.getElementById('btnEyeA');
+  const bB = document.getElementById('btnEyeB');
+  const pA = document.getElementById('panelBrainA');
+  const pB = document.getElementById('panelBrainB');
+  const bAll = document.getElementById('btnEyes');
+  if (pA) pA.classList.toggle('show-eyes', eyesMode.A);
+  if (pB) pB.classList.toggle('show-eyes', eyesMode.B);
+  if (bA) { bA.textContent = eyesMode.A ? 'Brain' : 'Eyes'; bA.classList.toggle('on', eyesMode.A); }
+  if (bB) { bB.textContent = eyesMode.B ? 'Brain' : 'Eyes'; bB.classList.toggle('on', eyesMode.B); }
+  if (bAll) {
+    const both = eyesMode.A && eyesMode.B;
+    bAll.textContent = both ? 'Brains' : 'Eyes';
+    bAll.classList.toggle('active', both);
+  }
+}
+function toggleBrainEyes(which) {
+  eyesMode[which] = !eyesMode[which];
+  syncEyeButtons();
+  if (lastFrame && !eyesMode[which]) {
+    if (which === 'A') drawBrain('brainA', lastFrame.brain_a, '#34d399');
+    else drawBrain('brainB', lastFrame.brain_b, '#e879f9');
+  }
+}
+function toggleAllEyes() {
+  const next = !(eyesMode.A && eyesMode.B);
+  eyesMode.A = next;
+  eyesMode.B = next;
+  syncEyeButtons();
+  if (lastFrame && !next) {
+    drawBrain('brainA', lastFrame.brain_a, '#34d399');
+    drawBrain('brainB', lastFrame.brain_b, '#e879f9');
+  }
+}
+function renderEyeTags(id, probs) {
+  const el = document.getElementById(id);
+  if (!el || !probs) return;
+  const active = Object.entries(probs).filter(([, p]) => Number(p) >= 0.45).sort((a, b) => b[1] - a[1]);
+  el.innerHTML = active.length
+    ? active.map(([k, p]) => `<span class="eye-tag">${escapeHtml(k)} ${Math.round(Number(p) * 100)}%</span>`).join('')
+    : '<span style="color:#64748b;font-size:10px;">no salient objects >=45%</span>';
+}
 let lastMsgKey = '';
 
 function cycleChatTarget() {
@@ -871,14 +934,16 @@ async function poll() {
       drawEye('eyeAL', vA.eye_l, vA.size); drawEye('eyeAR', vA.eye_r, vA.size);
       const el = document.getElementById('visInfoA');
       if (el) el.textContent = `disp=${Number(vA.disparity || 0).toFixed(3)} · vis=${Math.round(Number(vA.acc || 0) * 100)}%`;
+      renderEyeTags('visTagsA', vA.probs);
     }
     if (vB.enabled) {
       drawEye('eyeBL', vB.eye_l, vB.size); drawEye('eyeBR', vB.eye_r, vB.size);
       const el = document.getElementById('visInfoB');
       if (el) el.textContent = `disp=${Number(vB.disparity || 0).toFixed(3)} · vis=${Math.round(Number(vB.acc || 0) * 100)}%`;
+      renderEyeTags('visTagsB', vB.probs);
     }
-    drawBrain('brainA', frame.brain_a, '#34d399');
-    drawBrain('brainB', frame.brain_b, '#e879f9');
+    if (!eyesMode.A) drawBrain('brainA', frame.brain_a, '#34d399');
+    if (!eyesMode.B) drawBrain('brainB', frame.brain_b, '#e879f9');
     drawRoom(frame);
     drawBus(frame);
     renderBars('barsA', frame.brain_a, '#34d399');

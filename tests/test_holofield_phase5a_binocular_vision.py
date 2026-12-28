@@ -166,6 +166,10 @@ class TestPhase5ABinocularVision(unittest.TestCase):
         self.assertIn("L-V1 (S2)", _WEB_HTML)
         self.assertIn("R-V1 (S2)", _WEB_HTML)
         self.assertIn("Vision S² Disp:", _WEB_HTML)
+        self.assertIn("toggleBrainEyes", _WEB_HTML)
+        self.assertIn("toggleAllEyes", _WEB_HTML)
+        self.assertIn("show-eyes", _WEB_HTML)
+        self.assertIn("visTagsA", _WEB_HTML)
 
         world = DualMarmosetWorld(seed=56, stage="D5", layout="4room", brain_layer=3)
         world.teach_d6()
