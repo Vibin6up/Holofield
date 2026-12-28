@@ -198,8 +198,45 @@ class TestPhase2DClosedLoop3D(unittest.TestCase):
         self.assertGreater(max_ne_a, 0.55)
         self.assertGreater(max_ne_b, 0.55)
         # Must NOT remain self-locked in APPROACH_FOVEA with cache_w >= 0.80
-        self.assertLess(float(st["brain_3d_a"]["cache_w"]), 0.50)  # type: ignore[index]
-        self.assertLess(float(st["brain_3d_b"]["cache_w"]), 0.50)  # type: ignore[index]
+        self.assertLess(float(st["brain_3d_a"]["cache_w"]), 0.31)  # type: ignore[index]
+        self.assertLess(float(st["brain_3d_b"]["cache_w"]), 0.31)  # type: ignore[index]
+
+    def test_p2d_08_no_detour_spinning_loop(self) -> None:
+        dev = "cuda" if has_warp_cuda() else "cpu"
+        pw = InteractiveWorld3D(
+            seed=101,
+            device=dev,
+            closed_loop_3d=True,
+            prelinguistic_only=True,
+        )
+        detour_a = detour_b = 0
+        detour_nb_a = detour_nb_b = 0
+        acts_a: set[str] = set()
+        acts_b: set[str] = set()
+        max_cw = 0.0
+        for _ in range(120):
+            st = pw.step(dt=0.08, step_brain=False)
+            ba, bb = st["brain_3d_a"], st["brain_3d_b"]
+            act_a = str(ba["action"])  # type: ignore[index]
+            act_b = str(bb["action"])  # type: ignore[index]
+            acts_a.add(act_a)
+            acts_b.add(act_b)
+            if act_a == "DETOUR_OBSTACLE":
+                detour_a += 1
+                if not bool(ba["bumped"]):  # type: ignore[index]
+                    detour_nb_a += 1
+            if act_b == "DETOUR_OBSTACLE":
+                detour_b += 1
+                if not bool(bb["bumped"]):  # type: ignore[index]
+                    detour_nb_b += 1
+            max_cw = max(max_cw, float(ba["cache_w"]), float(bb["cache_w"]))  # type: ignore[index]
+        self.assertLess(detour_nb_a / 120.0, 0.20)
+        self.assertLess(detour_nb_b / 120.0, 0.20)
+        self.assertGreaterEqual(len(acts_a), 2)
+        self.assertGreaterEqual(len(acts_b), 2)
+        self.assertLessEqual(max_cw, 0.31)
+        self.assertGreater(pw.marm_a.head_pitch, -0.45)
+        self.assertGreater(pw.marm_b.head_pitch, -0.45)
 
 
 if __name__ == "__main__":

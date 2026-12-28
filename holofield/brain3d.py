@@ -401,6 +401,7 @@ class EmbodiedMarmoset3D:
         self._scan_dir: float = 1.0 if (int(seed) % 2 == 0) else -1.0
         self._turn_commit_ticks: int = 0
         self._forage_ticks: int = 0
+        self._prev_action_idx: int = -1
 
     @property
     def last_telemetry(self) -> Dict[str, object]:
@@ -540,14 +541,21 @@ class EmbodiedMarmoset3D:
             logits[6] = 1.9 if bumped else 0.4  # DETOUR_OBSTACLE
             logits[7] = 0.8 + 0.5 * lp_val  # EXPLORE_SCAN
         else:
+            near_fence = (
+                float(probs[CLASS_DOOR]) >= 0.78
+                and abs(float(bearing[CLASS_DOOR, 0])) < 0.32
+                and disp_mag > 0.42
+                and float(probs[CLASS_FOOD]) < 0.65
+                and float(probs[CLASS_DRINK]) < 0.65
+            )
             logits[0] = 0.25 + 0.4 * float(probs.max())  # APPROACH_FOVEA
-            logits[1] = 0.15
-            logits[2] = 0.15
-            logits[3] = 1.8 * float(probs[CLASS_FOOD]) * (0.4 + self.brain.drives.hunger)
-            logits[4] = 1.8 * float(probs[CLASS_DRINK]) * (0.4 + self.brain.drives.thirst)
-            logits[5] = 1.3 * float(probs[CLASS_PARTNER])
-            logits[6] = 1.5 * float(disp_mag > 0.28)
-            logits[7] = 0.25 + 1.0 * lp_val
+            logits[1] = 0.10
+            logits[2] = 0.10
+            logits[3] = 2.6 * float(probs[CLASS_FOOD]) * (0.45 + self.brain.drives.hunger)
+            logits[4] = 2.6 * float(probs[CLASS_DRINK]) * (0.45 + self.brain.drives.thirst)
+            logits[5] = 1.6 * float(probs[CLASS_PARTNER])
+            logits[6] = 1.6 if near_fence else -0.8
+            logits[7] = 0.30 + 1.0 * lp_val
             # Mix in OpAL* learned D1-D2 preference
             opal_g = self.brain.opal.go.detach().cpu().numpy().astype(np.float64)
             opal_n = self.brain.opal.nogo.detach().cpu().numpy().astype(np.float64)
@@ -556,12 +564,13 @@ class EmbodiedMarmoset3D:
         p_model = np.exp(logits) / np.sum(np.exp(logits))
         conf = float(p_model.max())
 
-        # Skip XOR cache query/record on bumped or empty-FOV wall ticks so 0,0,0... never self-locks
+        # Transition-compressed XOR cache (skip self-loops so 6,6,6... / 0,0,0... cannot lock)
         if has_detection and not bumped and self._stuck_ticks < 4:
-            ic = self.induction_cache.query(p_model, confidence=conf, max_blend=0.45)
+            ic = self.induction_cache.query(p_model, confidence=conf, max_blend=0.30)
             p_blend = ic["blended_probs"]
             act_idx = int(np.argmax(p_blend)) if self._rng.random() > 0.12 else int(self._rng.choice(len(ACTIONS_3D), p=p_blend))
-            self.induction_cache.observe(act_idx)
+            if act_idx != self._prev_action_idx:
+                self.induction_cache.observe(act_idx)
             cache_depth = int(ic["max_depth"])
             cache_w = float(ic["blend_w"])
         else:
@@ -569,6 +578,7 @@ class EmbodiedMarmoset3D:
             act_idx = int(np.argmax(p_blend))
             cache_depth = 0
             cache_w = 0.0
+        self._prev_action_idx = act_idx
         act_name = ACTIONS_3D[act_idx]
 
         # OpAL* update using genuine homeostatic reward + mild progress drop
@@ -592,12 +602,12 @@ class EmbodiedMarmoset3D:
             hand_reach = 0.40
         elif act_name == "TRACK_PARTNER":
             bx_target, by_target = float(bearing[CLASS_PARTNER, 0]), float(bearing[CLASS_PARTNER, 1])
-            fwd = 0.12
+            fwd = 0.22 if disp_mag < 0.38 else 0.04
             hand_reach = 0.36
         elif act_name == "DETOUR_OBSTACLE":
-            strafe = 0.55 * self._scan_dir
-            fwd = -0.18 if bumped else 0.10
-            body_dyaw_override = 0.35 * self._scan_dir
+            strafe = 0.65 * self._scan_dir
+            fwd = -0.18 if bumped else 0.28
+            body_dyaw_override = (0.30 if bumped else 0.08) * self._scan_dir
         elif act_name == "TURN_LEFT":
             body_dyaw_override = -0.35
             fwd = -0.10 if bumped else 0.04
