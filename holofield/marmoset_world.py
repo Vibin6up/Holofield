@@ -513,6 +513,71 @@ class DualMarmosetWorld:
         self.milestones.append({"step": self.step_num, "text": "HUMAN TAUGHT D6: hungry := need food · thirsty := need drink"})
         return {"agent_a": [ra1, ra2], "agent_b": [rb1, rb2]}
 
+    def teach_alias_from_source(
+        self,
+        new_word: str,
+        parts: Sequence[str],
+        *,
+        speaker: str = "Human",
+        src_tag: str = "HUMAN_TEACHER",
+        vigilance: float = 1.0,
+    ) -> Dict[str, object]:
+        """Teach a new alias word with truthful speaker & provenance tagging."""
+        w = str(new_word).strip().lower()
+        clean_parts = [p for p in (str(x).strip().lower() for x in parts) if p in self.lex_a.word_keys]
+        if not re.match(r"^[a-z][a-z0-9_]{0,23}$", w) or not (1 <= len(clean_parts) <= 6):
+            return {"ok": False, "reason": "USE_FORMAT: word := seed1 [seed2 ... up to 6]"}
+        self.codec.register_alias(w, tuple(clean_parts))
+        ra = self.lex_a.teach_alias(w, clean_parts)
+        rb = self.lex_b.teach_alias(w, clean_parts)
+        self.judge.allowed_vocab.add(w)
+        self.agent_a.teach_spoken_word(w, clean_parts)
+        self.agent_b.teach_spoken_word(w, clean_parts)
+        defn = " ".join(clean_parts)
+        self.custom_aliases[w] = defn
+        clean = f"{w} := {defn}"
+        vig = round(float(vigilance), 3)
+        self.channel.send(self.step_num, speaker, clean, provenance=speaker, src_tag=src_tag, vigilance=vig)
+        self.dialogue_log.append(
+            {
+                "step": self.step_num,
+                "stage": self.stage,
+                "speaker": speaker,
+                "text": clean,
+                "deictic_swap": defn,
+                "src_tag": src_tag,
+                "vigilance": vig,
+            }
+        )
+        if len(self.dialogue_log) > 1000:
+            self.dialogue_log = self.dialogue_log[-1000:]
+        label = "HUMAN" if speaker == "Human" else speaker.upper()
+        self.milestones.append({"step": self.step_num, "text": f"{label} TAUGHT: {w} := {defn}"})
+        if len(self.milestones) > 100:
+            self.milestones = self.milestones[-100:]
+        ev_kind = "HUMAN_TEACH_ALIAS" if speaker == "Human" else f"{speaker.upper()}_TEACH_ALIAS"
+        for br in (self.brain_a, self.brain_b):
+            br.evidence_ledger.append_observation(
+                step=self.step_num,
+                payload={"kind": ev_kind, "word": w, "definition": defn, "speaker": speaker},
+                source_tag=src_tag,
+                event_boundary_id=br.last_boundary_stamp.boundary_id if br.last_boundary_stamp else None,
+                rns_residue=br.wave_bus.clock.residue_key,
+                wave_phase=br.last_phase,
+            )
+        return {
+            "ok": True,
+            "mode": "TEACH",
+            "speaker": speaker,
+            "src_tag": src_tag,
+            "word": w,
+            "definition": defn,
+            "vocab_size": len(self.agent_a.vocab),
+            "agent_a": ra,
+            "agent_b": rb,
+            "base_drift": max(self.lex_a.max_base_drift(), self.lex_b.max_base_drift()),
+        }
+
     def human_say(self, text: str, target: Literal["both", "A", "B"] = "both") -> Dict[str, object]:
         """Accept plain UTF-8 Micro-English or custom alias teaching ('word := seed1 [seed2]') from human."""
         clean = " ".join(str(text).strip().split())[:120]
@@ -525,50 +590,13 @@ class DualMarmosetWorld:
             lhs, rhs = clean.split(":=", 1)
             new_word = lhs.strip().lower()
             parts = [p for p in rhs.strip().lower().split() if p in self.lex_a.word_keys]
-            if not re.match(r"^[a-z][a-z0-9_]{0,23}$", new_word) or not (1 <= len(parts) <= 6):
-                return {"ok": False, "reason": "USE_FORMAT: word := seed1 [seed2 ... up to 6]"}
-            self.codec.register_alias(new_word, tuple(parts))
-            ra = self.lex_a.teach_alias(new_word, parts)
-            rb = self.lex_b.teach_alias(new_word, parts)
-            self.judge.allowed_vocab.add(new_word)
-            self.agent_a.teach_spoken_word(new_word, parts)
-            self.agent_b.teach_spoken_word(new_word, parts)
-            defn = " ".join(parts)
-            self.custom_aliases[new_word] = defn
-            self.channel.send(self.step_num, "Human", clean, provenance="Human", src_tag="HUMAN_TEACHER", vigilance=1.0)
-            self.dialogue_log.append(
-                {
-                    "step": self.step_num,
-                    "stage": self.stage,
-                    "speaker": "Human",
-                    "text": clean,
-                    "deictic_swap": defn,
-                    "src_tag": "HUMAN_TEACHER",
-                    "vigilance": 1.0,
-                }
+            return self.teach_alias_from_source(
+                new_word,
+                parts,
+                speaker="Human",
+                src_tag="HUMAN_TEACHER",
+                vigilance=1.0,
             )
-            self.milestones.append({"step": self.step_num, "text": f"HUMAN TAUGHT: {new_word} := {defn}"})
-            if len(self.milestones) > 100:
-                self.milestones = self.milestones[-100:]
-            for br in (self.brain_a, self.brain_b):
-                br.evidence_ledger.append_observation(
-                    step=self.step_num,
-                    payload={"kind": "HUMAN_TEACH_ALIAS", "word": new_word, "definition": defn},
-                    source_tag="HUMAN_TEACHER",
-                    event_boundary_id=br.last_boundary_stamp.boundary_id if br.last_boundary_stamp else None,
-                    rns_residue=br.wave_bus.clock.residue_key,
-                    wave_phase=br.last_phase,
-                )
-            return {
-                "ok": True,
-                "mode": "TEACH",
-                "word": new_word,
-                "definition": defn,
-                "vocab_size": len(self.agent_a.vocab),
-                "agent_a": ra,
-                "agent_b": rb,
-                "base_drift": max(self.lex_a.max_base_drift(), self.lex_b.max_base_drift()),
-            }
 
         # Branch B: direct Micro-English message to A, B, or both
         # If enabled, unknown single human words trigger a grounded LLM_PROPOSAL alias request

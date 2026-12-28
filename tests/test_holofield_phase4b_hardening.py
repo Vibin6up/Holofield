@@ -295,6 +295,48 @@ class TestPhase4BHardening(unittest.TestCase):
         self.assertTrue(math.isfinite(float(lrn["sleep_kappa_a"])))
         self.assertTrue(math.isfinite(float(lrn["sheaf_energy_a"])))
 
+    def test_p4b_07_advisor_provenance_no_human_spoof_and_no_seed_overwrite(self) -> None:
+        world = DualMarmosetWorld(
+            seed=417,
+            stage="D5",
+            layout="4room",
+            llm_config=LLMBridgeConfig(enabled=True),
+        )
+        world.teach_d6()
+
+        # 1) Unsolicited TEACH during normal HINT wakeup must be rejected
+        world.llm_bridge.mock_advisor.inject_hallucination = "TEACH: invert_color := press red"
+        r_unsol = world.llm_bridge.maybe_consult(step=5, agent=world.agent_a, world=world, force=True)
+        self.assertEqual(r_unsol["verdict"], "REJECTED_UNSOLICITED_TEACH")
+        self.assertNotIn("invert_color", world.custom_aliases)
+
+        # 2) Redefining an existing seed/known word must be rejected even when TEACH is allowed
+        known = set(world.agent_a.vocab)
+        r_exist = world.llm_bridge.parse_and_filter_response(
+            "TEACH: done := door locked",
+            known,
+            allow_teach=True,
+            expected_teach_word="done",
+        )
+        self.assertFalse(r_exist["ok"])
+        self.assertEqual(r_exist["reason"], "REJECTED_EXISTING_WORD")
+
+        # 3) Solicited TEACH logs truthful Advisor / LLM_PROPOSAL provenance (never Human!)
+        world.llm_bridge.mock_advisor.inject_hallucination = "TEACH: shelter := no danger"
+        r_ok = world.llm_bridge.maybe_consult(
+            step=6, agent=world.agent_a, world=world, unknown_word="shelter", force=True
+        )
+        self.assertEqual(r_ok["verdict"], "QUARANTINED_ACCEPTED")
+        self.assertEqual(world.custom_aliases["shelter"], "no danger")
+        adv_entries = [m for m in world.dialogue_log if "shelter" in m.get("text", "")]
+        self.assertEqual(len(adv_entries), 1)
+        self.assertEqual(adv_entries[0]["speaker"], "Advisor")
+        self.assertEqual(adv_entries[0]["src_tag"], "LLM_PROPOSAL")
+        self.assertFalse(any(m.get("speaker") == "Human" for m in world.dialogue_log))
+        self.assertTrue(any("ADVISOR TAUGHT: shelter := no danger" in ms["text"] for ms in world.milestones))
+        self.assertFalse(any("HUMAN TAUGHT: shelter" in ms["text"] for ms in world.milestones))
+        self.assertIn(".bubble-row.adv", _WEB_HTML)
+
 
 if __name__ == "__main__":
     unittest.main()

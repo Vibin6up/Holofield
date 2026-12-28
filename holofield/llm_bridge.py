@@ -151,13 +151,20 @@ class OpenAICompatibleAdvisor:
     ) -> str:
         url = self.cfg.base_url.rstrip("/") + "/chat/completions"
         vocab_str = ", ".join(sorted(known_vocab))
-        sys_prompt = (
-            "You advise a small grounded marmoset agent. Reply with EXACTLY ONE line:\n"
-            f"- HINT: <1 to {self.cfg.max_hint_words} words ONLY from ALLOWED_VOCAB>\n"
-            "- OR TEACH: <single_new_word> := <1 to 4 words ONLY from ALLOWED_VOCAB>\n"
-            "No explanations, no punctuation except ':=' and '?'.\n"
-            f"ALLOWED_VOCAB: {vocab_str}"
-        )
+        if unknown_word:
+            sys_prompt = (
+                "You advise a small grounded marmoset agent. Reply with EXACTLY ONE line:\n"
+                f"TEACH: {unknown_word} := <1 to 4 words ONLY from ALLOWED_VOCAB>\n"
+                "No explanations, no punctuation except ':='.\n"
+                f"ALLOWED_VOCAB: {vocab_str}"
+            )
+        else:
+            sys_prompt = (
+                "You advise a small grounded marmoset agent. Reply with EXACTLY ONE line:\n"
+                f"HINT: <1 to {self.cfg.max_hint_words} words ONLY from ALLOWED_VOCAB>\n"
+                "Never use TEACH unless asked about an unknown word. No explanations, no punctuation except '?'.\n"
+                f"ALLOWED_VOCAB: {vocab_str}"
+            )
         user_msg = f"STATE: {json.dumps(state_summary, sort_keys=True)}"
         if unknown_word:
             user_msg += f"\nUNKNOWN_HUMAN_WORD: {unknown_word}"
@@ -257,18 +264,31 @@ class QwenHolofieldBridge:
         if not enabled:
             self.last_verdict = "DISABLED"
 
-    def parse_and_filter_response(self, raw_reply: str, known_vocab: Set[str]) -> Dict[str, object]:
+    def parse_and_filter_response(
+        self,
+        raw_reply: str,
+        known_vocab: Set[str],
+        *,
+        allow_teach: bool = True,
+        expected_teach_word: str = "",
+    ) -> Dict[str, object]:
         """Enforce strict Micro-English vocabulary bottleneck on raw advisor text."""
         line = raw_reply.strip().splitlines()[0].strip() if raw_reply.strip() else ""
         if not line:
             return {"ok": False, "reason": "EMPTY_REPLY", "kind": "NONE", "tokens": []}
 
         if line.upper().startswith("TEACH:") and ":=" in line:
+            if not allow_teach:
+                return {"ok": False, "reason": "REJECTED_UNSOLICITED_TEACH", "kind": "TEACH", "tokens": []}
             body = line.split(":", 1)[1].strip()
             lhs, rhs = body.split(":=", 1)
             new_word = lhs.strip().lower()
             if not re.match(r"^[a-z][a-z0-9_]{0,23}$", new_word):
                 return {"ok": False, "reason": "INVALID_ALIAS_NAME", "kind": "TEACH", "tokens": []}
+            if new_word in known_vocab:
+                return {"ok": False, "reason": "REJECTED_EXISTING_WORD", "kind": "TEACH", "tokens": []}
+            if expected_teach_word and new_word != expected_teach_word.strip().lower():
+                return {"ok": False, "reason": "REJECTED_WRONG_TEACH_WORD", "kind": "TEACH", "tokens": []}
             rhs_toks = [t.strip(".,!").lower() for t in rhs.split() if t.strip(".,!")]
             if not (1 <= len(rhs_toks) <= 4):
                 return {"ok": False, "reason": "INVALID_ALIAS_LENGTH", "kind": "TEACH", "tokens": []}
@@ -359,7 +379,12 @@ class QwenHolofieldBridge:
         self.last_call_step = int(step)
         self.last_proposal = raw_reply
 
-        parsed = self.parse_and_filter_response(raw_reply, known_vocab)
+        parsed = self.parse_and_filter_response(
+            raw_reply,
+            known_vocab,
+            allow_teach=bool(unknown_word),
+            expected_teach_word=unknown_word,
+        )
         if not parsed["ok"]:
             self.rejected_oov += 1
             self.reliability.observe_outcome(False)
@@ -504,7 +529,13 @@ class QwenHolofieldBridge:
         if self.reliability.reliability >= 0.50:
             if parsed["kind"] == "TEACH":
                 new_word = str(parsed["word"])
-                world.human_say(f"{new_word} := {' '.join(toks)}", target="both")
+                world.teach_alias_from_source(
+                    new_word,
+                    toks,
+                    speaker="Advisor",
+                    src_tag="LLM_PROPOSAL",
+                    vigilance=self.reliability.reliability,
+                )
                 applied = True
             elif parsed["kind"] == "HINT":
                 hint_text = str(parsed["filtered_text"])

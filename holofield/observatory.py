@@ -231,13 +231,16 @@ _WEB_HTML = """<!doctype html>
   .bubble-row.a { align-self:flex-start; }
   .bubble-row.b { align-self:flex-end; }
   .bubble-row.h { align-self:center; max-width:94%; }
+  .bubble-row.adv { align-self:center; max-width:94%; }
   .bubble { padding:8px 12px; border-radius:14px; font-size:14px; line-height:1.35; border:1px solid #263248; word-break:break-word; }
   .bubble-row.a .bubble { background:rgba(52,211,153,0.12); border-color:rgba(52,211,153,0.45); border-bottom-left-radius:4px; }
   .bubble-row.b .bubble { background:rgba(232,121,249,0.12); border-color:rgba(232,121,249,0.45); border-bottom-right-radius:4px; }
   .bubble-row.h .bubble { background:rgba(56,189,248,0.15); border-color:rgba(56,189,248,0.55); border-radius:12px; }
+  .bubble-row.adv .bubble { background:rgba(251,191,36,0.14); border-color:rgba(251,191,36,0.55); border-radius:12px; }
   .bubble-meta { font-size:10px; color:var(--muted); margin-top:2px; padding:0 4px; }
   .bubble-row.b .bubble-meta { text-align:right; }
   .bubble-row.h .bubble-meta { text-align:center; color:#7dd3fc; }
+  .bubble-row.adv .bubble-meta { text-align:center; color:#fcd34d; }
   .chat-input-bar { display:flex; gap:6px; margin-top:6px; align-items:center; }
   .chat-input-bar input { flex:1; min-width:0; height:36px; border-radius:999px; border:1px solid #334155; background:#0b1220; color:var(--text); padding:0 12px; font-family:inherit; font-size:14px; outline:none; }
   .chat-input-bar input:focus { border-color:var(--bus); }
@@ -841,8 +844,9 @@ async function poll() {
         }
         const m = it.data;
         const isH = m.speaker === 'Human';
+        const isAdv = m.speaker === 'Advisor';
         const isA = m.speaker.includes('A');
-        const cls = isH ? 'h' : (isA ? 'a' : 'b');
+        const cls = isH ? 'h' : (isAdv ? 'adv' : (isA ? 'a' : 'b'));
         const swap = m.deictic_swap && m.deictic_swap !== m.text ? ` · swap: "${escapeHtml(m.deictic_swap)}"` : '';
         return `<div class="bubble-row ${cls}">
           <div class="bubble">${escapeHtml(m.text)}</div>
