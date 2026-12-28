@@ -135,7 +135,7 @@ class TestPhase2CAvatarsPortal3D(unittest.TestCase):
         self.assertEqual(float(pd[0, 14:19, 0].abs().sum().item()), 0.0)
 
         dev = "cuda" if has_warp_cuda() else "cpu"
-        pw = InteractiveWorld3D(seed=99, device=dev)
+        pw = InteractiveWorld3D(seed=99, device=dev, closed_loop_3d=False)
         pw.set_camera_mode("spectator")
         pw.step(step_brain=False)
         eye_no_vis = pw._eye_a_l.clone()

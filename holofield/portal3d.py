@@ -41,7 +41,9 @@ from holofield.avatars3d import (
     _set_prim,
     encode_rgb_png,
 )
+from holofield.brain3d import EmbodiedMarmoset3D
 from holofield.marmoset_world import DualMarmosetWorld
+from holofield.vision3d import BinocularS2VisualCortex3D
 from holofield.warp_world3d import (
     FLAG_CLIMBABLE,
     FLAG_EMISSIVE,
@@ -96,12 +98,19 @@ class InteractiveWorld3D:
         llm_config: object | None = None,
         enable_rule_flips: bool = False,
         pragmatic_only: bool = False,
+        closed_loop_3d: bool = True,
+        prelinguistic_only: bool = False,
+        vision3d_weights_path: str | Path | None = None,
     ) -> None:
         self.seed = int(seed)
         if device is None:
             dev = "cuda" if has_warp_cuda() else "cpu"
         else:
             dev = device
+        self.device = dev
+        self.checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir is not None else None
+        self.closed_loop_3d = bool(closed_loop_3d)
+        self.prelinguistic_only = bool(prelinguistic_only)
         self.world = WarpWorld3D(
             batch_size=1,
             height=32,
@@ -121,6 +130,28 @@ class InteractiveWorld3D:
             pragmatic_only=pragmatic_only,
             llm_config=llm_config,  # type: ignore[arg-type]
         )
+        # Shared eval BinocularS2VisualCortex3D (keeps VRAM <20 MiB); independent brains/memory per agent
+        self.vision3d_weights_loaded: bool = False
+        self.vision3d = BinocularS2VisualCortex3D(
+            use_fused_cuda=(dev == "cuda"),
+            use_mono_kernel=(dev == "cuda"),
+            seed=self.seed,
+        ).to(dev)
+        wpath = Path(vision3d_weights_path) if vision3d_weights_path is not None else (
+            (self.checkpoint_dir / "vision3d.pt") if self.checkpoint_dir is not None else None
+        )
+        if wpath is not None and wpath.exists():
+            state = torch.load(str(wpath), map_location=dev, weights_only=True)
+            self.vision3d.load_state_dict(state)
+            self.vision3d_weights_loaded = True
+        self.vision3d.eval()
+        self.brain_3d_a = EmbodiedMarmoset3D("Marmoset-A", vision3d=self.vision3d, seed=self.seed, device=dev)
+        self.brain_3d_b = EmbodiedMarmoset3D("Marmoset-B", vision3d=self.vision3d, seed=self.seed + 17, device=dev)
+        if self.checkpoint_dir is not None:
+            self.brain_3d_a.load_checkpoint(self.checkpoint_dir / "brain_3d_a.json")
+            self.brain_3d_b.load_checkpoint(self.checkpoint_dir / "brain_3d_b.json")
+        self._vel_a: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+        self._vel_b: Tuple[float, float, float] = (0.0, 0.0, 0.0)
         self.cct_kelvin: float = 5500.0
         self.camera_mode: CameraMode = "spectator"
         self.cam_pos: Tuple[float, float, float] = (0.0, 1.35, -2.55)
@@ -254,43 +285,92 @@ class InteractiveWorld3D:
         # Vergence reflex tracks target distance gently
         marm.vergence = max(0.03, min(0.50, 2.0 * math.atan2(0.0325, max(0.25, dist_xz))))
 
+    def save_checkpoint(self) -> Dict[str, object]:
+        if self.checkpoint_dir is None:
+            return {"ok": False, "reason": "NO_CHECKPOINT_DIR"}
+        self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        self.brain_3d_a.save_checkpoint(self.checkpoint_dir / "brain_3d_a.json")
+        self.brain_3d_b.save_checkpoint(self.checkpoint_dir / "brain_3d_b.json")
+        self.brain_world.save_checkpoint()
+        return {"ok": True, "dir": str(self.checkpoint_dir)}
+
+    def _apply_motor(
+        self,
+        marm: MarmosetAvatar3D,
+        motor: Dict[str, float],
+        dt: float,
+    ) -> Tuple[float, float, float]:
+        fwd = float(motor.get("fwd", 0.0))
+        strafe = float(motor.get("strafe", 0.0))
+        body_dyaw = float(motor.get("body_dyaw", 0.0))
+        head_dyaw = float(motor.get("head_dyaw", 0.0))
+        head_dpitch = float(motor.get("head_dpitch", 0.0))
+        reach = float(motor.get("hand_reach", 0.28))
+
+        marm.body_yaw = (marm.body_yaw + body_dyaw * dt * 5.0 + math.pi) % (2.0 * math.pi) - math.pi
+        marm.head_yaw = max(-0.85, min(0.85, marm.head_yaw + head_dyaw * dt * 4.0))
+        marm.head_pitch = max(-0.55, min(0.55, marm.head_pitch + head_dpitch * dt * 4.0))
+        sy, cy = math.sin(marm.body_yaw), math.cos(marm.body_yaw)
+        vx = fwd * sy + strafe * cy
+        vz = fwd * cy - strafe * sy
+        bx = self.world.room_half_w - 0.45
+        bz = self.world.room_half_d - 0.45
+        nx = max(-bx, min(bx, marm.pos[0] + vx * dt))
+        nz = max(-bz, min(bz, marm.pos[2] + vz * dt))
+        marm.pos = (nx, 0.0, nz)
+        marm.right_hand_reach = (reach, 0.31 + 0.03 * math.sin(self._tick * 0.4), 0.18)
+        marm.left_hand_reach = (max(0.24, reach - 0.04), 0.30, -0.18)
+        return (vx, 0.0, vz)
+
     def step(self, dt: float = 0.08, step_brain: bool = True) -> Dict[str, object]:
         self._tick += 1
         t = self._tick * dt
 
-        # Gentle lively idle sway + reaching hands + tail wag
         self.marm_a.tail_phase = t * 2.1
         self.marm_b.tail_phase = t * 2.4 + 1.1
-        self.marm_a.pos = (-0.78 + 0.14 * math.sin(t * 0.45), 0.0, 0.72 + 0.10 * math.cos(t * 0.35))
-        self.marm_b.pos = (0.82 + 0.12 * math.cos(t * 0.40), 0.0, 0.78 + 0.12 * math.sin(t * 0.32))
-
         if self.visitor.wave_timer > 0.0:
             self.visitor.wave_timer = max(0.0, self.visitor.wave_timer - dt)
 
-        # Social gaze: track Human Visitor immediately when present, otherwise alternate fruit / partner
-        if self.visitor.present:
-            target_a = self.visitor.pos
-            target_b = self.visitor.pos
-            reach_boost = 0.38 if self.visitor.wave_timer > 0.0 else 0.31
-            self.marm_a.right_hand_reach = (reach_boost, 0.34 + 0.06 * math.sin(t * 5.0), 0.18)
-            self.marm_b.left_hand_reach = (reach_boost, 0.34 + 0.06 * math.cos(t * 5.0), -0.18)
-        else:
-            fruit = (
-                float(self.world.prim_data[0, SLOT_OBJECTS, 1].item()),
-                float(self.world.prim_data[0, SLOT_OBJECTS, 2].item()),
-                float(self.world.prim_data[0, SLOT_OBJECTS, 3].item()),
+        if self.closed_loop_3d:
+            # Strict pixel-only closed loop: eyes -> S^2 vision -> ObjectFileBank -> XOR cache -> motor
+            ta = self.brain_3d_a.perceive_and_act(
+                self._eye_a_l, self._eye_a_r, self._vel_a,
+                dt=dt, prelinguistic_only=self.prelinguistic_only,
             )
-            target_a = fruit if (self._tick // 18) % 2 == 0 else (self.marm_b.pos[0], 0.52, self.marm_b.pos[2])
-            target_b = fruit if (self._tick // 18) % 2 == 1 else (self.marm_a.pos[0], 0.52, self.marm_a.pos[2])
-            self.marm_a.right_hand_reach = (0.28, 0.30 + 0.03 * math.sin(t * 2.0), 0.18)
-            self.marm_b.left_hand_reach = (0.28, 0.30 + 0.03 * math.cos(t * 2.0), -0.18)
-
-        self._aim_marmoset_at(self.marm_a, target_a, dt)
-        self._aim_marmoset_at(self.marm_b, target_b, dt)
+            tb = self.brain_3d_b.perceive_and_act(
+                self._eye_b_l, self._eye_b_r, self._vel_b,
+                dt=dt, prelinguistic_only=self.prelinguistic_only,
+            )
+            self._vel_a = self._apply_motor(self.marm_a, ta["motor"], dt)  # type: ignore[arg-type]
+            self._vel_b = self._apply_motor(self.marm_b, tb["motor"], dt)  # type: ignore[arg-type]
+            self.marm_a.vergence = self.brain_3d_a.oculomotor.vergence
+            self.marm_b.vergence = self.brain_3d_b.oculomotor.vergence
+        else:
+            # Legacy scripted sway/gaze mode (kept for backward-compat Phase 2C tests)
+            self.marm_a.pos = (-0.78 + 0.14 * math.sin(t * 0.45), 0.0, 0.72 + 0.10 * math.cos(t * 0.35))
+            self.marm_b.pos = (0.82 + 0.12 * math.cos(t * 0.40), 0.0, 0.78 + 0.12 * math.sin(t * 0.32))
+            if self.visitor.present:
+                target_a = self.visitor.pos
+                target_b = self.visitor.pos
+                reach_boost = 0.38 if self.visitor.wave_timer > 0.0 else 0.31
+                self.marm_a.right_hand_reach = (reach_boost, 0.34 + 0.06 * math.sin(t * 5.0), 0.18)
+                self.marm_b.left_hand_reach = (reach_boost, 0.34 + 0.06 * math.cos(t * 5.0), -0.18)
+            else:
+                fruit = (
+                    float(self.world.prim_data[0, SLOT_OBJECTS, 1].item()),
+                    float(self.world.prim_data[0, SLOT_OBJECTS, 2].item()),
+                    float(self.world.prim_data[0, SLOT_OBJECTS, 3].item()),
+                )
+                target_a = fruit if (self._tick // 18) % 2 == 0 else (self.marm_b.pos[0], 0.52, self.marm_b.pos[2])
+                target_b = fruit if (self._tick // 18) % 2 == 1 else (self.marm_a.pos[0], 0.52, self.marm_a.pos[2])
+                self.marm_a.right_hand_reach = (0.28, 0.30 + 0.03 * math.sin(t * 2.0), 0.18)
+                self.marm_b.left_hand_reach = (0.28, 0.30 + 0.03 * math.cos(t * 2.0), -0.18)
+            self._aim_marmoset_at(self.marm_a, target_a, dt)
+            self._aim_marmoset_at(self.marm_b, target_b, dt)
 
         self._sync_avatars()
         self._render_marmoset_eyes()
-        if step_brain:
+        if step_brain and not self.prelinguistic_only:
             self.brain_world.step()
         return self.state_dict()
 
@@ -383,6 +463,8 @@ class InteractiveWorld3D:
         return {"ok": True, "kind": k, "slot": slot, "pos": [round(bx, 3), 0.20, round(bz, 3)]}
 
     def human_say(self, text: str, target: str = "both") -> Dict[str, object]:
+        if self.prelinguistic_only:
+            return {"ok": False, "reason": "PRELINGUISTIC_MUTED"}
         tgt = target if target in ("both", "A", "B") else "both"
         res = self.brain_world.human_say(text, target=tgt)  # type: ignore[arg-type]
         if res.get("ok") and self.visitor.present:
@@ -434,6 +516,11 @@ class InteractiveWorld3D:
             "camera_mode": self.camera_mode,
             "cct_kelvin": round(self.cct_kelvin, 0),
             "warp_enabled": self.world.use_warp,
+            "closed_loop_3d": self.closed_loop_3d,
+            "prelinguistic_only": self.prelinguistic_only,
+            "vision3d_trained": self.vision3d_weights_loaded,
+            "brain_3d_a": self.brain_3d_a.last_telemetry,
+            "brain_3d_b": self.brain_3d_b.last_telemetry,
             "dropped_count": self._dropped_count,
             "last_object_kind": self._last_object_kind,
             "marm_a": {
@@ -507,6 +594,8 @@ _PORTAL3D_HTML = """<!doctype html>
       <button onclick="setMode('eye_a')" id="m-eye_a">Marmoset-A Eyes</button>
       <button onclick="setMode('eye_b')" id="m-eye_b">Marmoset-B Eyes</button>
       <button onclick="doControl('toggle')" id="btn-pause">Pause</button>
+      <button onclick="doControl('toggle_prelinguistic')" id="btn-pre">Mode: Language</button>
+      <button onclick="doControl('save')">Save</button>
       <button onclick="doControl('reset')">Reset Room</button>
     </div>
     <img id="view" alt="3D World View" src="/api/3d/frame" />
@@ -557,6 +646,7 @@ _PORTAL3D_HTML = """<!doctype html>
       <button onclick="sendChat()">Send</button>
     </div>
     <div class="mut" id="pose-info"></div>
+    <div style="border-top:1px solid var(--bd); padding-top:8px; font-size:12px;" id="brain-telem"></div>
   </section>
 </main>
 <script>
@@ -581,6 +671,7 @@ async function setMode(mode) {
 async function doControl(cmd) {
   const r = await post("/api/3d/control", {cmd});
   if (cmd === "toggle") document.getElementById("btn-pause").textContent = r.paused ? "Resume" : "Pause";
+  if (cmd === "toggle_prelinguistic") document.getElementById("btn-pre").textContent = r.prelinguistic_only ? "Mode: Pre-Ling (P0-P5)" : "Mode: Language";
 }
 function setCct(v) {
   document.getElementById("cct-val").textContent = v + "K";
@@ -632,6 +723,15 @@ async function refresh() {
     log.scrollTop = log.scrollHeight;
     document.getElementById("pose-info").textContent =
       `A ${JSON.stringify(s.marm_a.pos)} | B ${JSON.stringify(s.marm_b.pos)} | Visitor present=${s.visitor.present} ${JSON.stringify(s.visitor.pos)}`;
+    document.getElementById("btn-pre").textContent = s.prelinguistic_only ? "Mode: Pre-Ling (P0-P5)" : "Mode: Language";
+    const fmt = (b) => {
+      if (!b || !b.action) return "warming up...";
+      const det = (b.top_classes || []).map(c => `${c.name}:${Math.round(c.prob*100)}%`).join(", ") || "none";
+      return `<b>${b.name}</b> [${b.action}] · seen: ${det}<br/>Z_fix=${b.z_fix}m · ACh=${b.ach} NE=${b.ne} 5-HT=${b.serotonin} · slots=${b.active_slots} · XOR d=${b.cache_depth} w=${b.cache_w}`;
+    };
+    document.getElementById("brain-telem").innerHTML =
+      `<div style="margin-bottom:4px;color:var(--ac);">Closed-Loop 3D Brains (${s.vision3d_trained ? "trained" : "init"})</div>` +
+      `<div style="margin-bottom:6px;">${fmt(s.brain_3d_a)}</div><div>${fmt(s.brain_3d_b)}</div>`;
   } catch (_) {}
 }
 setInterval(refresh, 110);
@@ -823,6 +923,11 @@ def create_3d_portal_server(
                     cmd = str(req.get("cmd", ""))
                     if cmd == "toggle":
                         state_flag["paused"] = not state_flag["paused"]
+                    elif cmd == "toggle_prelinguistic":
+                        portal.prelinguistic_only = not portal.prelinguistic_only
+                    elif cmd == "save":
+                        self._send_json({**portal.save_checkpoint(), **portal.state_dict()})
+                        return
                     elif cmd == "step":
                         portal.step()
                     elif cmd == "reset":

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "holofield"
-version = "2.13.1"
+version = "2.14.0"
 description = "Brain-inspired modular neural architecture uniting SU(2)/S^(D-1)/H^3 spinor Holospheres with orthogonal nullspace memory Holons, holographic wave bus, and dual-marmoset grounded language."
 readme = "README.md"
 license = { text = "Apache-2.0" }
