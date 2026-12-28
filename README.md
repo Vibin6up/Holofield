@@ -39,6 +39,9 @@ python3 benchmarks/bench_phase3d_spinorflow_physics.py
 
 # 9. Phase 4 MDL bit-budget gate, Qwen bridge quarantine, Plato's Key & RSS soak benchmark
 python3 benchmarks/bench_phase4_llm_bridge.py
+
+# 10. Phase 4C 60s RTX 3090 hard-curriculum No-Qwen vs Qwen-distilled Holon A/B (~45M steps)
+PYTHONPATH=. python3 benchmarks/bench_phase4c_gpu_60s_hard_curriculum.py --seconds 60 --batch-per-arm 2048
 ```
 
 **Verified Quick Benchmark (`RTX 3090` + CPU, December 27, 2026):**
@@ -56,6 +59,7 @@ python3 benchmarks/bench_phase4_llm_bridge.py
   - Symmetric per-tensor **`W8A8 INT8`** quantization: `3.98×` compression, `0.999962` cosine similarity, `0.009108` max readout error, `0.0 pp` Top-1 vocal drift on grounded Marmoset contexts
   - **Trap-5** fresh peak plasticity boost (`2.50×` on newly graduated spinors) & parallel-vs.-sequential **`O(1)` equivalence** (`0.0` state/readout diff)
 - **Lean `v4.14.0` (`lean/HolofieldInvariants/`):** `4/4` modules compiled offline (zero Mathlib, zero `sorry`, `SPEC_LOCK.json` verified)
+- **Phase 4C 60s RTX 3090 Hard-Curriculum A/B (`44.85M` room-steps, live frozen Qwen sidecar over LAN):** **`744,259` room-steps/s**, **`25.3 MiB`** peak VRAM, `51.7 °C` GPU temp, **`16`** LLM calls (`14` certified, `2` rejected) → **`43.77M`** local `Holon` GPU recalls; held-out `2,048`-room OOD eval (`0` LLM calls): **`+28.3%`** doors (`2.172 -> 2.786`, `d=+0.231`), **`+20.0%`** switches (`2.936 -> 3.522`, `d=+0.244`), **`+42.6%`** barters (`1.241 -> 1.770`, `d=+0.174`), **`-3.9%`** hazards (`7.956 -> 7.648`).
 
 ---
 
