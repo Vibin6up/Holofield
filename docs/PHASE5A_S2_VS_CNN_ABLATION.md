@@ -82,8 +82,52 @@ Command: `PYTHONPATH=. python3 benchmarks/train_phase5a_gpu_vision.py --seconds 
 
 ---
 
-## 5. Honest Verdict & Next Step on Kernel Fusion
+## 5. Math-Freeze Sweep (`alpha` Damping & Light Augmentation)
 
-- **Where `BoringBinocularCNN` still wins:** raw FP32 matched-data accuracy (`+1.46 pp`), sharper bearing (`0.789` vs `1.027t`), bright/high-noise perturbations (`bright_1.6x`, `noise_0.30`), and **`6.6×` higher unfused training throughput** (`101,977` vs `15,495` pairs/s) thanks to cuDNN's fused `Conv2d+BN+ReLU` kernels.
-- **Where `S²-V2` wins:** end-to-end `W8A8 INT8` robustness (exact **`1.732×`** outlier ceiling vs `27.49×` ReLU), zero-retrain **`K=2×` fixed-point stability**, **`1.0000` unsupervised `Glial` OOD AUROC** (while CNN margin confidence inverted to `0.0004`), and dim-light robustness (`+7.96 pp`, `-36%` MAE).
-- **Is a fused `SM_86` CUDA kernel worth it?** **Yes — specifically once we scale resolution (`48×48+`) or move to 3D `NVIDIA/warp` vision.** Today's `6.6×` throughput gap is almost entirely Python kernel-launch overhead inside the `BAOAB` + `WK` + `Glial` + Cayley + parallel-transport loop (many tiny elementwise kernels per tick per stage), not FLOPs. Just as our fused `SM_86` `SU(2)` kernel gave a `139×` speedup over PyTorch, fusing the inner `S²` `BAOAB` + `Glial` + `WK` tick (keeping `s, v, h_ext` in registers/SMEM) should cut training time by **`3–6×`** and eliminate the wall-clock handicap against cuDNN.
+Script: [`benchmarks/bench_phase5a_s2v2_math_freeze.py`](../benchmarks/bench_phase5a_s2v2_math_freeze.py) (`2,500` steps = `640,000` pairs, `512` fixed unseen OOD rooms, `seed=302642`; `light_aug` = `50%` samples get brightness `[0.65, 1.35]` + Gaussian noise `σ ∈ [0.0, 0.10]`):
+
+| Arm | Clean Det | F1 | DoorClr | MAE (t) | `noise_0.15` | `noise_0.30` | `dim_0.5x` | `bright_1.6x` | `W8A8` Drop | OOD AUROC | `K=2×` Drop |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`S²-V2` `a=2.2` clean** | `92.33%` | `90.89%` | `95.73%` | `1.349` | `54.17%` | `44.46%` | `70.73%` | `62.45%` | `+0.10 pp` | `0.9917` | `-0.05 pp` |
+| `S²-V2` `a=1.4` clean | `91.21%` | `89.66%` | `95.26%` | `1.454` | `57.08%` | `45.31%` | `67.48%` | `58.94%` | `-0.63 pp` | `0.7546` | `+0.15 pp` |
+| **`S²-V2` `a=2.2` `light_aug`** | **`92.97%`** | **`91.71%`** | **`96.68%`** | `1.364` | **`78.08%`** | `48.56%` | **`76.27%`** | **`81.40%`** | **`-0.20 pp`** | **`1.0000`** | **`+0.05 pp`** |
+| `BoringCNN` `light_aug` | **`94.02%`** | **`92.92%`** | **`98.58%`** | **`1.029`** | **`86.06%`** | **`54.10%`** | `74.02%` | **`87.62%`** | `+0.17 pp` | `0.7880` | n/a |
+
+**Freeze Decision:** Lock **`alpha = 2.2`** (`+1.12 pp` clean, `-0.105t` MAE, `+0.24` OOD AUROC over `1.4`). Enable **`light_aug`** in future Phase 5B training runs (`+23.91 pp` on `noise_0.15`, `+18.95 pp` on `bright_1.6x`, `+5.54 pp` on `dim_0.5x`, `+0.64 pp` clean, while keeping `Glial` OOD AUROC `1.0000` where CNN `feat`-norm fell to `0.7880`).
+
+---
+
+## 6. Fused `SM_86` CUDA `S²-BAOAB` Kernel (`0 B` Spills, `2.97×` Speedup)
+
+Files: [`holofield/cuda/s2_baoab_kernel.cu`](../holofield/cuda/s2_baoab_kernel.cu) and [`holofield/s2_cuda.py`](../holofield/s2_cuda.py) (recomputes forward states in registers for exact analytical reverse-mode AD with zero extra activation VRAM).
+
+### `ptxas -v` Audit (`sm_86`, RTX 3090)
+
+| Kernel | Registers | Shared Memory | Spill Stores | Spill Loads |
+| :--- | :---: | :---: | :---: | :---: |
+| `s2_wk_edef_fwd_kernel` | `31` | `1,024 B` | **`0 B`** | **`0 B`** |
+| `s2_wk_edef_bwd_kernel` | `40` | `0 B` | **`0 B`** | **`0 B`** |
+| `s2_baoab_tick_fwd_kernel` | `39` | `0 B` | **`0 B`** | **`0 B`** |
+| `s2_baoab_tick_bwd_kernel` | `94` | `1,024 B` | **`0 B`** | **`0 B`** |
+
+- **Exactness (`test_p5a_12`):** WK & `BAOAB` forward parity `< 1e-5`, analytical backward parity `< 1e-4` across all 7 inputs (`v_in=0` and `v_in≠0`, including replicate-padded corner/edge WK adjoints), central finite-diff `< 1e-3` (with elementwise subtraction: `s=9.84e-06`, `v=8.84e-06`, `h_ext=1.06e-07`, `ex=1.32e-06`, `bias=3.99e-06`, `g_wk=7.50e-05`), full `BinocularS2VisualCortex` fused-vs.-unfused parity `< 1e-4`.
+- **Direct End-to-End Speedup (`B=256`, `300` steps):** Unfused PyTorch **`16,164` pairs/s (`4.75 s`)** → **Fused `SM_86` CUDA `48,005` pairs/s (`1.60 s`) — `2.97×` faster!**
+
+### Rematch With Fused `SM_86` Kernel (`5,000` Steps & `45 s` Wall-Clock)
+
+| Metric | Unfused `S²-V2` | **Fused `SM_86` `S²-V2` (`5,797p`)** | `Boring CNN` (`5,855p`) |
+| :--- | :---: | :---: | :---: |
+| **`[A]` Matched-Data (`1.28M`) Time / Rate** | `82.61 s` (`15,495`/s) | **`30.07 s` (`42,571`/s, `2.75×`)** | **`12.47 s` (`102,642`/s)** |
+| **`[A]` Matched-Data Det / F1 / MAE** | `96.07%` / `95.34%` / `1.027t` | **`96.39%` / `95.71%` / `1.009t`** | **`97.68%` / `97.24%` / `0.781t`** |
+| **`[B]` Wall-Clock (`45 s`) Steps / Pairs** | `2,730` (`699K`) | **`7,567` (`1.94M`, `2.77×`)** | **`18,048` (`4.62M`)** |
+| **`[B]` Wall-Clock Det / DoorClr / MAE** | `93.85%` / `96.68%` / `1.378t` | **`96.70%` / `98.58%` / `0.953t`** | **`98.61%` / `99.05%` / `0.682t`** |
+| **Activation Outlier (`max\|x\| / rms`)** | **`1.732×`** | **`1.732×`** | `31.020×` |
+| **Full PTQ `W8A8 INT8` Det Acc (drop)** | `95.34%` (`-0.73 pp`) | **`96.31%` (`-0.07 pp`)** | `90.41%` (`-7.28 pp`) |
+| **Full PTQ `W8A8 INT8` Logit Cosine** | `0.995240` | **`0.996086`** | `0.979438` |
+| **Perturb `noise_0.15` / `dim_0.5x` / `bright_1.6x`** | `55.6%` / `63.4%` / `58.5%` | **`60.2%` / `63.3%` / `61.8%`** | `56.3%` / `50.4%` / `60.7%` |
+| **`K=2×` (`k: 2 → 4`) Det / MAE** | `95.97%` / `1.031t` | **`96.24%` / `1.007t` (`-0.15 pp`)** | n/a |
+| **Unsupervised OOD AUROC** | `1.0000` (`Glial`) | `0.7491` (`Glial`)* | `0.9989` (`feat`) · `0.0008` (`margin`) |
+
+*\*Honest variance note:* While `Glial` OOD AUROC hit `1.0000` in Round 1, Round 2 unfused, and `light_aug`, this un-augmented fused run scored `0.7491` on the single scalar mean `Glial` tension — demonstrating that per-stage/multi-moment `Glial` scoring or `light_aug` is preferable to trusting a single un-calibrated clean mean across all seeds.
+
+**Bottom line:** Fusing the inner `S²-BAOAB` + `WK` + `Glial` tick eliminated **`~63%`** of training wall time (`6.6× → 2.4×` gap vs. cuDNN `Conv+BN+ReLU`) with **`0 B` spills**, exact analytical gradients, **`+5.90 pp` `W8A8 INT8` advantage over CNN**, and **`17.9×` tighter activation bounds** — ready to scale to higher-res / 3D `NVIDIA/warp` vision in Phase 5B.

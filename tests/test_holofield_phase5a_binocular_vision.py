@@ -297,6 +297,152 @@ class TestPhase5ABinocularVision(unittest.TestCase):
             self.assertGreaterEqual(rep["compression_ratio"], 3.5)
             self.assertGreater(rep["cosine_sim"], 0.99)
 
+    def test_p5a_12_s2_sm86_kernel_zero_spill_parity_and_gradcheck(self) -> None:
+        from holofield.s2_cuda import (
+            compile_and_audit_s2_sm86_kernels,
+            fused_s2_baoab_tick,
+            fused_s2_wk_edef,
+            s2_cuda_available,
+        )
+        from holofield.spinor_math import glial_unit_ball_project
+        from holofield.vision import _cayley_s2_rotate, _parallel_transport_s2, _project_tangent_s2
+
+        rep = compile_and_audit_s2_sm86_kernels("sm_86")
+        if not rep.get("available"):
+            self.skipTest("nvcc unavailable")
+        self.assertTrue(rep.get("compiled"), str(rep))
+        self.assertTrue(rep.get("all_zero_spill"), f"Register spills found: {rep}")
+        if not torch.cuda.is_available() or not s2_cuda_available():
+            self.skipTest("CUDA unavailable")
+
+        dev = torch.device("cuda")
+        torch.manual_seed(512)
+
+        # 1. Exact WK e_def forward + replicate-boundary backward parity + finite diff
+        s0 = torch.randn((2, 4, 5, 3, 3), device=dev, dtype=torch.float32)
+        s0 = (s0 / s0.norm(dim=-1, keepdim=True)).detach().requires_grad_(True)
+        s_ref = s0.detach().clone().requires_grad_(True)
+        wk_k = 0.25
+
+        g_cu = fused_s2_wk_edef(s0, wk_k)
+        s_nchw = s_ref.permute(0, 3, 4, 1, 2).reshape(2, 9, 4, 5)
+        pad = torch.nn.functional.pad(s_nchw, (1, 1, 1, 1), mode="replicate")
+        n_avg = 0.25 * (pad[:, :, :-2, 1:-1] + pad[:, :, 2:, 1:-1] + pad[:, :, 1:-1, :-2] + pad[:, :, 1:-1, 2:])
+        g_ref = 1.0 + wk_k * ((s_nchw - n_avg) ** 2).view(2, 3, 3, 4, 5).sum(dim=2).mean()
+        self.assertLess(float((g_cu.squeeze() - g_ref).abs().item()), 1e-5)
+
+        g_cu.backward(torch.tensor([1.73], device=dev))
+        g_ref.backward(torch.tensor(1.73, device=dev))
+        self.assertLess(float((s0.grad - s_ref.grad).abs().max().item()), 1e-5)
+
+        # Central finite-difference check on corner, edge, and interior WK pixels
+        with torch.no_grad():
+            eps = 1e-3
+            s_base = s0.detach().clone()
+            max_fd = 0.0
+            for idx in ((0, 0, 0, 0, 0), (0, 0, 2, 1, 1), (1, 2, 3, 2, 2)):
+                sp = s_base.clone(); sp[idx] += eps
+                sm = s_base.clone(); sm[idx] -= eps
+                gp = float(fused_s2_wk_edef(sp, wk_k).item()) * 1.73
+                gm = float(fused_s2_wk_edef(sm, wk_k).item()) * 1.73
+                fd = (gp - gm) / (2.0 * eps)
+                max_fd = max(max_fd, abs(fd - float(s0.grad[idx].item())))
+            self.assertLess(max_fd, 2e-3)
+
+        # 2. Exact BAOAB tick forward & backward parity for BOTH v_in=0 and non-zero v_in
+        dt, mu, damp = 0.1, 6.0, math.exp(-(2.0 * 2.2 + 0.5) * 0.1)
+        for v_scale in (0.0, 0.35):
+            raw_s = torch.randn((2, 3, 4, 5, 3), device=dev)
+            s_in = (raw_s / raw_s.norm(dim=-1, keepdim=True)).detach().requires_grad_(True)
+            v_raw = torch.randn((2, 3, 4, 5, 3), device=dev) * v_scale
+            v_in = (v_raw - (s_in.detach() * v_raw).sum(dim=-1, keepdim=True) * s_in.detach()).requires_grad_(True)
+            h_ext = (torch.randn((2, 3, 4, 5, 3), device=dev) * 0.5).requires_grad_(True)
+            ex = (torch.randn((2, 3, 4, 5, 3), device=dev) * 0.4).requires_grad_(True)
+            aniso = torch.randn((1, 1, 1, 5, 3), device=dev, requires_grad=True)
+            bias = (torch.randn((1, 1, 1, 5, 3), device=dev) * 0.2).requires_grad_(True)
+            g_wk = torch.tensor([1.18], device=dev, requires_grad=True)
+
+            cu_inputs = [s_in, v_in, h_ext, ex, aniso, bias, g_wk]
+            ref_inputs = [t.detach().clone().requires_grad_(True) for t in cu_inputs]
+
+            sc, vc, hc, tc = fused_s2_baoab_tick(s_in, v_in, h_ext, ex, aniso, bias, g_wk, dt, mu, damp)
+
+            sr, vr, her, exr, anr, bir, gr = ref_inputs
+            h_raw = her + bir + anr * sr + gr * exr
+            h_eff_r, tens_r = glial_unit_ball_project(h_raw)
+            v1 = _project_tangent_s2(sr, vr) + (0.5 * dt * mu) * torch.cross(sr, h_eff_r, dim=-1)
+            smid = _cayley_s2_rotate(sr, (0.25 * dt) * v1)
+            v1t = _parallel_transport_s2(sr, smid, v1)
+            theta = dt * 0.25 * (smid * h_eff_r).sum(dim=-1, keepdim=True)
+            v2 = damp * (torch.cos(theta) * v1t + torch.sin(theta) * torch.cross(smid, v1t, dim=-1))
+            s1r = _cayley_s2_rotate(smid, (0.25 * dt) * v2)
+            v2t = _parallel_transport_s2(smid, s1r, v2)
+            v1r = _project_tangent_s2(s1r, v2t + (0.5 * dt * mu) * torch.cross(s1r, h_eff_r, dim=-1))
+
+            self.assertLess(float((sc - s1r).abs().max().item()), 1e-5)
+            self.assertLess(float((vc - v1r).abs().max().item()), 1e-5)
+            self.assertLess(float((hc - h_eff_r).abs().max().item()), 1e-5)
+            self.assertLess(float((tc.mean(dim=-1) - tens_r).abs().max().item()), 1e-5)
+
+            ws = torch.randn_like(sc)
+            wv = torch.randn_like(vc)
+            wh = torch.randn_like(hc)
+            wt = torch.randn_like(tc)
+            l_cu = (sc * ws).sum() + (vc * wv).sum() + (hc * wh).sum() + (tc * wt).sum()
+            # Exact reference loss with per-channel tens = ||h_raw||
+            h_norm_ref = torch.sqrt((h_raw * h_raw).sum(dim=-1).clamp_min(1e-12))
+            l_ref = (s1r * ws).sum() + (v1r * wv).sum() + (h_eff_r * wh).sum() + (h_norm_ref * wt).sum()
+            l_cu.backward()
+            l_ref.backward()
+            for name, a, b in zip(("s", "v", "h_ext", "ex", "aniso", "bias", "g_wk"), cu_inputs, ref_inputs):
+                self.assertLess(
+                    float((a.grad - b.grad).abs().max().item()),
+                    1e-4,
+                    f"Grad mismatch ({name}, v_scale={v_scale}): {float((a.grad - b.grad).abs().max().item())}",
+                )
+
+            # Central finite-difference check on fused_s2_baoab_tick
+            if v_scale > 0.0:
+                with torch.no_grad():
+                    eps = 1e-3
+                    max_fd = 0.0
+                    for ti, idx in ((0, (0, 1, 2, 1, 0)), (1, (1, 0, 1, 2, 2)), (2, (0, 2, 0, 0, 1)), (3, (1, 2, 3, 4, 2)), (4, (0, 0, 0, 2, 1)), (5, (0, 0, 0, 3, 0)), (6, (0,))):
+                        base = [t.detach().clone() for t in cu_inputs]
+                        tp = [t.clone() for t in base]; tp[ti][idx] += eps
+                        tm = [t.clone() for t in base]; tm[ti][idx] -= eps
+                        op = fused_s2_baoab_tick(*tp, dt, mu, damp)
+                        om = fused_s2_baoab_tick(*tm, dt, mu, damp)
+                        # Elementwise difference avoids FP32 cancellation when summing over all spins
+                        diff = (
+                            ((op[0] - om[0]) * ws).sum()
+                            + ((op[1] - om[1]) * wv).sum()
+                            + ((op[2] - om[2]) * wh).sum()
+                            + ((op[3] - om[3]) * wt).sum()
+                        )
+                        fd = float(diff.item()) / (2.0 * eps)
+                        max_fd = max(max_fd, abs(fd - float(cu_inputs[ti].grad[idx].item())))
+                    self.assertLess(max_fd, 1e-3, f"FD error too high: {max_fd}")
+
+        # 3. Full BinocularS2VisualCortex fused vs unfused forward & backward parity
+        m_cu = BinocularS2VisualCortex(k_ticks=2, use_fused_cuda=True, seed=512).to(dev)
+        m_py = BinocularS2VisualCortex(k_ticks=2, use_fused_cuda=False, seed=512).to(dev)
+        m_py.load_state_dict(m_cu.state_dict())
+        gen = torch.Generator(device=dev).manual_seed(512)
+        el, er, gt_p, _, _, _ = generate_gpu_binocular_batch(8, dev, gen)
+        oc = m_cu(el, er)
+        op = m_py(el, er)
+        for k in ("logits", "bearing_xy", "door_color_logit"):
+            self.assertLess(float((oc[k] - op[k]).abs().max().item()), 1e-4)  # type: ignore[operator]
+        lc = torch.nn.functional.binary_cross_entropy_with_logits(oc["logits"], gt_p) + 0.35 * oc["eq_loss"] + 0.25 * oc["fp_loss"]  # type: ignore[arg-type,operator]
+        lp = torch.nn.functional.binary_cross_entropy_with_logits(op["logits"], gt_p) + 0.35 * op["eq_loss"] + 0.25 * op["fp_loss"]  # type: ignore[arg-type,operator]
+        lc.backward()
+        lp.backward()
+        max_gdiff = 0.0
+        for (nm, pc), (_, pp) in zip(m_cu.named_parameters(), m_py.named_parameters()):
+            if pc.grad is not None and pp.grad is not None:
+                max_gdiff = max(max_gdiff, float((pc.grad - pp.grad).abs().max().item()))
+        self.assertLess(max_gdiff, 1e-4)
+
 
 if __name__ == "__main__":
     unittest.main()

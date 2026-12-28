@@ -34,6 +34,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
+from holofield.s2_cuda import fused_s2_baoab_tick, fused_s2_wk_edef, s2_cuda_available
 from holofield.spinor_math import glial_unit_ball_project
 
 VISION_CLASSES: Tuple[str, ...] = (
@@ -311,6 +312,7 @@ class S2ConvStage(nn.Module):
         mu: float = 6.0,
         alpha: float = 2.2,
         wk_kappa: float = 0.25,
+        use_fused_cuda: bool = True,
         seed: int = 17,
     ) -> None:
         super().__init__()
@@ -321,6 +323,7 @@ class S2ConvStage(nn.Module):
         self.mu = float(mu)
         self.alpha = float(alpha)
         self.wk_kappa = float(wk_kappa)
+        self.use_fused_cuda = bool(use_fused_cuda)
 
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(seed)
@@ -356,37 +359,54 @@ class S2ConvStage(nn.Module):
         s_prev = s
         h_eff = torch.zeros_like(s)
         tens_ps = torch.zeros((B,), device=s.device, dtype=torch.float32)
+        use_cuda = (
+            self.use_fused_cuda
+            and (not quantize)
+            and s.is_cuda
+            and s.dtype == torch.float32
+            and s2_cuda_available()
+        )
 
         for _ in range(k_ticks):
             s_prev = s
             s_nchw = s.permute(0, 3, 4, 1, 2).reshape(B, C * 3, H, W)
-            # 2D Woinowsky-Krieger stiffening from mean orthogonal spin deformation
-            pad = F.pad(s_nchw, (1, 1, 1, 1), mode="replicate")
-            n_avg = 0.25 * (
-                pad[:, :, :-2, 1:-1] + pad[:, :, 2:, 1:-1] + pad[:, :, 1:-1, :-2] + pad[:, :, 1:-1, 2:]
-            )
-            e_def = ((s_nchw - n_avg) ** 2).view(B, C, 3, H, W).sum(dim=2).mean()
-            g_wk = 1.0 + self.wk_kappa * e_def
+            if use_cuda:
+                g_wk = fused_s2_wk_edef(s, self.wk_kappa)
+                ex_d = F.conv2d(s_nchw, ex_dw_w, padding=1, groups=self.d_spin)
+                ex_nchw = F.conv2d(ex_d, ex_pw_w)
+                ex = ex_nchw.view(B, C, 3, H, W).permute(0, 3, 4, 1, 2).contiguous()
+                s, v, h_eff, tens_full = fused_s2_baoab_tick(
+                    s, v, h_ext, ex, aniso_p, bias_p, g_wk, dt, self.mu, damp
+                )
+                tens_ps = tens_full.mean(dim=(1, 2, 3))
+            else:
+                # 2D Woinowsky-Krieger stiffening from mean orthogonal spin deformation
+                pad = F.pad(s_nchw, (1, 1, 1, 1), mode="replicate")
+                n_avg = 0.25 * (
+                    pad[:, :, :-2, 1:-1] + pad[:, :, 2:, 1:-1] + pad[:, :, 1:-1, :-2] + pad[:, :, 1:-1, 2:]
+                )
+                e_def = ((s_nchw - n_avg) ** 2).view(B, C, 3, H, W).sum(dim=2).mean()
+                g_wk = 1.0 + self.wk_kappa * e_def
 
-            # Directional 3x3 factorized spin exchange (INT8 conv weights + spin activations in PTQ)
-            s_ex_in = qf(s_nchw) if quantize else s_nchw
-            ex_d = F.conv2d(s_ex_in, ex_dw_w, padding=1, groups=self.d_spin)
-            ex_nchw = F.conv2d(ex_d, ex_pw_w)
-            ex = ex_nchw.view(B, C, 3, H, W).permute(0, 3, 4, 1, 2)
+                # Directional 3x3 factorized spin exchange (INT8 conv weights + spin activations in PTQ)
+                s_ex_in = qf(s_nchw) if quantize else s_nchw
+                ex_d = F.conv2d(s_ex_in, ex_dw_w, padding=1, groups=self.d_spin)
+                ex_nchw = F.conv2d(ex_d, ex_pw_w)
+                ex = ex_nchw.view(B, C, 3, H, W).permute(0, 3, 4, 1, 2)
 
-            h_raw = h_ext + bias_p + aniso_p * s + g_wk * ex
-            h_eff, tens = glial_unit_ball_project(h_raw)
-            tens_ps = tens.mean(dim=(1, 2))
+                h_raw = h_ext + bias_p + aniso_p * s + g_wk * ex
+                h_eff, tens = glial_unit_ball_project(h_raw)
+                tens_ps = tens.mean(dim=(1, 2))
 
-            # Critically damped BAOAB on S^2 (mu = 6.0, alpha = 2.2, FP32 geometry)
-            v1 = _project_tangent_s2(s, v) + (0.5 * dt * self.mu) * torch.cross(s, h_eff, dim=-1)
-            s_mid = _cayley_s2_rotate(s, (0.25 * dt) * v1)
-            v1_t = _parallel_transport_s2(s, s_mid, v1)
-            theta = dt * 0.25 * (s_mid * h_eff).sum(dim=-1, keepdim=True)
-            v2 = damp * (torch.cos(theta) * v1_t + torch.sin(theta) * torch.cross(s_mid, v1_t, dim=-1))
-            s = _cayley_s2_rotate(s_mid, (0.25 * dt) * v2)
-            v2_t = _parallel_transport_s2(s_mid, s, v2)
-            v = _project_tangent_s2(s, v2_t + (0.5 * dt * self.mu) * torch.cross(s, h_eff, dim=-1))
+                # Critically damped BAOAB on S^2 (mu = 6.0, alpha = 2.2, FP32 geometry)
+                v1 = _project_tangent_s2(s, v) + (0.5 * dt * self.mu) * torch.cross(s, h_eff, dim=-1)
+                s_mid = _cayley_s2_rotate(s, (0.25 * dt) * v1)
+                v1_t = _parallel_transport_s2(s, s_mid, v1)
+                theta = dt * 0.25 * (s_mid * h_eff).sum(dim=-1, keepdim=True)
+                v2 = damp * (torch.cos(theta) * v1_t + torch.sin(theta) * torch.cross(s_mid, v1_t, dim=-1))
+                s = _cayley_s2_rotate(s_mid, (0.25 * dt) * v2)
+                v2_t = _parallel_transport_s2(s_mid, s, v2)
+                v = _project_tangent_s2(s, v2_t + (0.5 * dt * self.mu) * torch.cross(s, h_eff, dim=-1))
 
         eq_loss = (torch.cross(s, h_eff, dim=-1) ** 2).sum(dim=-1).mean() + (v ** 2).sum(dim=-1).mean() / self.mu
         fp_loss = ((s - s_prev) ** 2).sum(dim=-1).mean()
@@ -407,10 +427,20 @@ class BinocularS2VisualCortex(nn.Module):
     - Zero LayerNorm, zero BatchNorm, zero GroupNorm, zero buried MLPs.
     """
 
-    def __init__(self, c0: int = 4, c1: int = 5, k_ticks: int = 2, seed: int = 37) -> None:
+    def __init__(
+        self,
+        c0: int = 4,
+        c1: int = 5,
+        k_ticks: int = 2,
+        alpha: float = 2.2,
+        use_fused_cuda: bool = True,
+        seed: int = 37,
+    ) -> None:
         super().__init__()
         self.c0 = int(c0)
         self.c1 = int(c1)
+        self.alpha = float(alpha)
+        self.use_fused_cuda = bool(use_fused_cuda)
         d0 = self.c0 * 3
         d1 = self.c1 * 3
 
@@ -418,16 +448,22 @@ class BinocularS2VisualCortex(nn.Module):
             torch.manual_seed(seed)
             # Stage 0: Shared Siamese L/R V1 (24x24 -> 12x12)
             self.proj0 = nn.Conv2d(3, d0, kernel_size=3, stride=2, padding=1, bias=True)
-            self.stage0 = S2ConvStage(n_channels=self.c0, k_ticks=k_ticks, alpha=2.2, seed=seed + 1)
+            self.stage0 = S2ConvStage(
+                n_channels=self.c0, k_ticks=k_ticks, alpha=self.alpha, use_fused_cuda=self.use_fused_cuda, seed=seed + 1
+            )
 
             # Stage 1: Early binocular fusion (12x12 -> 6x6, cat([0.5*(sL+sR), sL x sR]))
             self.proj1 = nn.Conv2d(2 * d0, d1, kernel_size=3, stride=2, padding=1, bias=True)
-            self.stage1 = S2ConvStage(n_channels=self.c1, k_ticks=k_ticks, alpha=2.2, seed=seed + 17)
+            self.stage1 = S2ConvStage(
+                n_channels=self.c1, k_ticks=k_ticks, alpha=self.alpha, use_fused_cuda=self.use_fused_cuda, seed=seed + 17
+            )
 
             # Stage 2: 6x6 -> 6x6 factorized refinement
             self.proj2_dw = nn.Conv2d(d1, d1, kernel_size=3, padding=1, groups=d1, bias=False)
             self.proj2_pw = nn.Conv2d(d1, d1, kernel_size=1, bias=True)
-            self.stage2 = S2ConvStage(n_channels=self.c1, k_ticks=k_ticks, alpha=2.2, seed=seed + 37)
+            self.stage2 = S2ConvStage(
+                n_channels=self.c1, k_ticks=k_ticks, alpha=self.alpha, use_fused_cuda=self.use_fused_cuda, seed=seed + 37
+            )
 
         # Unburied linear readouts directly off settled 6x6 S^2 spins (6*c1 dims = 30 default)
         self.readout = nn.Linear(self.c1 * 6, len(VISION_CLASSES), bias=True)
