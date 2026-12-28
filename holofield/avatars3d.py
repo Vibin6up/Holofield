@@ -209,6 +209,7 @@ class HumanVisitorAvatar3D:
     wave_timer: float = 0.0
     pointing: bool = False
     held_kind: str = ""
+    held_timer: float = 0.0
     tunic_rgb: Tuple[float, float, float] = (0.20, 0.56, 0.78)
     head_rgb: Tuple[float, float, float] = (0.86, 0.70, 0.58)
 

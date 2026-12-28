@@ -251,6 +251,7 @@ class InteractiveWorld3D:
         self.visitor.wave_timer = 0.0
         self.visitor.pointing = False
         self.visitor.held_kind = ""
+        self.visitor.held_timer = 0.0
 
         # Default interactive room objects (slots 19..23)
         _set_prim(
@@ -646,6 +647,12 @@ class InteractiveWorld3D:
         self.marm_b.tail_phase = t * 2.4 + 1.1
         if self.visitor.wave_timer > 0.0:
             self.visitor.wave_timer = max(0.0, self.visitor.wave_timer - dt)
+            if self.visitor.wave_timer == 0.0:
+                self.visitor.pointing = False
+        if self.visitor.held_timer > 0.0:
+            self.visitor.held_timer = max(0.0, self.visitor.held_timer - dt)
+            if self.visitor.held_timer == 0.0:
+                self.visitor.held_kind = ""
 
         if self.closed_loop_3d:
             # Strict pixel-only closed loop + tactile bumper + genuine homeostatic reward
@@ -814,6 +821,7 @@ class InteractiveWorld3D:
             k = "fruit"
             _set_prim(self.world.prim_data, 0, slot, PRIM_SPHERE, (bx, 0.20, bz), (0.20, 0.20, 0.20), (0.95, 0.22, 0.18), tex_id=0, flags=FLAG_SOLID | FLAG_VISIBLE)
         self.visitor.held_kind = k
+        self.visitor.held_timer = 1.2
         self._dropped_count += 1
         self._last_object_kind = k
         self._sync_avatars()
@@ -977,8 +985,8 @@ _PORTAL3D_HTML = """<!doctype html>
   main { display:grid; grid-template-columns:minmax(320px,1.5fr) minmax(290px,1fr); gap:12px; padding:12px; max-width:1280px; margin:0 auto; }
   @media (max-width:860px) { main { grid-template-columns:1fr; } }
   .card { background:var(--card); border:1px solid var(--bd); border-radius:10px; padding:12px; display:flex; flex-direction:column; gap:10px; }
-  .view-wrap { position:relative; width:100%; border-radius:8px; overflow:hidden; border:1px solid var(--bd); background:#000; }
-  #view { display:block; width:100%; background:#000; image-rendering:auto; cursor:grab; touch-action:none; }
+  .view-wrap { position:relative; width:100%; border-radius:8px; overflow:hidden; border:1px solid var(--bd); background:#000; user-select:none; -webkit-user-select:none; -webkit-user-drag:none; }
+  #view { display:block; width:100%; background:#000; image-rendering:auto; cursor:grab; touch-action:none; user-select:none; -webkit-user-select:none; -webkit-user-drag:none; }
   #gaze-svg { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
   @keyframes gazePulse { 0%,100% { opacity:0.95; } 50% { opacity:0.45; } }
   .gaze-pulse { animation:gazePulse 1.4s ease-in-out infinite; }
@@ -1043,13 +1051,14 @@ _PORTAL3D_HTML = """<!doctype html>
       <button onclick="setMode('eye_a')" id="m-eye_a">Marmoset-A Eyes</button>
       <button onclick="setMode('eye_b')" id="m-eye_b">Marmoset-B Eyes</button>
       <button onclick="doControl('toggle')" id="btn-pause">Pause</button>
+      <button onclick="doControl('speed')" id="btn-speed">Speed: 1×</button>
       <button onclick="doControl('toggle_prelinguistic')" id="btn-pre">Mode: Language</button>
       <button onclick="toggleGaze()" id="btn-gaze" class="active">Gaze: ON</button>
       <button onclick="doControl('save')">Save</button>
       <button onclick="doControl('reset')">Reset Room</button>
     </div>
     <div class="view-wrap">
-      <img id="view" alt="3D World View" src="/api/3d/frame" />
+      <img id="view" draggable="false" alt="3D World View" src="/api/3d/frame" />
       <svg id="gaze-svg" viewBox="0 0 512 320" preserveAspectRatio="none"></svg>
     </div>
     <div>
@@ -1135,6 +1144,7 @@ async function setMode(mode) {
 async function doControl(cmd) {
   const r = await post("/api/3d/control", {cmd});
   if (cmd === "toggle") document.getElementById("btn-pause").textContent = r.paused ? "Resume" : "Pause";
+  if (cmd === "speed") document.getElementById("btn-speed").textContent = r.slow_mode ? "Speed: 0.5×" : "Speed: 1×";
   if (cmd === "toggle_prelinguistic") document.getElementById("btn-pre").textContent = r.prelinguistic_only ? "Mode: Pre-Ling (P0-P5)" : "Mode: Language";
 }
 function setCct(v) {
@@ -1160,14 +1170,42 @@ window.addEventListener("keydown", (e) => {
   else if (k === "e") mv(0, 0, 0, 0.16, 0);
 });
 let drag = null;
+let pendingYaw = 0;
+let pendingPitch = 0;
+let dragRaf = null;
 const view = document.getElementById("view");
-view.addEventListener("pointerdown", (e) => { drag = {x: e.clientX, y: e.clientY}; view.setPointerCapture(e.pointerId); });
-view.addEventListener("pointerup", () => { drag = null; });
+function endDrag() {
+  drag = null;
+  view.style.cursor = "grab";
+}
+function flushDragMove() {
+  dragRaf = null;
+  if (pendingYaw === 0 && pendingPitch === 0) return;
+  const dy = pendingYaw, dp = pendingPitch;
+  pendingYaw = 0;
+  pendingPitch = 0;
+  mv(0, 0, 0, dy, dp);
+}
+view.addEventListener("dragstart", (e) => e.preventDefault());
+view.addEventListener("pointerdown", (e) => {
+  e.preventDefault();
+  drag = {x: e.clientX, y: e.clientY, pid: e.pointerId};
+  view.style.cursor = "grabbing";
+  try { view.setPointerCapture(e.pointerId); } catch (_) {}
+});
+view.addEventListener("pointerup", endDrag);
+view.addEventListener("pointercancel", endDrag);
+view.addEventListener("lostpointercapture", endDrag);
+window.addEventListener("blur", endDrag);
 view.addEventListener("pointermove", (e) => {
   if (!drag) return;
+  e.preventDefault();
   const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
-  drag = {x: e.clientX, y: e.clientY};
-  mv(0, 0, 0, dx * 0.008, -dy * 0.006);
+  drag.x = e.clientX;
+  drag.y = e.clientY;
+  pendingYaw += dx * 0.008;
+  pendingPitch += -dy * 0.006;
+  if (dragRaf === null) dragRaf = requestAnimationFrame(flushDragMove);
 });
 let brainAutoScroll = true;
 let brainViewMode = "visual";
@@ -1360,6 +1398,8 @@ function renderPortalUI(s) {
   document.getElementById("pose-info").textContent =
     `A ${JSON.stringify(s.marm_a.pos)} | B ${JSON.stringify(s.marm_b.pos)} | Visitor present=${s.visitor.present} ${JSON.stringify(s.visitor.pos)}`;
   document.getElementById("btn-pre").textContent = s.prelinguistic_only ? "Mode: Pre-Ling (P0-P5)" : "Mode: Language";
+  const spBtn = document.getElementById("btn-speed");
+  if (spBtn && s.slow_mode !== undefined) spBtn.textContent = s.slow_mode ? "Speed: 0.5×" : "Speed: 1×";
 
   const unpinBtn = document.getElementById("btn-unpin");
   let snapA = s.brain_3d_a;
@@ -1532,6 +1572,7 @@ def create_3d_portal_server(
                 with world_lock:
                     st = portal.state_dict()
                 st["paused"] = state_flag["paused"]
+                st["slow_mode"] = float(state_flag["interval"]) > 0.18
                 self._send_json(st)
                 return
             if path == "/api/3d/frame":
@@ -1597,6 +1638,8 @@ def create_3d_portal_server(
                     cmd = str(req.get("cmd", ""))
                     if cmd == "toggle":
                         state_flag["paused"] = not state_flag["paused"]
+                    elif cmd == "speed":
+                        state_flag["interval"] = 0.24 if float(state_flag["interval"]) <= 0.18 else 0.12
                     elif cmd == "toggle_prelinguistic":
                         portal.prelinguistic_only = not portal.prelinguistic_only
                     elif cmd == "save":
@@ -1606,7 +1649,12 @@ def create_3d_portal_server(
                         portal.step()
                     elif cmd == "reset":
                         portal.reset()
-                    self._send_json({"ok": True, "paused": state_flag["paused"], **portal.state_dict()})
+                    self._send_json({
+                        "ok": True,
+                        "paused": state_flag["paused"],
+                        "slow_mode": float(state_flag["interval"]) > 0.18,
+                        **portal.state_dict(),
+                    })
                     return
             self._send_json({"ok": False, "reason": "NOT_FOUND"}, status=404)
 

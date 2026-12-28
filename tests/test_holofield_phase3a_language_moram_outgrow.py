@@ -314,6 +314,33 @@ class TestPhase3ALanguageMoRAMOutgrow(unittest.TestCase):
         ):
             self.assertIn(marker, _PORTAL3D_HTML)
 
+    def test_p3a_09_visitor_hand_clears_and_drag_fix_and_hysteresis(self) -> None:
+        portal = InteractiveWorld3D(seed=2026, device="cpu", closed_loop_3d=True)
+        portal.set_camera_mode("visitor")
+        portal.drop_object("fruit")
+        self.assertEqual(portal.visitor.held_kind, "fruit")
+        self.assertGreater(portal.visitor.held_timer, 0.0)
+        # Step ~1.6s -> held item clears automatically
+        for _ in range(20):
+            portal.step(dt=0.08, step_brain=False)
+        self.assertEqual(portal.visitor.held_kind, "")
+
+        # Wave/point also clears automatically after timer expires
+        portal.trigger_wave(duration=0.3)
+        self.assertTrue(portal.visitor.pointing)
+        for _ in range(8):
+            portal.step(dt=0.08, step_brain=False)
+        self.assertFalse(portal.visitor.pointing)
+
+        # Perceptual EMA + PFC goal-dwell hysteresis state initialized & active
+        self.assertIsNotNone(portal.brain_3d_a._ema_probs)
+        self.assertIsNotNone(portal.brain_3d_a._ema_bearing)
+        self.assertGreaterEqual(portal.brain_3d_a._commit_ticks, 0)
+
+        # Browser drag-hijack fix & speed toggle present in HTML
+        for marker in ('draggable="false"', "dragstart", "pointercancel", 'id="btn-speed"'):
+            self.assertIn(marker, _PORTAL3D_HTML)
+
 
 if __name__ == "__main__":
     unittest.main()

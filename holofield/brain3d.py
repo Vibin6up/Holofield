@@ -407,6 +407,10 @@ class EmbodiedMarmoset3D:
         self._turn_commit_ticks: int = 0
         self._forage_ticks: int = 0
         self._prev_action_idx: int = -1
+        self._ema_probs: Optional[np.ndarray] = None
+        self._ema_bearing: Optional[np.ndarray] = None
+        self._commit_action: int = -1
+        self._commit_ticks: int = 0
 
     @property
     def last_telemetry(self) -> Dict[str, object]:
@@ -444,8 +448,17 @@ class EmbodiedMarmoset3D:
         self._prev_log_lum_l = out.get("log_lum_l")  # type: ignore[assignment]
         self._prev_log_lum_r = out.get("log_lum_r")  # type: ignore[assignment]
 
-        probs = torch.sigmoid(out["logits"][0].float()).cpu().numpy()  # type: ignore[index]
-        bearing = out["bearing_xy"][0].float().cpu().numpy()  # type: ignore[index]
+        probs_raw = torch.sigmoid(out["logits"][0].float()).cpu().numpy()  # type: ignore[index]
+        bearing_raw = out["bearing_xy"][0].float().cpu().numpy()  # type: ignore[index]
+        if self._ema_probs is None or self._ema_bearing is None:
+            self._ema_probs = probs_raw.copy()
+            self._ema_bearing = bearing_raw.copy()
+        else:
+            # Leaky cortical evidence accumulation (~3-tick / ~350 ms fixation integration)
+            self._ema_probs = 0.65 * self._ema_probs + 0.35 * probs_raw
+            self._ema_bearing = 0.65 * self._ema_bearing + 0.35 * bearing_raw
+        probs = self._ema_probs
+        bearing = self._ema_bearing
         disp_mag = float(out["disparity"][0].item())  # type: ignore[index]
         glial_ps = float(out["glial_ps"][0].item())  # type: ignore[index]
 
@@ -569,20 +582,38 @@ class EmbodiedMarmoset3D:
         p_model = np.exp(logits) / np.sum(np.exp(logits))
         conf = float(p_model.max())
 
-        # Transition-compressed XOR cache (skip self-loops so 6,6,6... / 0,0,0... cannot lock)
+        # Transition-compressed XOR cache + PFC goal-dwell hysteresis (curbs erratic 10 Hz switching)
         if has_detection and not bumped and self._stuck_ticks < 4:
             ic = self.induction_cache.query(p_model, confidence=conf, max_blend=0.30)
             p_blend = ic["blended_probs"]
-            act_idx = int(np.argmax(p_blend)) if self._rng.random() > 0.12 else int(self._rng.choice(len(ACTIONS_3D), p=p_blend))
-            if act_idx != self._prev_action_idx:
-                self.induction_cache.observe(act_idx)
+            cand_idx = int(np.argmax(p_blend)) if (self._commit_ticks > 0 or self._rng.random() > 0.02) else int(self._rng.choice(len(ACTIONS_3D), p=p_blend))
             cache_depth = int(ic["max_depth"])
             cache_w = float(ic["blend_w"])
         else:
             p_blend = p_model
-            act_idx = int(np.argmax(p_blend))
+            cand_idx = int(np.argmax(p_blend))
             cache_depth = 0
             cache_w = 0.0
+
+        urgent = bool(bumped or reward_signal > 0.05 or nm["ne"] >= 0.72 or escaping or foraging)
+        if urgent:
+            self._commit_ticks = 0
+            act_idx = cand_idx
+        elif self._commit_ticks > 0 and 0 <= self._commit_action < len(ACTIONS_3D):
+            if cand_idx != self._commit_action and float(p_blend[cand_idx]) > float(p_blend[self._commit_action]) + 0.30:
+                act_idx = cand_idx
+                self._commit_action = act_idx
+                self._commit_ticks = 10
+            else:
+                act_idx = self._commit_action
+                self._commit_ticks -= 1
+        else:
+            act_idx = cand_idx
+            self._commit_action = act_idx
+            self._commit_ticks = 10
+
+        if has_detection and not bumped and self._stuck_ticks < 4 and act_idx != self._prev_action_idx:
+            self.induction_cache.observe(act_idx)
         self._prev_action_idx = act_idx
         act_name = ACTIONS_3D[act_idx]
 
