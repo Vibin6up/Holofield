@@ -52,6 +52,7 @@ from holofield.recursive_language import (
     ground_3d_telemetry_to_utterance,
 )
 from holofield.schema_compiler import SchemaCompiler, encode_relational_situation_key
+from holofield.sanctuary_transport import CircadianWeatherSim
 from holofield.vision3d import BinocularS2VisualCortex3D
 from holofield.warp_world3d import (
     FLAG_CLIMBABLE,
@@ -73,7 +74,71 @@ CameraMode = Literal["spectator", "visitor", "eye_a", "eye_b"]
 SLOT_MARM_A = 0
 SLOT_MARM_B = SLOT_MARM_A + MARMOSET_PRIM_COUNT  # 7
 SLOT_VISITOR = SLOT_MARM_B + MARMOSET_PRIM_COUNT  # 14
-SLOT_OBJECTS = SLOT_VISITOR + VISITOR_PRIM_COUNT  # 19 (19..31 = 13 interactive objects)
+SLOT_OBJECTS = SLOT_VISITOR + VISITOR_PRIM_COUNT  # 19 (legacy 2-agent default)
+
+# Canonical troop roster (owner_group=3 reserved for HumanVisitorAvatar3D)
+TROOP_ROSTER: Tuple[Dict[str, object], ...] = (
+    {
+        "name": "Momo",
+        "owner_group": 1,
+        "pos": (-0.90, 0.0, 0.72),
+        "yaw": math.pi * 0.85,
+        "fur_rgb": (0.64, 0.46, 0.30),
+        "face_rgb": (0.79, 0.65, 0.53),
+        "tail_rgb": (0.42, 0.34, 0.28),
+        "accent": "#f0b429",
+    },
+    {
+        "name": "Pip",
+        "owner_group": 2,
+        "pos": (0.90, 0.0, 0.78),
+        "yaw": -math.pi * 0.85,
+        "fur_rgb": (0.58, 0.54, 0.64),
+        "face_rgb": (0.80, 0.70, 0.66),
+        "tail_rgb": (0.40, 0.36, 0.46),
+        "accent": "#b388ff",
+    },
+    {
+        "name": "Kiki",
+        "owner_group": 4,
+        "pos": (-0.30, 0.0, 1.55),
+        "yaw": math.pi,
+        "fur_rgb": (0.76, 0.60, 0.34),
+        "face_rgb": (0.86, 0.74, 0.58),
+        "tail_rgb": (0.46, 0.38, 0.24),
+        "accent": "#39c5cf",
+    },
+    {
+        "name": "Luna",
+        "owner_group": 5,
+        "pos": (0.42, 0.0, 1.62),
+        "yaw": -math.pi * 0.92,
+        "fur_rgb": (0.48, 0.38, 0.36),
+        "face_rgb": (0.84, 0.78, 0.74),
+        "tail_rgb": (0.30, 0.24, 0.24),
+        "accent": "#f778ba",
+    },
+    {
+        "name": "Taro",
+        "owner_group": 6,
+        "pos": (-1.55, 0.0, 1.45),
+        "yaw": math.pi * 0.7,
+        "fur_rgb": (0.46, 0.40, 0.56),
+        "face_rgb": (0.78, 0.70, 0.72),
+        "tail_rgb": (0.32, 0.28, 0.40),
+        "accent": "#56d364",
+    },
+    {
+        "name": "Yuzu",
+        "owner_group": 7,
+        "pos": (1.55, 0.0, 1.45),
+        "yaw": -math.pi * 0.7,
+        "fur_rgb": (0.80, 0.68, 0.28),
+        "face_rgb": (0.88, 0.80, 0.62),
+        "tail_rgb": (0.50, 0.42, 0.18),
+        "accent": "#ffa657",
+    },
+)
 
 
 def _is_private_client(ip_str: str) -> bool:
@@ -110,6 +175,9 @@ class InteractiveWorld3D:
         closed_loop_3d: bool = True,
         prelinguistic_only: bool = False,
         vision3d_weights_path: str | Path | None = None,
+        troop_size: int = 2,
+        eye_size: int = 32,
+        day_length_sec: float = 900.0,
     ) -> None:
         self.seed = int(seed)
         if device is None:
@@ -120,10 +188,19 @@ class InteractiveWorld3D:
         self.checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir is not None else None
         self.closed_loop_3d = bool(closed_loop_3d)
         self.prelinguistic_only = bool(prelinguistic_only)
+        self.troop_size = max(2, min(len(TROOP_ROSTER), int(troop_size)))
+        self.eye_size = int(eye_size)
+        self.day_length_sec = max(10.0, float(day_length_sec))
+        self.slot_marm_base = 0
+        self.slot_visitor = self.troop_size * MARMOSET_PRIM_COUNT
+        self.slot_objects = self.slot_visitor + VISITOR_PRIM_COUNT
+        self.selected_eye_idx: int = 0
+        self.weather_sim = CircadianWeatherSim(day_length_sec=self.day_length_sec, seed=self.seed)
+        self._manual_cct: bool = False
         self.world = WarpWorld3D(
             batch_size=1,
-            height=32,
-            width=32,
+            height=self.eye_size,
+            width=self.eye_size,
             gamma_fov=1.6,
             room_half_w=3.2,
             room_half_d=3.2,
@@ -139,16 +216,21 @@ class InteractiveWorld3D:
             pragmatic_only=pragmatic_only,
             llm_config=llm_config,  # type: ignore[arg-type]
         )
-        # Shared eval BinocularS2VisualCortex3D (keeps VRAM <20 MiB); independent brains/memory per agent
+        # Shared eval BinocularS2VisualCortex3D (keeps VRAM low); independent brains/memory per agent
         self.vision3d_weights_loaded: bool = False
         self.vision3d = BinocularS2VisualCortex3D(
+            img_size=self.eye_size,
             use_fused_cuda=(dev == "cuda"),
             use_mono_kernel=(dev == "cuda"),
             seed=self.seed,
         ).to(dev)
-        wpath = Path(vision3d_weights_path) if vision3d_weights_path is not None else (
-            (self.checkpoint_dir / "vision3d.pt") if self.checkpoint_dir is not None else None
-        )
+        if vision3d_weights_path is not None:
+            wpath: Optional[Path] = Path(vision3d_weights_path)
+        elif self.checkpoint_dir is not None:
+            w64 = self.checkpoint_dir / f"vision3d_{self.eye_size}.pt"
+            wpath = w64 if w64.exists() else (self.checkpoint_dir / "vision3d.pt" if self.eye_size == 32 else None)
+        else:
+            wpath = None
         if wpath is not None and wpath.exists():
             state = torch.load(str(wpath), map_location=dev, weights_only=True)
             self.vision3d.load_state_dict(state)
@@ -163,33 +245,69 @@ class InteractiveWorld3D:
             mp.eval()
             self.motor_policy = mp
             self.motor3d_weights_loaded = True
-        self.brain_3d_a = EmbodiedMarmoset3D(
-            "Momo", vision3d=self.vision3d, motor_policy=self.motor_policy, seed=self.seed, device=dev
-        )
-        self.brain_3d_b = EmbodiedMarmoset3D(
-            "Pip", vision3d=self.vision3d, motor_policy=self.motor_policy, seed=self.seed + 17, device=dev
-        )
-        if self.checkpoint_dir is not None:
-            self.brain_3d_a.load_checkpoint(self.checkpoint_dir / "brain_3d_a.json")
-            self.brain_3d_b.load_checkpoint(self.checkpoint_dir / "brain_3d_b.json")
-        self._vel_a: Tuple[float, float, float] = (0.0, 0.0, 0.0)
-        self._vel_b: Tuple[float, float, float] = (0.0, 0.0, 0.0)
-        self._bumped_a: bool = False
-        self._bumped_b: bool = False
-        self._reward_a: float = 0.0
-        self._reward_b: float = 0.0
+
+        self.troop_accents: List[str] = []
+        self.brains_3d: List[EmbodiedMarmoset3D] = []
+        self.marmosets: List[MarmosetAvatar3D] = []
+        self.word_caches: List[BitwiseXORInductionCache] = []
+        self._vels: List[Tuple[float, float, float]] = []
+        self._bumpeds: List[bool] = []
+        self._rewards: List[float] = []
+        self._last_actions: List[str] = []
+        self._eyes_l: List[Tensor] = []
+        self._eyes_r: List[Tensor] = []
+        for idx in range(self.troop_size):
+            spec = TROOP_ROSTER[idx]
+            name = str(spec["name"])
+            self.troop_accents.append(str(spec["accent"]))
+            br = EmbodiedMarmoset3D(
+                name,
+                vision3d=self.vision3d,
+                motor_policy=self.motor_policy,
+                seed=self.seed + idx * 17,
+                img_size=self.eye_size,
+                device=dev,
+            )
+            if self.checkpoint_dir is not None:
+                ckpt_file = self.checkpoint_dir / (
+                    "brain_3d_a.json" if idx == 0 else ("brain_3d_b.json" if idx == 1 else f"brain_3d_{name.lower()}.json")
+                )
+                br.load_checkpoint(ckpt_file)
+            self.brains_3d.append(br)
+            self.marmosets.append(
+                MarmosetAvatar3D(
+                    name=name,
+                    owner_group=int(spec["owner_group"]),  # type: ignore[arg-type]
+                    pos=spec["pos"],  # type: ignore[arg-type]
+                    body_yaw=float(spec["yaw"]),  # type: ignore[arg-type]
+                    fur_rgb=spec["fur_rgb"],  # type: ignore[arg-type]
+                    face_rgb=spec["face_rgb"],  # type: ignore[arg-type]
+                    tail_rgb=spec["tail_rgb"],  # type: ignore[arg-type]
+                )
+            )
+            self.word_caches.append(BitwiseXORInductionCache(window_size=256, n_symbols=8))
+            self._vels.append((0.0, 0.0, 0.0))
+            self._bumpeds.append(False)
+            self._rewards.append(0.0)
+            self._last_actions.append("")
+            self._eyes_l.append(torch.zeros((self.eye_size, self.eye_size, 3), dtype=torch.float32))
+            self._eyes_r.append(torch.zeros((self.eye_size, self.eye_size, 3), dtype=torch.float32))
+
+        # Backward-compat aliases for Momo (index 0) and Pip (index 1)
+        self.brain_3d_a = self.brains_3d[0]
+        self.brain_3d_b = self.brains_3d[1]
+        self.marm_a = self.marmosets[0]
+        self.marm_b = self.marmosets[1]
+        self.word_cache_a = self.word_caches[0]
+        self.word_cache_b = self.word_caches[1]
         self._spawn_rng = __import__("random").Random(self.seed + 707)
         self.codec_3d = RecursiveGHRRCodec(n_blocks=512, seed=self.seed)
         self.moram = ProductKeyMoRAM(n_half=128, slot_dim=32, max_slots_per_bucket=4, seed=self.seed)
         self.schema_compiler = SchemaCompiler(self.moram, d_k=32)
-        self.word_cache_a = BitwiseXORInductionCache(window_size=256, n_symbols=8)
-        self.word_cache_b = BitwiseXORInductionCache(window_size=256, n_symbols=8)
         self._dialogue_3d: List[Dict[str, object]] = []
         self._attention_log: List[Dict[str, object]] = []
         self._tick_snapshots: Dict[int, Dict[str, object]] = {}
         self._custom_aliases_3d: Dict[str, Tuple[str, ...]] = {}
-        self._last_action_a: str = ""
-        self._last_action_b: str = ""
         if self.checkpoint_dir is not None:
             pbkc_path = self.checkpoint_dir / "moram.pbkc"
             if pbkc_path.exists():
@@ -212,28 +330,10 @@ class InteractiveWorld3D:
                     pass
         self.cct_kelvin: float = 5500.0
         self.camera_mode: CameraMode = "spectator"
-        self.cam_pos: Tuple[float, float, float] = (0.0, 1.35, -2.55)
+        self.cam_pos: Tuple[float, float, float] = (0.0, 1.45, -2.70)
         self.cam_yaw: float = 0.0
-        self.cam_pitch: float = -0.26
+        self.cam_pitch: float = -0.28
 
-        self.marm_a = MarmosetAvatar3D(
-            name="Momo",
-            owner_group=1,
-            pos=(-0.78, 0.0, 0.72),
-            body_yaw=math.pi * 0.85,
-            fur_rgb=(0.64, 0.46, 0.30),
-            face_rgb=(0.79, 0.65, 0.53),
-            tail_rgb=(0.42, 0.34, 0.28),
-        )
-        self.marm_b = MarmosetAvatar3D(
-            name="Pip",
-            owner_group=2,
-            pos=(0.82, 0.0, 0.78),
-            body_yaw=-math.pi * 0.85,
-            fur_rgb=(0.58, 0.54, 0.64),
-            face_rgb=(0.80, 0.70, 0.66),
-            tail_rgb=(0.40, 0.36, 0.46),
-        )
         self.visitor = HumanVisitorAvatar3D(
             present=False,
             owner_group=3,
@@ -242,29 +342,28 @@ class InteractiveWorld3D:
             pitch=-0.16,
         )
 
-        self._next_obj_slot: int = SLOT_OBJECTS + 5
+        self._next_obj_slot: int = self.slot_objects + 6
         self._tick: int = 0
-        self._eye_a_l = torch.zeros((32, 32, 3), dtype=torch.float32)
-        self._eye_a_r = torch.zeros((32, 32, 3), dtype=torch.float32)
-        self._eye_b_l = torch.zeros((32, 32, 3), dtype=torch.float32)
-        self._eye_b_r = torch.zeros((32, 32, 3), dtype=torch.float32)
+        self._eye_a_l = self._eyes_l[0]
+        self._eye_a_r = self._eyes_r[0]
+        self._eye_b_l = self._eyes_l[1]
+        self._eye_b_r = self._eyes_r[1]
         self._dropped_count: int = 0
         self._last_object_kind: str = "fruit"
         self.reset()
 
     def reset(self) -> None:
         self._tick = 0
+        self._manual_cct = False
         self.cct_kelvin = 5500.0
         self.world.prim_data.zero_()
         self.world.set_illuminant_cct(self.cct_kelvin, light_pos=(0.6, 2.3, -0.4), ambient=0.34)
-        self.marm_a.pos = (-0.78, 0.0, 0.72)
-        self.marm_a.body_yaw = math.pi * 0.85
-        self.marm_a.head_yaw = 0.0
-        self.marm_a.head_pitch = 0.0
-        self.marm_b.pos = (0.82, 0.0, 0.78)
-        self.marm_b.body_yaw = -math.pi * 0.85
-        self.marm_b.head_yaw = 0.0
-        self.marm_b.head_pitch = 0.0
+        for idx, marm in enumerate(self.marmosets):
+            spec = TROOP_ROSTER[idx]
+            marm.pos = spec["pos"]  # type: ignore[assignment]
+            marm.body_yaw = float(spec["yaw"])  # type: ignore[arg-type]
+            marm.head_yaw = 0.0
+            marm.head_pitch = 0.0
         self.visitor.present = (self.camera_mode == "visitor")
         self.visitor.pos = (0.0, 0.88, -1.75)
         self.visitor.yaw = 0.0
@@ -274,43 +373,50 @@ class InteractiveWorld3D:
         self.visitor.held_kind = ""
         self.visitor.held_timer = 0.0
 
-        # Default interactive room objects (slots 19..23)
+        # Default interactive sanctuary objects (slots self.slot_objects + 0..5)
+        so = self.slot_objects
         _set_prim(
-            self.world.prim_data, 0, SLOT_OBJECTS + 0, PRIM_SPHERE,
+            self.world.prim_data, 0, so + 0, PRIM_SPHERE,
             (-0.12, 0.22, 1.05), (0.22, 0.22, 0.22), (0.94, 0.22, 0.18),
             tex_id=0, flags=FLAG_SOLID | FLAG_VISIBLE, owner_group=0,
         )
         _set_prim(
-            self.world.prim_data, 0, SLOT_OBJECTS + 1, PRIM_CYLINDER,
+            self.world.prim_data, 0, so + 1, PRIM_CYLINDER,
             (1.18, 0.28, 1.25), (0.16, 0.28, 0.0), (0.18, 0.48, 0.94),
             tex_id=3, flags=FLAG_SOLID | FLAG_VISIBLE, owner_group=0,
         )
         _set_prim(
-            self.world.prim_data, 0, SLOT_OBJECTS + 2, PRIM_SLATTED_FENCE,
+            self.world.prim_data, 0, so + 2, PRIM_SLATTED_FENCE,
             (-1.15, 0.36, -0.15), (0.68, 0.36, 0.04), (0.64, 0.46, 0.28),
             tex_id=2, flags=FLAG_SOLID | FLAG_VISIBLE, aux14=0.22, owner_group=0,
         )
         _set_prim(
-            self.world.prim_data, 0, SLOT_OBJECTS + 3, PRIM_RAMP,
+            self.world.prim_data, 0, so + 3, PRIM_RAMP,
             (-1.85, 0.14, 1.15), (0.48, 0.14, 0.65), (0.56, 0.58, 0.62),
             tex_id=3, flags=FLAG_CLIMBABLE | FLAG_VISIBLE, owner_group=0,
         )
         _set_prim(
-            self.world.prim_data, 0, SLOT_OBJECTS + 4, PRIM_BOX,
+            self.world.prim_data, 0, so + 4, PRIM_BOX,
             (1.65, 0.22, -0.35), (0.16, 0.22, 0.16), (0.96, 0.74, 0.18),
             tex_id=0, flags=FLAG_SOLID | FLAG_VISIBLE | FLAG_EMISSIVE, owner_group=0,
         )
-        self._next_obj_slot = SLOT_OBJECTS + 5
+        # Cozy warm hearth / shelter beacon in indoor corner (x < -0.5, z < -0.5)
+        _set_prim(
+            self.world.prim_data, 0, so + 5, PRIM_SPHERE,
+            (-2.15, 0.18, -1.75), (0.20, 0.20, 0.20), (1.00, 0.48, 0.12),
+            tex_id=0, flags=FLAG_VISIBLE | FLAG_EMISSIVE, owner_group=0,
+        )
+        self._next_obj_slot = so + 6
         self._sync_avatars()
         self._render_marmoset_eyes()
 
     def _sync_avatars(self) -> None:
-        self.marm_a.write_to_prim_data(self.world.prim_data, 0, SLOT_MARM_A)
-        self.marm_b.write_to_prim_data(self.world.prim_data, 0, SLOT_MARM_B)
-        self.visitor.write_to_prim_data(self.world.prim_data, 0, SLOT_VISITOR)
+        for idx, marm in enumerate(self.marmosets):
+            marm.write_to_prim_data(self.world.prim_data, 0, self.slot_marm_base + idx * MARMOSET_PRIM_COUNT)
+        self.visitor.write_to_prim_data(self.world.prim_data, 0, self.slot_visitor)
 
     def _render_marmoset_eyes(self) -> None:
-        for marm, is_a in ((self.marm_a, True), (self.marm_b, False)):
+        for idx, marm in enumerate(self.marmosets):
             eye_c, wyaw, wpitch, verg = marm.eye_pose()
             self.world.agent_state[0, 0] = eye_c[0]
             self.world.agent_state[0, 1] = eye_c[1]
@@ -319,12 +425,12 @@ class InteractiveWorld3D:
             self.world.agent_state[0, 7] = wpitch
             self.world.agent_state[0, 8] = verg
             el, er = self.world.render_binocular(ignore_group=marm.owner_group)
-            if is_a:
-                self._eye_a_l = el[0].detach().cpu().clone()
-                self._eye_a_r = er[0].detach().cpu().clone()
-            else:
-                self._eye_b_l = el[0].detach().cpu().clone()
-                self._eye_b_r = er[0].detach().cpu().clone()
+            self._eyes_l[idx] = el[0].detach().cpu().clone()
+            self._eyes_r[idx] = er[0].detach().cpu().clone()
+        self._eye_a_l = self._eyes_l[0]
+        self._eye_a_r = self._eyes_r[0]
+        self._eye_b_l = self._eyes_l[1]
+        self._eye_b_r = self._eyes_r[1]
 
     def _aim_marmoset_at(self, marm: MarmosetAvatar3D, target: Tuple[float, float, float], dt: float) -> None:
         dx = target[0] - marm.pos[0]
@@ -348,8 +454,9 @@ class InteractiveWorld3D:
         if self.checkpoint_dir is None:
             return {"ok": False, "reason": "NO_CHECKPOINT_DIR"}
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
-        self.brain_3d_a.save_checkpoint(self.checkpoint_dir / "brain_3d_a.json")
-        self.brain_3d_b.save_checkpoint(self.checkpoint_dir / "brain_3d_b.json")
+        for idx, br in enumerate(self.brains_3d):
+            fname = "brain_3d_a.json" if idx == 0 else ("brain_3d_b.json" if idx == 1 else f"brain_3d_{br.name.lower()}.json")
+            br.save_checkpoint(self.checkpoint_dir / fname)
         self.moram.export_pbkc(self.checkpoint_dir / "moram.pbkc")
         aliases_path = self.checkpoint_dir / "aliases_3d.json"
         tmp_a = aliases_path.with_suffix(".tmp")
@@ -389,8 +496,8 @@ class InteractiveWorld3D:
         nz = max(-bz, min(bz, old_z + cmd_vz * dt))
         hit_obs = False
 
-        # Collide gently against slatted fence (slot SLOT_OBJECTS + 2)
-        f_row = self.world.prim_data[0, SLOT_OBJECTS + 2]
+        # Collide gently against slatted fence (slot self.slot_objects + 2)
+        f_row = self.world.prim_data[0, self.slot_objects + 2]
         if int(f_row[0].item() + 0.5) == PRIM_SLATTED_FENCE and (int(f_row[11].item() + 0.5) & FLAG_VISIBLE) != 0:
             fx, fz = float(f_row[1].item()), float(f_row[3].item())
             ex, ez = float(f_row[4].item()) + 0.24, float(f_row[6].item()) + 0.24
@@ -403,12 +510,15 @@ class InteractiveWorld3D:
                     nz = fz + (ez if dz >= 0.0 else -ez)
 
         # Keep marmosets from clipping through each other
-        pdx, pdz = nx - other_marm.pos[0], nz - other_marm.pos[2]
-        pd = math.hypot(pdx, pdz)
-        if 1e-4 < pd < 0.48:
-            hit_obs = True
-            nx = other_marm.pos[0] + pdx * (0.48 / pd)
-            nz = other_marm.pos[2] + pdz * (0.48 / pd)
+        for peer in self.marmosets:
+            if peer is marm:
+                continue
+            pdx, pdz = nx - peer.pos[0], nz - peer.pos[2]
+            pd = math.hypot(pdx, pdz)
+            if 1e-4 < pd < 0.48:
+                hit_obs = True
+                nx = peer.pos[0] + pdx * (0.48 / pd)
+                nz = peer.pos[2] + pdz * (0.48 / pd)
 
         nx = max(-bx, min(bx, nx))
         nz = max(-bz, min(bz, nz))
@@ -426,14 +536,14 @@ class InteractiveWorld3D:
     def _check_consume_reward(self, marm: MarmosetAvatar3D, brain_3d: EmbodiedMarmoset3D) -> float:
         reward = 0.0
         # Fruit (slot 0)
-        fr = self.world.prim_data[0, SLOT_OBJECTS + 0]
+        fr = self.world.prim_data[0, self.slot_objects + 0]
         if math.hypot(marm.pos[0] - float(fr[1].item()), marm.pos[2] - float(fr[3].item())) < 0.58:
             brain_3d.brain.drives.hunger = max(0.0, brain_3d.brain.drives.hunger - 0.45)
             reward += 0.50
             fr[1] = self._spawn_rng.uniform(-1.6, 1.6)
             fr[3] = self._spawn_rng.uniform(0.35, 1.8)
         # Drink (slot 1)
-        dr = self.world.prim_data[0, SLOT_OBJECTS + 1]
+        dr = self.world.prim_data[0, self.slot_objects + 1]
         if math.hypot(marm.pos[0] - float(dr[1].item()), marm.pos[2] - float(dr[3].item())) < 0.58:
             brain_3d.brain.drives.thirst = max(0.0, brain_3d.brain.drives.thirst - 0.45)
             reward += 0.50
@@ -604,12 +714,12 @@ class InteractiveWorld3D:
         tan_hf = float(self.world.tan_half_fov)
         inv_sinh = (1.0 / math.sinh(gamma_fov)) if gamma_fov > 1e-4 else 0.0
         out: List[Dict[str, object]] = []
-        for cid, marm, telem in (
-            ("A", self.marm_a, self.brain_3d_a.last_telemetry),
-            ("B", self.marm_b, self.brain_3d_b.last_telemetry),
-        ):
+        for idx, (marm, br) in enumerate(zip(self.marmosets, self.brains_3d)):
+            telem = br.last_telemetry
             if not telem:
                 continue
+            cid = "A" if idx == 0 else ("B" if idx == 1 else str(idx))
+            accent = self.troop_accents[idx] if idx < len(self.troop_accents) else "#f0b429"
             eye_c, wyaw, wpitch, _ = marm.eye_pose()
             action = str(telem.get("action", "EXPLORE_SCAN"))
             top_raw = telem.get("top_classes", [])
@@ -658,6 +768,7 @@ class InteractiveWorld3D:
                 {
                     "id": cid,
                     "name": marm.name,
+                    "color": accent,
                     "action": action,
                     "focus_label": focus_label,
                     "focus_prob": focus_prob,
@@ -693,8 +804,17 @@ class InteractiveWorld3D:
         self._tick += 1
         t = self._tick * dt
 
-        self.marm_a.tail_phase = t * 2.1
-        self.marm_b.tail_phase = t * 2.4 + 1.1
+        ws = self.weather_sim.step(dt=dt)
+        if not self._manual_cct:
+            self.cct_kelvin = float(ws["cct_kelvin"])  # type: ignore[arg-type]
+            sun_e = float(ws["sun_elev"])  # type: ignore[arg-type]
+            amb = 0.20 + 0.20 * max(0.0, sun_e)
+            lx = 1.8 * math.sin(float(ws["phase"]) * 2.0 * math.pi)  # type: ignore[arg-type]
+            ly = 1.6 + 1.1 * max(0.0, sun_e)
+            self.world.set_illuminant_cct(self.cct_kelvin, light_pos=(lx, ly, -0.4), ambient=amb)
+
+        for idx, marm in enumerate(self.marmosets):
+            marm.tail_phase = t * (2.1 + 0.2 * idx) + idx * 0.9
         if self.visitor.wave_timer > 0.0:
             self.visitor.wave_timer = max(0.0, self.visitor.wave_timer - dt)
             if self.visitor.wave_timer == 0.0:
@@ -705,65 +825,55 @@ class InteractiveWorld3D:
                 self.visitor.held_kind = ""
 
         if self.closed_loop_3d:
-            # Strict pixel-only closed loop + tactile bumper + genuine homeostatic reward + live MoRAM schema hint
-            hint_a = self._query_schema_hint(self.brain_3d_a)
-            hint_b = self._query_schema_hint(self.brain_3d_b)
-            ta = self.brain_3d_a.perceive_and_act(
-                self._eye_a_l, self._eye_a_r, self._vel_a,
-                dt=dt, prelinguistic_only=self.prelinguistic_only,
-                bumped=self._bumped_a, reward_signal=self._reward_a,
-                head_pitch_curr=self.marm_a.head_pitch, head_yaw_curr=self.marm_a.head_yaw,
-                schema_hint=hint_a,
-            )
-            tb = self.brain_3d_b.perceive_and_act(
-                self._eye_b_l, self._eye_b_r, self._vel_b,
-                dt=dt, prelinguistic_only=self.prelinguistic_only,
-                bumped=self._bumped_b, reward_signal=self._reward_b,
-                head_pitch_curr=self.marm_b.head_pitch, head_yaw_curr=self.marm_b.head_yaw,
-                schema_hint=hint_b,
-            )
-            vax, vay, vaz, self._bumped_a = self._apply_motor(self.marm_a, self.marm_b, ta["motor"], dt)  # type: ignore[arg-type]
-            vbx, vby, vbz, self._bumped_b = self._apply_motor(self.marm_b, self.marm_a, tb["motor"], dt)  # type: ignore[arg-type]
-            self._vel_a = (vax, vay, vaz)
-            self._vel_b = (vbx, vby, vbz)
-            self._reward_a = self._check_consume_reward(self.marm_a, self.brain_3d_a)
-            self._reward_b = self._check_consume_reward(self.marm_b, self.brain_3d_b)
-            self.marm_a.vergence = self.brain_3d_a.oculomotor.vergence
-            self.marm_b.vergence = self.brain_3d_b.oculomotor.vergence
-
-            # Compile verified positive consumption episodes into ProductKeyMoRAM
-            for telem_x, rew_x in ((ta, self._reward_a), (tb, self._reward_b)):
-                if rew_x > 0.1:
-                    act_x = str(telem_x.get("action", "APPROACH_FOOD"))
+            # Strict pixel-only closed loop + Sanctuary thermal/wet/pain interoception + live MoRAM schema hint
+            telems: List[Dict[str, object]] = []
+            logged_event = False
+            for idx, (marm, br) in enumerate(zip(self.marmosets, self.brains_3d)):
+                under_roof = bool(marm.pos[0] < -0.4 and marm.pos[2] < -0.2)
+                amb_t = self.weather_sim.ambient_temp_for(under_roof)
+                imp = 0.45 if self._bumpeds[idx] else 0.0
+                hint = self._query_schema_hint(br)
+                tx = br.perceive_and_act(
+                    self._eyes_l[idx], self._eyes_r[idx], self._vels[idx],
+                    dt=dt, prelinguistic_only=self.prelinguistic_only,
+                    bumped=self._bumpeds[idx], reward_signal=self._rewards[idx],
+                    head_pitch_curr=marm.head_pitch, head_yaw_curr=marm.head_yaw,
+                    schema_hint=hint,
+                    ambient_temp_c=amb_t,
+                    raining=self.weather_sim.raining,
+                    snowing=self.weather_sim.snowing,
+                    under_roof=under_roof,
+                    impact_impulse=imp,
+                    day_length_sec=self.day_length_sec,
+                )
+                telems.append(tx)
+                peer = self.marmosets[(idx + 1) % self.troop_size]
+                vx, vy, vz, bmp = self._apply_motor(marm, peer, tx["motor"], dt)  # type: ignore[arg-type]
+                self._vels[idx] = (vx, vy, vz)
+                self._bumpeds[idx] = bmp
+                self._rewards[idx] = self._check_consume_reward(marm, br)
+                marm.vergence = br.oculomotor.vergence
+                if self._rewards[idx] > 0.1:
+                    act_x = str(tx.get("action", "APPROACH_FOOD"))
                     goal_x = "drink" if "DRINK" in act_x else "food"
                     self.schema_compiler.compile_episode(goal_x, "center", False, "normal", act_x, True)
+                act_s = str(tx.get("action", ""))
+                if act_s != self._last_actions[idx] or self._bumpeds[idx] or self._rewards[idx] > 0.1 or (self._tick % 6 == 0):
+                    ev = "eat" if self._rewards[idx] > 0.1 else ("bump" if self._bumpeds[idx] else ("switch" if act_s != self._last_actions[idx] else ""))
+                    self._log_attention(tx, event=ev)
+                    logged_event = True
+                self._last_actions[idx] = act_s
 
-            # Tick-aligned attention log (every 6 ticks, or immediately on action change / bump / reward)
-            act_a = str(ta.get("action", ""))
-            act_b = str(tb.get("action", ""))
-            logged_event = False
-            if act_a != self._last_action_a or self._bumped_a or self._reward_a > 0.1 or (self._tick % 6 == 0):
-                ev = "eat" if self._reward_a > 0.1 else ("bump" if self._bumped_a else ("switch" if act_a != self._last_action_a else ""))
-                self._log_attention(ta, event=ev)
-                logged_event = True
-            if act_b != self._last_action_b or self._bumped_b or self._reward_b > 0.1 or (self._tick % 6 == 0):
-                ev = "eat" if self._reward_b > 0.1 else ("bump" if self._bumped_b else ("switch" if act_b != self._last_action_b else ""))
-                self._log_attention(tb, event=ev)
-                logged_event = True
-            self._last_action_a = act_a
-            self._last_action_b = act_b
-
-            # Grounded 3D Micro-English utterances synced to tick (never 2D room dialogue!)
             emitted_utt = False
             if step_brain and not self.prelinguistic_only:
-                if self._tick % 24 == 1 or (self._reward_a > 0.1):
-                    self._emit_grounded_utterance(ta, self.word_cache_a)
-                    emitted_utt = True
-                elif self._tick % 24 == 13 or (self._reward_b > 0.1):
-                    self._emit_grounded_utterance(tb, self.word_cache_b)
-                    emitted_utt = True
+                slot_mod = self.troop_size * 12
+                for idx in range(self.troop_size):
+                    if self._rewards[idx] > 0.1 or (self._tick % slot_mod == idx * 12 + 1):
+                        self._emit_grounded_utterance(telems[idx], self.word_caches[idx])
+                        emitted_utt = True
+                        break
             if logged_event or emitted_utt:
-                self._record_tick_snapshot(ta, tb, tick=self._tick)
+                self._record_tick_snapshot(telems[0], telems[1], tick=self._tick)
         else:
             # Legacy scripted sway/gaze mode (kept for backward-compat Phase 2C tests)
             self.marm_a.pos = (-0.78 + 0.14 * math.sin(t * 0.45), 0.0, 0.72 + 0.10 * math.cos(t * 0.35))
@@ -775,10 +885,11 @@ class InteractiveWorld3D:
                 self.marm_a.right_hand_reach = (reach_boost, 0.34 + 0.06 * math.sin(t * 5.0), 0.18)
                 self.marm_b.left_hand_reach = (reach_boost, 0.34 + 0.06 * math.cos(t * 5.0), -0.18)
             else:
+                so = self.slot_objects
                 fruit = (
-                    float(self.world.prim_data[0, SLOT_OBJECTS, 1].item()),
-                    float(self.world.prim_data[0, SLOT_OBJECTS, 2].item()),
-                    float(self.world.prim_data[0, SLOT_OBJECTS, 3].item()),
+                    float(self.world.prim_data[0, so, 1].item()),
+                    float(self.world.prim_data[0, so, 2].item()),
+                    float(self.world.prim_data[0, so, 3].item()),
                 )
                 target_a = fruit if (self._tick // 18) % 2 == 0 else (self.marm_b.pos[0], 0.52, self.marm_b.pos[2])
                 target_b = fruit if (self._tick // 18) % 2 == 1 else (self.marm_a.pos[0], 0.52, self.marm_a.pos[2])
@@ -844,10 +955,15 @@ class InteractiveWorld3D:
         self._render_marmoset_eyes()
 
     def set_cct(self, kelvin: float) -> float:
+        self._manual_cct = True
         self.cct_kelvin = max(2200.0, min(7500.0, float(kelvin)))
         self.world.set_illuminant_cct(self.cct_kelvin, light_pos=(0.6, 2.3, -0.4), ambient=0.34)
         self._render_marmoset_eyes()
         return self.cct_kelvin
+
+    def select_eye(self, idx: int) -> int:
+        self.selected_eye_idx = max(0, min(self.troop_size - 1, int(idx)))
+        return self.selected_eye_idx
 
     def drop_object(self, kind: str = "fruit") -> Dict[str, object]:
         k = str(kind).strip().lower()
@@ -862,7 +978,7 @@ class InteractiveWorld3D:
         bz = max(-self.world.room_half_d + 0.35, min(self.world.room_half_d - 0.35, oz + dist * math.cos(yaw)))
 
         slot = self._next_obj_slot
-        self._next_obj_slot = SLOT_OBJECTS + ((slot - SLOT_OBJECTS + 1) % (MAX_PRIMS - SLOT_OBJECTS))
+        self._next_obj_slot = self.slot_objects + ((slot - self.slot_objects + 1) % max(1, MAX_PRIMS - self.slot_objects))
         if k == "drink":
             _set_prim(self.world.prim_data, 0, slot, PRIM_CYLINDER, (bx, 0.26, bz), (0.15, 0.26, 0.0), (0.18, 0.50, 0.96), tex_id=3, flags=FLAG_SOLID | FLAG_VISIBLE)
         elif k == "cube":
@@ -944,14 +1060,15 @@ class InteractiveWorld3D:
         return res
 
     def render_view_png(self, width: int = 512, height: int = 320) -> bytes:
+        scale_e = max(2, 128 // max(16, self.eye_size))
         if self.camera_mode == "eye_a":
-            bar = torch.full((32, 2, 3), 0.12, dtype=torch.float32)
-            pair = torch.cat([self._eye_a_l, bar, self._eye_a_r], dim=1)
-            return encode_rgb_png(_upscale_nearest(pair, scale=4))
+            bar = torch.full((self.eye_size, 2, 3), 0.12, dtype=torch.float32)
+            pair = torch.cat([self._eyes_l[0], bar, self._eyes_r[0]], dim=1)
+            return encode_rgb_png(_upscale_nearest(pair, scale=scale_e))
         if self.camera_mode == "eye_b":
-            bar = torch.full((32, 2, 3), 0.12, dtype=torch.float32)
-            pair = torch.cat([self._eye_b_l, bar, self._eye_b_r], dim=1)
-            return encode_rgb_png(_upscale_nearest(pair, scale=4))
+            bar = torch.full((self.eye_size, 2, 3), 0.12, dtype=torch.float32)
+            pair = torch.cat([self._eyes_l[1], bar, self._eyes_r[1]], dim=1)
+            return encode_rgb_png(_upscale_nearest(pair, scale=scale_e))
         if self.camera_mode == "visitor":
             rgb = self.world.render_camera(
                 self.visitor.pos,
@@ -973,14 +1090,32 @@ class InteractiveWorld3D:
         return encode_rgb_png(rgb)
 
     def render_eyes_png(self) -> bytes:
-        bar = torch.full((32, 2, 3), 0.16, dtype=torch.float32)
-        mid = torch.full((32, 6, 3), 0.08, dtype=torch.float32)
+        scale_e = max(2, 128 // max(16, self.eye_size))
+        bar = torch.full((self.eye_size, 2, 3), 0.16, dtype=torch.float32)
+        if self.troop_size > 2:
+            # Stream ONLY the selected marmoset's L|R stereo eyes (saves browser & LAN bandwidth!)
+            idx = max(0, min(self.troop_size - 1, int(self.selected_eye_idx)))
+            pair = torch.cat([self._eyes_l[idx], bar, self._eyes_r[idx]], dim=1)
+            return encode_rgb_png(_upscale_nearest(pair, scale=scale_e))
+        mid = torch.full((self.eye_size, 6, 3), 0.08, dtype=torch.float32)
         strip = torch.cat(
-            [self._eye_a_l, bar, self._eye_a_r, mid, self._eye_b_l, bar, self._eye_b_r], dim=1
+            [self._eyes_l[0], bar, self._eyes_r[0], mid, self._eyes_l[1], bar, self._eyes_r[1]], dim=1
         )
-        return encode_rgb_png(_upscale_nearest(strip, scale=4))
+        return encode_rgb_png(_upscale_nearest(strip, scale=scale_e))
 
     def state_dict(self) -> Dict[str, object]:
+        troop_list = [
+            {
+                "idx": idx,
+                "name": marm.name,
+                "color": self.troop_accents[idx],
+                "pos": [round(x, 3) for x in marm.pos],
+                "yaw": round(marm.body_yaw + marm.head_yaw, 3),
+                "pitch": round(marm.head_pitch, 3),
+                "telemetry": br.last_telemetry,
+            }
+            for idx, (marm, br) in enumerate(zip(self.marmosets, self.brains_3d))
+        ]
         return {
             "tick": self._tick,
             "step": self.brain_world.step_num,
@@ -992,6 +1127,11 @@ class InteractiveWorld3D:
             "prelinguistic_only": self.prelinguistic_only,
             "vision3d_trained": self.vision3d_weights_loaded,
             "motor3d_trained": self.motor3d_weights_loaded,
+            "troop_size": self.troop_size,
+            "eye_size": self.eye_size,
+            "selected_eye_idx": self.selected_eye_idx,
+            "troop": troop_list,
+            "weather": self.weather_sim.state_dict(),
             "brain_3d_a": self.brain_3d_a.last_telemetry,
             "brain_3d_b": self.brain_3d_b.last_telemetry,
             "dropped_count": self._dropped_count,
@@ -1094,6 +1234,7 @@ _PORTAL3D_HTML = """<!doctype html>
   <div class="row">
     <span class="pill" id="stat-mode">mode: spectator</span>
     <span class="pill" id="stat-tick">tick: 0</span>
+    <span class="pill" id="stat-weather">sky: -</span>
     <span class="pill" id="stat-warp">warp: -</span>
   </div>
 </header>
@@ -1116,7 +1257,10 @@ _PORTAL3D_HTML = """<!doctype html>
       <svg id="gaze-svg" viewBox="0 0 512 320" preserveAspectRatio="none"></svg>
     </div>
     <div>
-      <div class="mut" style="margin-bottom:4px;">Live Stereo Retina Strip: Momo (L|R) &nbsp;&nbsp; Pip (L|R)</div>
+      <div class="row" style="justify-content:space-between; margin-bottom:4px;">
+        <span class="mut" id="eyes-lbl">Live Stereo Retina (selected): Momo (L|R)</span>
+        <div class="row" id="eye-pills" style="gap:4px;"></div>
+      </div>
       <img id="eyes" alt="Marmoset Stereo Eyes" src="/api/3d/eyes" />
     </div>
     <div class="row" style="justify-content:space-between;">
@@ -1318,7 +1462,7 @@ function renderGazeOverlay(s) {
   const parts = [];
   for (const g of s.gaze_overlay) {
     if (!g.target_uv) continue;
-    const col = g.id === "A" ? "#f0b429" : "#b388ff";
+    const col = g.color || (g.id === "A" ? "#f0b429" : "#b388ff");
     const tx = Math.max(12, Math.min(500, g.target_uv[0] * 512));
     const ty = Math.max(14, Math.min(306, g.target_uv[1] * 320));
     if (g.eye_uv) {
@@ -1375,9 +1519,9 @@ function buildBar(label, val, color) {
   return `<div class="bar-row"><span>${label}</span><div class="bar-track"><div class="bar-fill" style="width:${(v * 100).toFixed(0)}%;background:${color};"></div></div><span>${v.toFixed(2)}</span></div>`;
 }
 
-function buildAttnCard(side, b) {
-  const isA = side === "A";
-  const accent = isA ? "#f0b429" : "#b388ff";
+function buildAttnCard(side, b, accentOverride) {
+  const isA = side === "A" || side === 0;
+  const accent = accentOverride || (isA ? "#f0b429" : "#b388ff");
   const name = (b && b.name) ? b.name : (isA ? "Momo" : "Pip");
   const action = (b && b.action) ? String(b.action) : "WARMUP";
   const shortAct = action.replace("APPROACH_", "GO ").replace("DETOUR_OBSTACLE", "DETOUR").replace("TRACK_PARTNER", "PARTNER").replace("EXPLORE_SCAN", "SCAN");
@@ -1388,6 +1532,9 @@ function buildAttnCard(side, b) {
   const pills = [];
   if (b && b.bumped) pills.push(`<span class="ev-pill bump">BUMP</span>`);
   if (b && Number(b.reward || 0) > 0.1) pills.push(`<span class="ev-pill eat">EAT</span>`);
+  if (b && Number(b.pain_nociception || 0) > 0.2) pills.push(`<span class="ev-pill bump">HURT</span>`);
+  if (b && Number(b.coat_wetness || 0) > 0.25) pills.push(`<span class="attn-act">WET ${Math.round(Number(b.coat_wetness)*100)}%</span>`);
+  if (b && b.body_temp_c !== undefined) pills.push(`<span class="attn-act">${Number(b.body_temp_c).toFixed(0)}°C</span>`);
 
   const chips = OBJ_META.map(m => {
     const d = detMap[m.key];
@@ -1404,7 +1551,7 @@ function buildAttnCard(side, b) {
     return `<div class="chip${lit ? " lit" : ""}" style="opacity:${op};border-color:${bd};box-shadow:${glow};background:${bg};"><span class="c-lbl">${m.label}</span><span class="c-val">${pct}</span></div>`;
   }).join("");
 
-  return `<div class="attn-card ${isA ? "a" : "b"}">` +
+  return `<div class="attn-card" style="border-top:3px solid ${accent};">` +
     `<div class="attn-top"><span class="attn-name" style="color:${accent};">${esc(name)}</span><span class="attn-act">${esc(shortAct)}</span>${pills.join("")}</div>` +
     `<div class="chip-grid">${chips}</div>` +
     `<div class="radar-wrap">${buildRadarSvg(b, focusKey, accent)}</div>` +
@@ -1429,29 +1576,59 @@ function resolveSnapshot(s, tk) {
   return best || (keys.length ? snaps[String(keys[keys.length - 1])] : null);
 }
 
+function selectEye(idx) {
+  post("/api/3d/select_eye", {idx: Number(idx)});
+}
 function renderPortalUI(s) {
   lastState = s;
   document.getElementById("stat-mode").textContent = "mode: " + s.camera_mode;
-  document.getElementById("stat-tick").textContent = "tick: " + s.tick + " · step: " + s.step;
+  document.getElementById("stat-tick").textContent = "tick: " + s.tick + " · eyes: " + (s.eye_size || 32) + "px";
   document.getElementById("stat-warp").textContent = "warp: " + (s.warp_enabled ? "CUDA" : "CPU");
+  if (s.weather) {
+    const w = s.weather;
+    const skyIcon = w.is_day ? "☀" : "☾";
+    document.getElementById("stat-weather").textContent =
+      `${skyIcon} D${w.day_index + 1} · ${w.weather} · ${w.outdoor_temp_c}°C (Hearth ${w.indoor_hearth_temp_c}°C)`;
+  }
+    const ep = document.getElementById("eye-pills");
+  if (ep && s.troop && s.troop.length > 2) {
+    const sel = Number(s.selected_eye_idx || 0);
+    ep.innerHTML = s.troop.map(m =>
+      `<button style="font-size:11px;padding:2px 7px;${m.idx === sel ? 'border-color:' + m.color + ';color:' + m.color + ';' : ''}" onclick="selectEye(${m.idx})">${esc(m.name)}</button>`
+    ).join("");
+    const sm = s.troop[sel] || s.troop[0];
+    document.getElementById("eyes-lbl").textContent = `Live Stereo Retina (${s.eye_size}×${s.eye_size} foveated): ${sm.name} (L|R)`;
+  }
+  const ct = document.getElementById("chat-tgt");
+  if (ct && s.troop && s.troop.length && ct.options.length !== s.troop.length + 1) {
+    const prev = ct.value;
+    ct.innerHTML = `<option value="both">All (${s.troop.length})</option>` +
+      s.troop.map((m, i) => `<option value="${i === 0 ? "A" : (i === 1 ? "B" : m.name)}">${esc(m.name)}</option>`).join("");
+    if (prev) ct.value = prev;
+  }
   renderGazeOverlay(s);
 
   const log = document.getElementById("chat-log");
   const chatNearBottom = (log.scrollHeight - log.scrollTop - log.clientHeight) < 40;
   log.innerHTML = (s.dialogue || []).map(d => {
     const sp = String(d.speaker || "");
+    const tObj = (s.troop || []).find(m => m.name === sp);
     const cls = sp === "Human" ? "human" : ((sp === "Momo" || sp.endsWith("A")) ? "a" : "b");
+    const bdStyle = tObj ? ` style="border-left:3px solid ${tObj.color};"` : "";
     const hasTk = d.tick !== undefined && d.tick !== null;
     const tkVal = hasTk ? Number(d.tick) : null;
     const isPin = hasTk && pinnedTick !== null && tkVal === pinnedTick;
     const tk = hasTk ? `<span class="tk">[${d.tick}]</span>` : "";
     const clickAttr = hasTk ? `data-tick="${tkVal}" onclick="pinTick(${tkVal})"` : "";
-    return `<div class="msg ${cls}${isPin ? " pinned" : ""}" ${clickAttr}>${tk}<b>${esc(sp)}</b>: ${esc(d.text)}</div>`;
+    return `<div class="msg ${cls}${isPin ? " pinned" : ""}"${bdStyle} ${clickAttr}>${tk}<b>${esc(sp)}</b>: ${esc(d.text)}</div>`;
   }).join("");
   if (chatNearBottom && pinnedTick === null) log.scrollTop = log.scrollHeight;
 
   document.getElementById("pose-info").textContent =
-    `Momo ${JSON.stringify(s.marm_a.pos)} | Pip ${JSON.stringify(s.marm_b.pos)} | Visitor present=${s.visitor.present} ${JSON.stringify(s.visitor.pos)}`;
+    (s.troop && s.troop.length > 2
+      ? s.troop.map(m => `${m.name} [${m.pos[0]},${m.pos[2]}]`).join(" | ")
+      : `Momo ${JSON.stringify(s.marm_a.pos)} | Pip ${JSON.stringify(s.marm_b.pos)}`)
+    + ` | Visitor=${s.visitor.present}`;
   document.getElementById("btn-pre").textContent = s.prelinguistic_only ? "Mode: Pre-Ling (P0-P5)" : "Mode: Language";
   const spBtn = document.getElementById("btn-speed");
   if (spBtn && s.slow_mode !== undefined) spBtn.textContent = s.slow_mode ? "Speed: 0.5×" : "Speed: 1×";
@@ -1474,9 +1651,15 @@ function renderPortalUI(s) {
   }
 
   document.getElementById("brain-hdr").textContent =
-    `3D Visual Attention (vision: ${s.vision3d_trained ? "trained" : "init"} · motor: ${s.motor3d_trained ? "trained" : "reflex"} · MoRAM: ${s.moram_facts || 0})`;
-  document.getElementById("attention-board").innerHTML =
-    buildAttnCard("A", snapA) + buildAttnCard("B", snapB);
+    `3D Visual Attention (${(s.troop || []).length || 2} troop · ${s.eye_size || 32}px · vision: ${s.vision3d_trained ? "trained" : "init"} · MoRAM: ${s.moram_facts || 0})`;
+  if (pinnedTick === null && s.troop && s.troop.length > 2) {
+    document.getElementById("attention-board").innerHTML = s.troop.map(m =>
+      buildAttnCard(m.idx, m.telemetry, m.color)
+    ).join("");
+  } else {
+    document.getElementById("attention-board").innerHTML =
+      buildAttnCard("A", snapA) + buildAttnCard("B", snapB);
+  }
 
   const blog = document.getElementById("brain-log");
   const prevScroll = blog.scrollTop;
@@ -1522,6 +1705,9 @@ def create_3d_portal_server(
     enable_rule_flips: bool = False,
     pragmatic_only: bool = False,
     llm_config: object | None = None,
+    troop_size: int = 2,
+    eye_size: int = 32,
+    day_length_sec: float = 900.0,
 ):
     """Create a zero-dependency private-LAN + CSRF-guarded 3D Observatory Portal server."""
     portal = InteractiveWorld3D(
@@ -1531,6 +1717,9 @@ def create_3d_portal_server(
         llm_config=llm_config,
         enable_rule_flips=enable_rule_flips,
         pragmatic_only=pragmatic_only,
+        troop_size=troop_size,
+        eye_size=eye_size,
+        day_length_sec=day_length_sec,
     )
     world_lock = threading.RLock()
     csrf_token = secrets.token_hex(16)
@@ -1684,6 +1873,10 @@ def create_3d_portal_server(
                 if path == "/api/3d/cct":
                     k = portal.set_cct(float(req.get("kelvin", 5500.0)))
                     self._send_json({"ok": True, "cct_kelvin": k})
+                    return
+                if path == "/api/3d/select_eye":
+                    idx = portal.select_eye(int(req.get("idx", 0)))
+                    self._send_json({"ok": True, "selected_eye_idx": idx})
                     return
                 if path == "/api/3d/chat":
                     res = portal.human_say(str(req.get("text", "")), target=str(req.get("target", "both")))

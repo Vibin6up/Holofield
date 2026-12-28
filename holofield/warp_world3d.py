@@ -52,7 +52,7 @@ PRIM_SLATTED_FENCE: int = 4
 PRIM_RAMP: int = 5
 PRIM_PARTNER_HEAD: int = 6
 
-MAX_PRIMS: int = 32
+MAX_PRIMS: int = 64
 FLAG_SOLID: int = 1
 FLAG_CLIMBABLE: int = 2
 FLAG_ANIMATE: int = 4
@@ -404,7 +404,7 @@ if _HAS_WARP:
                 alb_b = 0.52
 
         # Intersect up to 32 dynamic primitives
-        for p in range(32):
+        for p in range(64):
             h = _wp_hit_prim(ro, rd, prim_data, b, p, ignore_group)
             if h[0] > 0.01 and h[0] < best_t:
                 best_t = h[0]
@@ -510,7 +510,7 @@ if _HAS_WARP:
         shadow = float(1.0)
         if ndotl > 0.001 and emissive == 0:
             sro = hp_pos + hn * 0.025
-            for p in range(32):
+            for p in range(64):
                 if p != hit_p:
                     sh = _wp_hit_prim(sro, ldir, prim_data, b, p, 0)
                     if sh[0] > 0.01 and sh[0] < dist_l - 0.03:
@@ -642,7 +642,7 @@ if _HAS_WARP:
                 alb_g = 0.49
                 alb_b = 0.52
 
-        for p in range(32):
+        for p in range(64):
             h = _wp_hit_prim(ro, rd, prim_data, b, p, ignore_group)
             if h[0] > 0.01 and h[0] < best_t:
                 best_t = h[0]
@@ -741,7 +741,7 @@ if _HAS_WARP:
         shadow = float(1.0)
         if ndotl > 0.001 and emissive == 0:
             sro = hp_pos + hn * 0.025
-            for p in range(32):
+            for p in range(64):
                 if p != hit_p:
                     sh = _wp_hit_prim(sro, ldir, prim_data, b, p, 0)
                     if sh[0] > 0.01 and sh[0] < dist_l - 0.03:
@@ -809,7 +809,7 @@ if _HAS_WARP:
 
         # Collision sliding & ramp height query
         floor_y = float(0.0)
-        for p in range(32):
+        for p in range(64):
             kind = int(prim_data[b, p, 0] + 0.5)
             flags = int(prim_data[b, p, 11] + 0.5)
             if kind == 0 or (flags & 8) == 0:

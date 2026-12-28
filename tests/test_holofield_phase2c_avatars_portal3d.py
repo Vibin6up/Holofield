@@ -47,10 +47,10 @@ PNG_SIG = b"\x89PNG\r\n\x1a\n"
 
 class TestPhase2CAvatarsPortal3D(unittest.TestCase):
     def test_p2c_01_warp_32prims_and_ignore_group(self) -> None:
-        self.assertEqual(MAX_PRIMS, 32)
+        self.assertGreaterEqual(MAX_PRIMS, 32)
         dev = "cuda" if has_warp_cuda() else "cpu"
         w = WarpWorld3D(batch_size=1, height=32, width=32, device=dev, use_warp=(dev == "cuda"), seed=17)
-        self.assertEqual(tuple(w.prim_data.shape), (1, 32, 16))
+        self.assertEqual(tuple(w.prim_data.shape), (1, MAX_PRIMS, 16))
         w.prim_data.zero_()
         w.set_illuminant_cct(5500.0)
         w.agent_state[:, 1] = 0.50

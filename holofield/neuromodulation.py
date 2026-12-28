@@ -62,7 +62,7 @@ class YagishitaEligibilityTrace:
 
 @dataclass
 class HomeostaticDrives:
-    """Three separate interoceptive meters: Hunger, Thirst, and Sleep Pressure (A / P_sleep)."""
+    """Interoceptive meters: Hunger, Thirst, Sleep Pressure, Thermal Comfort, Wetness & Pain."""
 
     hunger: float = 0.25
     thirst: float = 0.25
@@ -71,9 +71,22 @@ class HomeostaticDrives:
     weights: Tuple[float, float, float] = (1.0, 1.0, 1.0)
     n_exp: float = 4.0
     m_exp: float = 2.0
+    # Stage S1 Sanctuary interoceptive state (defaults thermoneutral, dry, pain-free)
+    body_temp_c: float = 25.0
+    temp_target_c: float = 25.0
+    coat_wetness: float = 0.0
+    pain_nociception: float = 0.0
+    circadian_phase: float = 0.25  # 0=midnight, 0.25=dawn, 0.5=noon, 0.75=dusk
 
     def as_vector(self) -> List[float]:
         return [self.hunger, self.thirst, self.sleep_pressure]
+
+    def thermal_discomfort(self) -> float:
+        """0.0 inside [target-3C, target+3C], scaling linearly to 1.0 over 15C beyond band."""
+        dev = abs(float(self.body_temp_c) - float(self.temp_target_c))
+        if dev <= 3.0:
+            return 0.0
+        return min(1.0, (dev - 3.0) / 15.0)
 
     def drive_cost(self) -> float:
         """Keramati & Gutkin (2014) convex multi-drive potential D(H) = m * (sum w_i |h_i - h_i*|^n)^(1/m)."""
@@ -83,9 +96,82 @@ class HomeostaticDrives:
             acc += w * (abs(h - hs) ** self.n_exp)
         return self.m_exp * (acc ** (1.0 / self.m_exp))
 
+    def extended_drive_cost(self) -> float:
+        """Homeostatic cost including thermal discomfort, coat wetness & fall/impact pain."""
+        return (
+            self.drive_cost()
+            + 0.85 * self.thermal_discomfort()
+            + 0.55 * max(0.0, min(1.0, float(self.coat_wetness)))
+            + 1.40 * max(0.0, min(1.0, float(self.pain_nociception)))
+        )
+
     def step_metabolism(self, dh: float = 0.02, dt: float = 0.025) -> None:
         self.hunger = min(1.0, self.hunger + dh)
         self.thirst = min(1.0, self.thirst + dt)
+
+    def step_environment(
+        self,
+        ambient_temp_c: float,
+        *,
+        raining: bool = False,
+        snowing: bool = False,
+        under_roof: bool = True,
+        impact_impulse: float = 0.0,
+        dt: float = 0.08,
+        day_length_sec: float = 900.0,
+    ) -> Dict[str, float]:
+        """Advance physical thermal, wetness, fall-pain & circadian interoception."""
+        dt_f = max(1e-4, float(dt))
+        cost_prev = self.extended_drive_cost()
+        self.circadian_phase = (float(self.circadian_phase) + dt_f / max(10.0, float(day_length_sec))) % 1.0
+        sun_elev = -math.cos(2.0 * math.pi * self.circadian_phase)
+
+        # Wetness rises in open rain/snow and dries fastest under a warm roof (hearth)
+        if (raining or snowing) and not under_roof:
+            wet_rate = 0.09 if raining else 0.05
+            self.coat_wetness = min(1.0, float(self.coat_wetness) + wet_rate * dt_f)
+        else:
+            dry_base = 0.06 if (under_roof and float(ambient_temp_c) >= 22.0) else (0.03 if under_roof else 0.015)
+            self.coat_wetness = max(0.0, float(self.coat_wetness) - dry_base * dt_f)
+
+        # Effective temperature feels colder when wet; buffered slightly by metabolic warmth
+        eff_temp = float(ambient_temp_c) - 5.0 * float(self.coat_wetness)
+        relax = 1.0 - math.exp(-0.08 * dt_f)
+        self.body_temp_c = float(self.body_temp_c) + relax * (eff_temp - float(self.body_temp_c))
+
+        # Fall/collision nociception (real physical consequence for slips & hard bumps)
+        imp = max(0.0, float(impact_impulse))
+        self.pain_nociception = float(self.pain_nociception) * math.exp(-0.5 * dt_f)
+        if imp > 0.35:
+            self.pain_nociception = min(1.0, self.pain_nociception + min(1.0, (imp - 0.35) * 0.65))
+
+        # Slightly higher sleep pressure accumulation at night
+        if sun_elev < 0.0:
+            self.sleep_pressure = min(1.0, float(self.sleep_pressure) + 0.0008 * dt_f)
+
+        cost_curr = self.extended_drive_cost()
+        return {
+            "cost_prev": float(cost_prev),
+            "cost_curr": float(cost_curr),
+            "reward_delta": float(cost_prev - cost_curr),
+            "thermal_discomfort": float(self.thermal_discomfort()),
+            "coat_wetness": float(self.coat_wetness),
+            "pain_nociception": float(self.pain_nociception),
+            "body_temp_c": float(self.body_temp_c),
+            "circadian_phase": float(self.circadian_phase),
+        }
+
+    def as_sanctuary_dict(self) -> Dict[str, float]:
+        return {
+            "hunger": round(float(self.hunger), 4),
+            "thirst": round(float(self.thirst), 4),
+            "sleep_pressure": round(float(self.sleep_pressure), 4),
+            "body_temp_c": round(float(self.body_temp_c), 2),
+            "thermal_discomfort": round(float(self.thermal_discomfort()), 4),
+            "coat_wetness": round(float(self.coat_wetness), 4),
+            "pain_nociception": round(float(self.pain_nociception), 4),
+            "circadian_phase": round(float(self.circadian_phase), 4),
+        }
 
 
 def compute_vta_rpe(

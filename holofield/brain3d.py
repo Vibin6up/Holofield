@@ -269,6 +269,7 @@ def train_vision3d_on_warp(
     *,
     steps: int = 200,
     batch_size: int = 64,
+    img_size: int | None = None,
     lr: float = 2.5e-3,
     seed: int = 202601,
     device: str | None = None,
@@ -277,10 +278,11 @@ def train_vision3d_on_warp(
     """Train BinocularS2VisualCortex3D directly on WarpWorld3D stereo batches & audit."""
     dev = device or ("cuda" if has_warp_cuda() else "cpu")
     model = model.to(dev)
+    sz = int(img_size) if img_size is not None else int(model.img_size)
     world = WarpWorld3D(
         batch_size=int(batch_size),
-        height=32,
-        width=32,
+        height=sz,
+        width=sz,
         gamma_fov=1.6,
         room_half_w=3.2,
         room_half_d=3.2,
@@ -342,7 +344,7 @@ def train_vision3d_on_warp(
 
         # Von Kries 2200K vs 7500K matched scenes
         vb_vk = val_batches[0]
-        audit_blind = CleverHansAuditor.probe_blindfold(model, (4, 32, 32, 3))
+        audit_blind = CleverHansAuditor.probe_blindfold(model, (4, sz, sz, 3))
         audit_vk = CleverHansAuditor.probe_chromatic_shift(
             model, vb_vk["eye_l"], vb_vk["eye_r"], rgb_gain=(1.35, 1.00, 0.65)
         )
@@ -387,20 +389,24 @@ class EmbodiedMarmoset3D:
         motor_policy: MarmosetMotorPolicy3D | None = None,
         *,
         seed: int = 101,
+        img_size: int = 32,
         device: str | None = None,
     ) -> None:
         self.name = name
         self.seed = int(seed)
+        self.img_size = int(img_size)
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.brain = MarmosetBrain(name=name, layer=2, seed=seed, spatial_dim=3)
         if vision3d is None:
             self.vision3d = BinocularS2VisualCortex3D(
+                img_size=self.img_size,
                 use_fused_cuda=(self.device == "cuda"),
                 use_mono_kernel=(self.device == "cuda"),
                 seed=seed,
             ).to(self.device)
         else:
             self.vision3d = vision3d
+            self.img_size = int(getattr(vision3d, "img_size", self.img_size))
         self.vision3d.eval()
         self.motor_policy: Optional[MarmosetMotorPolicy3D] = motor_policy
         if self.motor_policy is not None:
@@ -448,6 +454,12 @@ class EmbodiedMarmoset3D:
         head_pitch_curr: float = 0.0,
         head_yaw_curr: float = 0.0,
         schema_hint: Optional[str] = None,
+        ambient_temp_c: float = 25.0,
+        raining: bool = False,
+        snowing: bool = False,
+        under_roof: bool = True,
+        impact_impulse: float = 0.0,
+        day_length_sec: float = 900.0,
     ) -> Dict[str, object]:
         """Step closed-loop perception -> memory -> neuromod -> XOR cache -> 3D motor command."""
         self.step_count += 1
@@ -536,14 +548,23 @@ class EmbodiedMarmoset3D:
             self._forage_ticks = 0
         self._prev_bumped = bool(bumped)
 
-        # Homeostatic drives + 4-neuromodulator quadrant + NE invalidation on bump/stuck
+        # Homeostatic drives + Sanctuary interoception + 4-neuromodulator quadrant
         self.brain.drives.step_metabolism(dh=0.0012, dt=0.0015)
+        env_res = self.brain.drives.step_environment(
+            ambient_temp_c=float(ambient_temp_c),
+            raining=bool(raining),
+            snowing=bool(snowing),
+            under_roof=bool(under_roof),
+            impact_impulse=float(impact_impulse),
+            dt=dt,
+            day_length_sec=float(day_length_sec),
+        )
         pred_err = max(glial_ps, min(1.5, voe_max * 0.35))
-        tactile_shock = 1.6 if (bumped or self._stuck_ticks >= 6) else 0.0
+        tactile_shock = 1.6 if (bumped or self._stuck_ticks >= 6 or env_res["pain_nociception"] > 0.25) else 0.0
         nm = self.brain.neuromod.update(
             pred_err=pred_err,
-            value_now=float(reward_signal) - self.brain.drives.drive_cost(),
-            drive_cost=self.brain.drives.drive_cost(),
+            value_now=float(reward_signal) - self.brain.drives.extended_drive_cost(),
+            drive_cost=self.brain.drives.extended_drive_cost(),
             surprise_shock=max(tactile_shock, max(0.0, voe_max - 1.2)),
         )
         if nm["ne"] >= 0.55:
@@ -638,8 +659,17 @@ class EmbodiedMarmoset3D:
         self._prev_action_idx = act_idx
         act_name = ACTIONS_3D[act_idx]
 
-        # OpAL* update using genuine homeostatic reward + mild progress drop
-        rpe = max(-0.5, min(0.8, float(reward_signal) + (self._prev_err - pred_err) - (0.15 if bumped else 0.0)))
+        # OpAL* update using genuine homeostatic reward + thermal/wet/pain delta + mild progress drop
+        rpe = max(
+            -0.8,
+            min(
+                0.8,
+                float(reward_signal)
+                + 0.35 * float(env_res["reward_delta"])
+                + (self._prev_err - pred_err)
+                - (0.15 if bumped else 0.0),
+            ),
+        )
         self.brain.opal.update(act_idx, rpe)
 
         # Map action + visual bearing into bounded 3D motor command
@@ -741,6 +771,12 @@ class EmbodiedMarmoset3D:
             "serotonin": round(nm["serotonin"], 3),
             "hunger": round(self.brain.drives.hunger, 3),
             "thirst": round(self.brain.drives.thirst, 3),
+            "body_temp_c": round(float(env_res["body_temp_c"]), 2),
+            "thermal_discomfort": round(float(env_res["thermal_discomfort"]), 3),
+            "coat_wetness": round(float(env_res["coat_wetness"]), 3),
+            "pain_nociception": round(float(env_res["pain_nociception"]), 3),
+            "under_roof": bool(under_roof),
+            "circadian_phase": round(float(env_res["circadian_phase"]), 4),
             "active_slots": active_slots,
             "cache_depth": cache_depth,
             "cache_w": round(cache_w, 3),

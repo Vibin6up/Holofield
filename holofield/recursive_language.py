@@ -65,6 +65,17 @@ LEXICON_3D_EXTRA: Tuple[str, ...] = (
     "caution",
     "momo",
     "pip",
+    "kiki",
+    "luna",
+    "warm",
+    "cold",
+    "wet",
+    "rain",
+    "snow",
+    "inside",
+    "outside",
+    "fire",
+    "hurt",
 )
 
 RECURSIVE_ROLES: Tuple[str, ...] = (
@@ -102,6 +113,17 @@ EXTRA_WORD_ROLE: Dict[str, str] = {
     "caution": "ATTR",
     "momo": "WHO",
     "pip": "WHO",
+    "kiki": "WHO",
+    "luna": "WHO",
+    "warm": "ATTR",
+    "cold": "ATTR",
+    "wet": "ATTR",
+    "rain": "OBJ",
+    "snow": "OBJ",
+    "inside": "WHERE",
+    "outside": "WHERE",
+    "fire": "OBJ",
+    "hurt": "ATTR",
 }
 
 FORCE_TYPES: Tuple[str, ...] = ("ASSERT", "ASK", "CMD", "GREET")
@@ -560,6 +582,11 @@ def ground_3d_telemetry_to_utterance(
     hunger = float(telem.get("hunger", 0.3))
     thirst = float(telem.get("thirst", 0.3))
     reward = float(telem.get("reward", 0.0))
+    pain = float(telem.get("pain_nociception", 0.0))
+    thermal_disc = float(telem.get("thermal_discomfort", 0.0))
+    wetness = float(telem.get("coat_wetness", 0.0))
+    body_temp = float(telem.get("body_temp_c", 25.0))
+    under_roof = bool(telem.get("under_roof", True))
 
     dist_word = "near" if z_fix < 0.95 else "far"
     seen_map: Dict[str, Dict[str, object]] = {}
@@ -588,7 +615,19 @@ def ground_3d_telemetry_to_utterance(
     roles: Dict[str, str] = {"WHO": "me"}
     wave: Optional[Tensor] = None
 
-    if reward > 0.1:
+    if pain > 0.35:
+        candidates = ["hurt caution", "not go there"]
+        roles = {"ATTR": "hurt", "EPIST": "caution"}
+    elif wetness > 0.45:
+        candidates = ["wet rain outside", "go inside fire"]
+        roles = {"ATTR": "wet", "OBJ": "rain", "WHERE": "outside"}
+    elif thermal_disc > 0.35 and body_temp < 22.0:
+        candidates = ["cold outside", "need warm fire inside"]
+        roles = {"ATTR": "cold", "WHERE": "outside"}
+    elif thermal_disc <= 0.05 and under_roof and wetness < 0.1 and reward <= 0.1 and bumped is False and not seen_map:
+        candidates = ["warm fire inside", "safe inside here"]
+        roles = {"ATTR": "warm", "OBJ": "fire", "WHERE": "inside"}
+    elif reward > 0.1:
         tgt = "food" if action == "APPROACH_FOOD" else ("drink" if action == "APPROACH_DRINK" else "food")
         tgt_w = _maybe_alias(tgt)
         candidates = [f"me eat {tgt_w} yes", f"me take {tgt_w} done"]

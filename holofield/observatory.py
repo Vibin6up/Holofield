@@ -1474,6 +1474,9 @@ def main(argv: List[str] | None = None) -> None:
     parser.add_argument("--pragmatic-only", action="store_true", help="Pure pragmatic language rewards (zero perceptual-target grading)")
     parser.add_argument("--pixel-only", action="store_true", help="Drive perception strictly from binocular 24x24 RGB eyes (zero symbolic coordinates)")
     parser.add_argument("--world", type=str, choices=("2room", "4room", "3d"), default="", help="Optional room layout override (2room, 4room, or 3d portal)")
+    parser.add_argument("--troop", type=int, default=4, help="Number of marmosets in --world 3d (2..6, default 4: Momo, Pip, Kiki, Luna)")
+    parser.add_argument("--eye-size", type=int, default=64, help="Stereo eye resolution in --world 3d (32 or 64)")
+    parser.add_argument("--day-length", type=float, default=900.0, help="Circadian day/night cycle length in seconds (default 900 = 15 min)")
     parser.add_argument("--llm-mock", action="store_true", help="Enable offline deterministic mock Qwen advisor")
     parser.add_argument("--llm-url", type=str, default="", help="Optional OpenAI-compatible local LLM base URL (e.g. http://127.0.0.1:11434/v1)")
     parser.add_argument("--llm-model", type=str, default="qwen2.5:7b", help="Model name for --llm-url")
@@ -1510,6 +1513,9 @@ def main(argv: List[str] | None = None) -> None:
                 enable_rule_flips=args.rule_flips,
                 pragmatic_only=args.pragmatic_only,
                 llm_config=llm_cfg,
+                troop_size=max(2, min(6, int(args.troop))),
+                eye_size=int(args.eye_size),
+                day_length_sec=float(args.day_length),
             )
             display_ip = detect_lan_ip() if bind_host == "0.0.0.0" else bind_host
             print(f"Holofield 3D Portal live at http://{display_ip}:{args.port}/ (private LAN/loopback only, Ctrl+C to stop)")
