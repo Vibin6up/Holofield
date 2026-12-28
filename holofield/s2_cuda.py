@@ -71,7 +71,7 @@ def _load_s2_cuda_ext(device: torch.device | str | int | None = None):
     try:
         build_dir = REPO_ROOT / ".holofield_state" / "cuda_build"
         build_dir.mkdir(parents=True, exist_ok=True)
-        so_path = build_dir / f"libholofield_s2_v24_{arch}.so"
+        so_path = build_dir / f"libholofield_s2_v211_{arch}.so"
         if not so_path.exists() or so_path.stat().st_mtime < S2_CUDA_SRC.stat().st_mtime:
             cmd = [
                 nvcc,

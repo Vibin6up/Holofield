@@ -1368,6 +1368,240 @@ void s2_ex_dw_pw_wk_bwd_kernel(
     }
 }
 
+// 3D Reduced-SMEM (6->3) Dynamic-Shared-Memory Stage Mono-Kernel Forward (D=24 @ 16x16, D=36 @ 8x8)
+// Stores only s_cur + s_exd + small weights in dynamic SMEM; streams h_ext directly from L1/L2.
+// Keeps FP32 register BAOAB + Rodrigues + parallel transport + Weil-Kahler + optional mean-field.
+template <int TC, int TH, int TW, bool USE_MF, bool SAVE_TRAJ>
+__global__ __launch_bounds__(192)
+void s2_stage_mono_fwd_3d_tmpl(
+    const float* __restrict__ h_ext_in,
+    const float* __restrict__ w_dw,
+    const float* __restrict__ w_pw,
+    const float* __restrict__ aniso,
+    const float* __restrict__ bias,
+    const float* __restrict__ w_global,
+    float* __restrict__ s_out,
+    float* __restrict__ s_prev_out,
+    float* __restrict__ v_out,
+    float* __restrict__ h_eff_out,
+    float* __restrict__ tens_out,
+    float* __restrict__ g_wk_tick0_out,
+    float* __restrict__ s_traj,
+    float* __restrict__ v_traj,
+    float* __restrict__ ex_traj,
+    float* __restrict__ heff_traj,
+    float* __restrict__ smean_traj,
+    float* __restrict__ gwk_traj,
+    int B, int k_ticks,
+    float dt, float mu, float damp, float wk_kappa,
+    int use_dilated_wave
+) {
+    constexpr int D = TC * 3;
+    constexpr int HW = TH * TW;
+    constexpr int HW_PAD = HW | 1;
+    constexpr int CHW = TC * HW;
+    constexpr int DHW = D * HW;
+    constexpr int D_PAD = D * HW_PAD;
+
+    extern __shared__ float smem[];
+    float* s_cur = smem;                                       // D_PAD
+    float* s_exd = s_cur + D_PAD;                              // D_PAD
+    float* s_wdw = s_exd + D_PAD;                              // D * 9
+    float* s_wpw = s_wdw + (D * 9);                            // D * D
+    float* s_an  = s_wpw + (D * D);                            // D
+    float* s_bi  = s_an + D;                                   // D
+    float* s_wg  = s_bi + D;                                   // D
+    float* s_mean = s_wg + D;                                  // D
+    __shared__ float s_red[6];
+    __shared__ float s_gwk_b;
+
+    const int b = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int sample_off = b * DHW;
+    const int tens_off = b * CHW;
+    const int BDHW = B * DHW;
+
+    for (int i = tid; i < D * 9; i += 192) s_wdw[i] = w_dw[i];
+    for (int i = tid; i < D * D; i += 192) s_wpw[i] = w_pw[i];
+    if (tid < D) {
+        s_an[tid] = aniso[tid];
+        s_bi[tid] = bias[tid];
+        s_wg[tid] = USE_MF ? w_global[tid] : 0.0f;
+    }
+    for (int i = tid; i < DHW; i += 192) {
+        const int d = i / HW;
+        const int hw = i - d * HW;
+        s_cur[d * HW_PAD + hw] = h_ext_in[sample_off + i];
+        v_out[sample_off + i] = 0.0f;
+    }
+    __syncthreads();
+
+    const float c_a = 0.5f * dt;
+    const float c_b = 0.5f * dt * mu;
+    const float c_o = 0.25f * dt;
+    const float inv_chw = 1.0f / static_cast<float>(CHW);
+    const float inv_hw = 1.0f / static_cast<float>(HW);
+
+    for (int k = 0; k < k_ticks; ++k) {
+        // 1. Weil-Kahler spatial spin frustration energy e_def
+        float local_e = 0.0f;
+        for (int idx = tid; idx < CHW; idx += 192) {
+            const int c = idx / HW;
+            const int hw = idx - c * HW;
+            const int h = hw / TW;
+            const int w = hw - h * TW;
+            const int hu = (h > 0) ? (h - 1) : 0;
+            const int hd = (h + 1 < TH) ? (h + 1) : (TH - 1);
+            const int wl = (w > 0) ? (w - 1) : 0;
+            const int wr = (w + 1 < TW) ? (w + 1) : (TW - 1);
+            const int b0 = (c * 3) * HW_PAD;
+            const int b1 = b0 + HW_PAD;
+            const int b2 = b1 + HW_PAD;
+            const float sx = s_cur[b0 + hw];
+            const float sy = s_cur[b1 + hw];
+            const float sz = s_cur[b2 + hw];
+            const float nx = 0.25f * (s_cur[b0 + hu * TW + w] + s_cur[b0 + hd * TW + w] + s_cur[b0 + h * TW + wl] + s_cur[b0 + h * TW + wr]);
+            const float ny = 0.25f * (s_cur[b1 + hu * TW + w] + s_cur[b1 + hd * TW + w] + s_cur[b1 + h * TW + wl] + s_cur[b1 + h * TW + wr]);
+            const float nz = 0.25f * (s_cur[b2 + hu * TW + w] + s_cur[b2 + hd * TW + w] + s_cur[b2 + h * TW + wl] + s_cur[b2 + h * TW + wr]);
+            const float dx = sx - nx, dy = sy - ny, dz = sz - nz;
+            local_e += dx * dx + dy * dy + dz * dz;
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) local_e += __shfl_xor_sync(0xffffffffu, local_e, off);
+        if (lane == 0) s_red[warp] = local_e;
+
+        if constexpr (USE_MF) {
+            for (int d = warp; d < D; d += 6) {
+                const int d_base = d * HW_PAD;
+                float acc = 0.0f;
+                for (int hw = lane; hw < HW; hw += 32) acc += s_cur[d_base + hw];
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+                if (lane == 0) s_mean[d] = acc * inv_hw;
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            const float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3] + s_red[4] + s_red[5];
+            const float g = 1.0f + wk_kappa * (tot * inv_chw);
+            s_gwk_b = g;
+            if (k == 0) g_wk_tick0_out[b] = g;
+            if constexpr (SAVE_TRAJ) gwk_traj[k * B + b] = g;
+        }
+        if constexpr (SAVE_TRAJ && USE_MF) {
+            if (tid < D) smean_traj[k * B * D + b * D + tid] = s_mean[tid];
+        }
+
+        // 2. Zero-padded 3x3 depthwise exchange conv -> s_exd
+        const int dil = (use_dilated_wave && (k & 1)) ? 2 : 1;
+        for (int i = tid; i < DHW; i += 192) {
+            const int d = i / HW;
+            const int hw = i - d * HW;
+            const int h = hw / TW;
+            const int w = hw - h * TW;
+            const int d_base = d * HW_PAD;
+            const int w_base = d * 9;
+            float acc = 0.0f;
+            #pragma unroll
+            for (int kh = 0; kh < 3; ++kh) {
+                const int ih = h + (kh - 1) * dil;
+                if (ih >= 0 && ih < TH) {
+                    const int row_base = d_base + ih * TW;
+                    #pragma unroll
+                    for (int kw = 0; kw < 3; ++kw) {
+                        const int iw = w + (kw - 1) * dil;
+                        if (iw >= 0 && iw < TW) {
+                            acc = fmaf(s_wdw[w_base + kh * 3 + kw], s_cur[row_base + iw], acc);
+                        }
+                    }
+                }
+            }
+            s_exd[d_base + hw] = acc;
+        }
+        __syncthreads();
+
+        // 3. Pointwise exchange + Glial + FP32 BAOAB tick (streaming h_ext from L1/L2, writing global outputs)
+        const float g_wk = s_gwk_b;
+        const int t_base = k * BDHW + sample_off;
+        for (int idx = tid; idx < CHW; idx += 192) {
+            const int c = idx / HW;
+            const int hw = idx - c * HW;
+            const int o = c * 3;
+            const int lo_s = o * HW_PAD + hw;
+            const int lo_g = sample_off + o * HW + hw;
+
+            const float3 s0 = make_float3(s_cur[lo_s], s_cur[lo_s + HW_PAD], s_cur[lo_s + 2 * HW_PAD]);
+            const float3 v0 = make_float3(v_out[lo_g], v_out[lo_g + HW], v_out[lo_g + 2 * HW]);
+            const float3 he = make_float3(h_ext_in[lo_g], h_ext_in[lo_g + HW], h_ext_in[lo_g + 2 * HW]);
+
+            float ex0 = 0.0f, ex1 = 0.0f, ex2 = 0.0f;
+            const float* wp0 = &s_wpw[(o + 0) * D];
+            const float* wp1 = &s_wpw[(o + 1) * D];
+            const float* wp2 = &s_wpw[(o + 2) * D];
+            for (int di = 0; di < D; ++di) {
+                const float xv = s_exd[di * HW_PAD + hw];
+                ex0 = fmaf(wp0[di], xv, ex0);
+                ex1 = fmaf(wp1[di], xv, ex1);
+                ex2 = fmaf(wp2[di], xv, ex2);
+            }
+
+            float3 he_eff = he;
+            if constexpr (USE_MF) {
+                he_eff = make_float3(
+                    fmaf(s_wg[o], s_mean[o], he.x),
+                    fmaf(s_wg[o + 1], s_mean[o + 1], he.y),
+                    fmaf(s_wg[o + 2], s_mean[o + 2], he.z)
+                );
+            }
+            const float3 h_raw = make_float3(
+                he_eff.x + s_bi[o] + s_an[o] * s0.x + g_wk * ex0,
+                he_eff.y + s_bi[o + 1] + s_an[o + 1] * s0.y + g_wk * ex1,
+                he_eff.z + s_bi[o + 2] + s_an[o + 2] * s0.z + g_wk * ex2
+            );
+            const float h_sq = dot3(h_raw, h_raw);
+            const float3 h_eff = scale3(rsqrtf(h_sq + 1.0f), h_raw);
+
+            const float3 v1 = add3(proj_tan_fwd(s0, v0), scale3(c_b, cross3(s0, h_eff)));
+            const float3 s_mid = rodrigues_norm_fwd(s0, scale3(c_a, v1));
+            const float3 v1_t = par_trans_fwd(s_mid, v1);
+            const float theta = c_o * dot3(s_mid, h_eff);
+            float st, ct;
+            __sincosf(theta, &st, &ct);
+            const float3 v2 = scale3(damp, add3(scale3(ct, v1_t), scale3(st, cross3(s_mid, v1_t))));
+            const float3 s1 = rodrigues_norm_fwd(s_mid, scale3(c_a, v2));
+            const float3 v2_t = par_trans_fwd(s1, v2);
+            const float3 vf = proj_tan_fwd(s1, add3(v2_t, scale3(c_b, cross3(s1, h_eff))));
+
+            if constexpr (SAVE_TRAJ) {
+                const int lo_t = t_base + o * HW + hw;
+                s_traj[lo_t] = s0.x;          s_traj[lo_t + HW] = s0.y;          s_traj[lo_t + 2 * HW] = s0.z;
+                v_traj[lo_t] = v0.x;          v_traj[lo_t + HW] = v0.y;          v_traj[lo_t + 2 * HW] = v0.z;
+                ex_traj[lo_t] = ex0;          ex_traj[lo_t + HW] = ex1;          ex_traj[lo_t + 2 * HW] = ex2;
+                heff_traj[lo_t] = h_eff.x;    heff_traj[lo_t + HW] = h_eff.y;    heff_traj[lo_t + 2 * HW] = h_eff.z;
+            }
+            if (k == k_ticks - 1) {
+                s_prev_out[lo_g] = s0.x;     s_prev_out[lo_g + HW] = s0.y;     s_prev_out[lo_g + 2 * HW] = s0.z;
+                h_eff_out[lo_g] = h_eff.x;   h_eff_out[lo_g + HW] = h_eff.y;   h_eff_out[lo_g + 2 * HW] = h_eff.z;
+                tens_out[tens_off + idx] = sqrtf(fmaxf(h_sq, 1e-12f));
+            }
+            s_out[lo_g] = s1.x;              s_out[lo_g + HW] = s1.y;          s_out[lo_g + 2 * HW] = s1.z;
+            v_out[lo_g] = vf.x;              v_out[lo_g + HW] = vf.y;          v_out[lo_g + 2 * HW] = vf.z;
+        }
+        __syncthreads();
+        if (k + 1 < k_ticks) {
+            for (int i = tid; i < DHW; i += 192) {
+                const int d = i / HW;
+                const int hw = i - d * HW;
+                s_cur[d * HW_PAD + hw] = s_out[sample_off + i];
+            }
+            __syncthreads();
+        }
+    }
+}
+
 extern "C" int launch_s2_stage_mono_fwd(
     const float* h_ext_in, const float* w_dw, const float* w_pw,
     const float* aniso, const float* bias, const float* w_global,
@@ -1436,6 +1670,92 @@ extern "C" int launch_s2_stage_mono_fwd(
                     B, k_ticks, dt, mu, damp, wk_kappa, use_dilated_wave);
             } else {
                 s2_stage_mono_fwd_tmpl<5, 6, 6, false, false><<<B, 192, 0, stream>>>(
+                    h_ext_in, w_dw, w_pw, aniso, bias, w_global,
+                    s_out, s_prev_out, v_out, h_eff_out, tens_out, g_wk_tick0_out,
+                    s_traj, v_traj, ex_traj, heff_traj, smean_traj, gwk_traj,
+                    B, k_ticks, dt, mu, damp, wk_kappa, use_dilated_wave);
+            }
+        }
+        return static_cast<int>(cudaGetLastError());
+    }
+    if (C == 8 && H == 16 && W == 16) {
+        constexpr int D = 24;
+        constexpr int HW_PAD = 257;
+        constexpr size_t SMEM_BYTES = static_cast<size_t>(2 * D * HW_PAD + D * 9 + D * D + 4 * D) * sizeof(float);
+        static bool attr_set = false;
+        if (!attr_set) {
+            cudaFuncSetAttribute(s2_stage_mono_fwd_3d_tmpl<8, 16, 16, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES);
+            cudaFuncSetAttribute(s2_stage_mono_fwd_3d_tmpl<8, 16, 16, true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES);
+            cudaFuncSetAttribute(s2_stage_mono_fwd_3d_tmpl<8, 16, 16, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES);
+            cudaFuncSetAttribute(s2_stage_mono_fwd_3d_tmpl<8, 16, 16, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES);
+            attr_set = true;
+        }
+        if (use_mean_field && w_global != nullptr) {
+            if (save_traj) {
+                s2_stage_mono_fwd_3d_tmpl<8, 16, 16, true, true><<<B, 192, SMEM_BYTES, stream>>>(
+                    h_ext_in, w_dw, w_pw, aniso, bias, w_global,
+                    s_out, s_prev_out, v_out, h_eff_out, tens_out, g_wk_tick0_out,
+                    s_traj, v_traj, ex_traj, heff_traj, smean_traj, gwk_traj,
+                    B, k_ticks, dt, mu, damp, wk_kappa, use_dilated_wave);
+            } else {
+                s2_stage_mono_fwd_3d_tmpl<8, 16, 16, true, false><<<B, 192, SMEM_BYTES, stream>>>(
+                    h_ext_in, w_dw, w_pw, aniso, bias, w_global,
+                    s_out, s_prev_out, v_out, h_eff_out, tens_out, g_wk_tick0_out,
+                    s_traj, v_traj, ex_traj, heff_traj, smean_traj, gwk_traj,
+                    B, k_ticks, dt, mu, damp, wk_kappa, use_dilated_wave);
+            }
+        } else {
+            if (save_traj) {
+                s2_stage_mono_fwd_3d_tmpl<8, 16, 16, false, true><<<B, 192, SMEM_BYTES, stream>>>(
+                    h_ext_in, w_dw, w_pw, aniso, bias, w_global,
+                    s_out, s_prev_out, v_out, h_eff_out, tens_out, g_wk_tick0_out,
+                    s_traj, v_traj, ex_traj, heff_traj, smean_traj, gwk_traj,
+                    B, k_ticks, dt, mu, damp, wk_kappa, use_dilated_wave);
+            } else {
+                s2_stage_mono_fwd_3d_tmpl<8, 16, 16, false, false><<<B, 192, SMEM_BYTES, stream>>>(
+                    h_ext_in, w_dw, w_pw, aniso, bias, w_global,
+                    s_out, s_prev_out, v_out, h_eff_out, tens_out, g_wk_tick0_out,
+                    s_traj, v_traj, ex_traj, heff_traj, smean_traj, gwk_traj,
+                    B, k_ticks, dt, mu, damp, wk_kappa, use_dilated_wave);
+            }
+        }
+        return static_cast<int>(cudaGetLastError());
+    }
+    if (C == 12 && H == 8 && W == 8) {
+        constexpr int D = 36;
+        constexpr int HW_PAD = 65;
+        constexpr size_t SMEM_BYTES = static_cast<size_t>(2 * D * HW_PAD + D * 9 + D * D + 4 * D) * sizeof(float);
+        static bool attr_set = false;
+        if (!attr_set) {
+            cudaFuncSetAttribute(s2_stage_mono_fwd_3d_tmpl<12, 8, 8, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES);
+            cudaFuncSetAttribute(s2_stage_mono_fwd_3d_tmpl<12, 8, 8, true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES);
+            cudaFuncSetAttribute(s2_stage_mono_fwd_3d_tmpl<12, 8, 8, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES);
+            cudaFuncSetAttribute(s2_stage_mono_fwd_3d_tmpl<12, 8, 8, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES);
+            attr_set = true;
+        }
+        if (use_mean_field && w_global != nullptr) {
+            if (save_traj) {
+                s2_stage_mono_fwd_3d_tmpl<12, 8, 8, true, true><<<B, 192, SMEM_BYTES, stream>>>(
+                    h_ext_in, w_dw, w_pw, aniso, bias, w_global,
+                    s_out, s_prev_out, v_out, h_eff_out, tens_out, g_wk_tick0_out,
+                    s_traj, v_traj, ex_traj, heff_traj, smean_traj, gwk_traj,
+                    B, k_ticks, dt, mu, damp, wk_kappa, use_dilated_wave);
+            } else {
+                s2_stage_mono_fwd_3d_tmpl<12, 8, 8, true, false><<<B, 192, SMEM_BYTES, stream>>>(
+                    h_ext_in, w_dw, w_pw, aniso, bias, w_global,
+                    s_out, s_prev_out, v_out, h_eff_out, tens_out, g_wk_tick0_out,
+                    s_traj, v_traj, ex_traj, heff_traj, smean_traj, gwk_traj,
+                    B, k_ticks, dt, mu, damp, wk_kappa, use_dilated_wave);
+            }
+        } else {
+            if (save_traj) {
+                s2_stage_mono_fwd_3d_tmpl<12, 8, 8, false, true><<<B, 192, SMEM_BYTES, stream>>>(
+                    h_ext_in, w_dw, w_pw, aniso, bias, w_global,
+                    s_out, s_prev_out, v_out, h_eff_out, tens_out, g_wk_tick0_out,
+                    s_traj, v_traj, ex_traj, heff_traj, smean_traj, gwk_traj,
+                    B, k_ticks, dt, mu, damp, wk_kappa, use_dilated_wave);
+            } else {
+                s2_stage_mono_fwd_3d_tmpl<12, 8, 8, false, false><<<B, 192, SMEM_BYTES, stream>>>(
                     h_ext_in, w_dw, w_pw, aniso, bias, w_global,
                     s_out, s_prev_out, v_out, h_eff_out, tens_out, g_wk_tick0_out,
                     s_traj, v_traj, ex_traj, heff_traj, smean_traj, gwk_traj,

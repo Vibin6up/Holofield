@@ -485,9 +485,16 @@ class S2ConvStage(nn.Module):
             self.use_mono_kernel
             and use_cuda
             and (s_init_bc3hw is None)
-            and C <= 6
-            and (H * W) <= 144
-            and (C * H * W) <= 768
+            and (
+                (C <= 6 and (H * W) <= 144 and (C * H * W) <= 768)
+                or (
+                    (not torch.is_grad_enabled())
+                    and (
+                        (C == 8 and H == 16 and W == 16)
+                        or (C == 12 and H == 8 and W == 8)
+                    )
+                )
+            )
         )
         if use_mono:
             s, s_prev, v, h_eff, tens_full, g_wk_t0 = fused_s2_stage_mono(
@@ -742,6 +749,21 @@ class BinocularS2VisualCortex(nn.Module):
             S2iPCJFBAdapter(d0=d0, d1=d1) if self.enable_ipc_jfb else None
         )
 
+    def infer_fast(
+        self,
+        eye_left: Tensor,
+        eye_right: Tensor,
+        *,
+        k_override: Optional[int] = None,
+    ) -> Dict[str, object]:
+        """Fast eval-only inference auto-dispatching to the single-launch SM_86 megakernel on CUDA."""
+        return self.forward(
+            eye_left,
+            eye_right,
+            k_override=k_override,
+            return_intermediates=False,
+        )
+
     @property
     def core_bytes(self) -> int:
         return int(sum(p.numel() * 2 for p in self.parameters()))  # FP16 active footprint
@@ -775,8 +797,25 @@ class BinocularS2VisualCortex(nn.Module):
         quantize: bool = False,
         k_override: Optional[int] = None,
         use_centered_rgb: bool = True,
+        return_intermediates: bool = True,
     ) -> Dict[str, object]:
         """Forward pass for binocular (B, 24, 24, 3) stereo eye tensors."""
+        if (
+            (not return_intermediates)
+            and (not self.training)
+            and (not torch.is_grad_enabled())
+            and (not quantize)
+            and eye_left.is_cuda
+            and eye_left.dtype == torch.float32
+            and self.use_fused_cuda
+            and self.c0 == 4
+            and self.c1 == 5
+            and (not self.use_cl30_stereo)
+            and s2_cuda_available()
+        ):
+            from holofield.s2_cuda import s2_cortex_infer_mega
+
+            return s2_cortex_infer_mega(self, eye_left, eye_right, k_override=k_override)  # type: ignore[return-value]
         use_ste = bool(self.training and self.use_boundary_ste and (not quantize))
         if quantize:
             qf = _q_sym_int8
