@@ -23,9 +23,10 @@ from typing import Dict, Tuple
 import numpy as np
 import torch
 
-__version__ = "2.8.0"
+__version__ = "2.9.0"
 
 DEFAULT_RNG_STREAMS: Tuple[str, ...] = ("env", "agent_a", "agent_b", "audit", "sleep")
+EVAL_SPLIT_DOMAINS: Tuple[str, ...] = ("train", "calib", "val", "test")
 
 
 def _derive_seed(base_seed: int, stream_name: str) -> int:
@@ -76,9 +77,14 @@ class SplitStreamRNG:
     def subseed(self, name: str) -> int:
         return _derive_seed(self.seed, name)
 
+    def eval_subseeds(self) -> Dict[str, int]:
+        """Return 4 cryptographically isolated eval-split seeds (train, calib, val, test)."""
+        return {domain: _derive_seed(self.seed, f"split:{domain}") for domain in EVAL_SPLIT_DOMAINS}
+
 
 __all__ = [
     "__version__",
     "DEFAULT_RNG_STREAMS",
+    "EVAL_SPLIT_DOMAINS",
     "SplitStreamRNG",
 ]

@@ -43,13 +43,27 @@ def _find_nvcc() -> str | None:
     return None
 
 
-def _load_s2_cuda_ext():
-    if _S2_EXT_CACHE["tried"]:
-        return _S2_EXT_CACHE["ext"]
-    _S2_EXT_CACHE["tried"] = True
+def _detect_arch() -> str:
+    if torch.cuda.is_available():
+        maj, min_ = torch.cuda.get_device_capability()
+        return f"sm_{maj}{min_}"
+    return "sm_86"
+
+
+def _load_s2_cuda_ext(device: torch.device | str | int | None = None):
     if not torch.cuda.is_available():
+        _S2_EXT_CACHE["tried"] = True
         _S2_EXT_CACHE["err"] = "CUDA not available"
         return None
+    if device is None:
+        maj, min_ = torch.cuda.get_device_capability()
+    else:
+        maj, min_ = torch.cuda.get_device_capability(device)
+    arch = f"sm_{maj}{min_}"
+    cache_key = f"ext_{arch}"
+    if cache_key in _S2_EXT_CACHE:
+        return _S2_EXT_CACHE[cache_key]
+    _S2_EXT_CACHE["tried"] = True
     nvcc = _find_nvcc()
     if nvcc is None:
         _S2_EXT_CACHE["err"] = "nvcc not found"
@@ -57,7 +71,7 @@ def _load_s2_cuda_ext():
     try:
         build_dir = REPO_ROOT / ".holofield_state" / "cuda_build"
         build_dir.mkdir(parents=True, exist_ok=True)
-        so_path = build_dir / "libholofield_s2_v23_sm86.so"
+        so_path = build_dir / f"libholofield_s2_v24_{arch}.so"
         if not so_path.exists() or so_path.stat().st_mtime < S2_CUDA_SRC.stat().st_mtime:
             cmd = [
                 nvcc,
@@ -65,7 +79,7 @@ def _load_s2_cuda_ext():
                 "-Xcompiler",
                 "-fPIC",
                 "-O3",
-                "-arch=sm_86",
+                f"-arch={arch}",
                 "--ptxas-options=-v",
                 str(S2_CUDA_SRC),
                 "-o",
@@ -74,6 +88,7 @@ def _load_s2_cuda_ext():
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
             if proc.returncode != 0 or not so_path.exists():
                 _S2_EXT_CACHE["err"] = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-800:]
+                _S2_EXT_CACHE[cache_key] = None
                 return None
 
         lib = ctypes.CDLL(str(so_path))
@@ -245,6 +260,21 @@ def _load_s2_cuda_ext():
         ]
         lib.launch_s2_ex_dw_pw_wk_bwd.restype = ctypes.c_int
 
+        lib.launch_s2_stage_mono_bwd.argtypes = [ctypes.c_void_p] * 24 + [
+            ctypes.c_int,   # B
+            ctypes.c_int,   # C
+            ctypes.c_int,   # H
+            ctypes.c_int,   # W
+            ctypes.c_int,   # dil
+            ctypes.c_float, # dt
+            ctypes.c_float, # mu
+            ctypes.c_float, # damp
+            ctypes.c_float, # wk_kappa
+            ctypes.c_int,   # use_mean_field
+            ctypes.c_void_p,# stream
+        ]
+        lib.launch_s2_stage_mono_bwd.restype = ctypes.c_int
+
         lib.launch_s2_cortex_infer_mega.argtypes = [ctypes.c_void_p] * 42 + [
             ctypes.c_int,   # B
             ctypes.c_int,   # k_ticks
@@ -259,9 +289,11 @@ def _load_s2_cuda_ext():
         lib.launch_s2_cortex_infer_mega.restype = ctypes.c_int
 
         _S2_EXT_CACHE["ext"] = lib
+        _S2_EXT_CACHE[cache_key] = lib
         return lib
     except Exception as exc:
         _S2_EXT_CACHE["err"] = str(exc)
+        _S2_EXT_CACHE[cache_key] = None
         return None
 
 
@@ -345,14 +377,15 @@ class S2WkEdefFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, s: Tensor, wk_kappa: float) -> Tensor:
         """Input s: BC3HW (B, C, 3, H, W)."""
-        lib = _load_s2_cuda_ext()
+        lib = _load_s2_cuda_ext(s.device)
         s_c = s.contiguous()
         B, C, _, H, W = s_c.shape
         out_gwk = torch.ones((1,), device=s_c.device, dtype=torch.float32)
-        stream = torch.cuda.current_stream(s_c.device).cuda_stream
-        err = lib.launch_s2_wk_edef_fwd(
-            s_c.data_ptr(), out_gwk.data_ptr(), B, C, H, W, float(wk_kappa), stream
-        )
+        with torch.cuda.device_of(s_c):
+            stream = torch.cuda.current_stream(s_c.device).cuda_stream
+            err = lib.launch_s2_wk_edef_fwd(
+                s_c.data_ptr(), out_gwk.data_ptr(), B, C, H, W, float(wk_kappa), stream
+            )
         if err != 0:
             raise RuntimeError(f"launch_s2_wk_edef_fwd failed with CUDA error {err}")
         ctx.save_for_backward(s_c)
@@ -361,15 +394,16 @@ class S2WkEdefFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, d_gwk: Tensor):
-        lib = _load_s2_cuda_ext()
         (s_c,) = ctx.saved_tensors
+        lib = _load_s2_cuda_ext(s_c.device)
         B, C, _, H, W = s_c.shape
         dg = d_gwk.contiguous().reshape(1)
         d_s = torch.empty_like(s_c)
-        stream = torch.cuda.current_stream(s_c.device).cuda_stream
-        err = lib.launch_s2_wk_edef_bwd(
-            s_c.data_ptr(), dg.data_ptr(), d_s.data_ptr(), B, C, H, W, ctx.wk_kappa, stream
-        )
+        with torch.cuda.device_of(s_c):
+            stream = torch.cuda.current_stream(s_c.device).cuda_stream
+            err = lib.launch_s2_wk_edef_bwd(
+                s_c.data_ptr(), dg.data_ptr(), d_s.data_ptr(), B, C, H, W, ctx.wk_kappa, stream
+            )
         if err != 0:
             raise RuntimeError(f"launch_s2_wk_edef_bwd failed with CUDA error {err}")
         return d_s, None
@@ -391,7 +425,7 @@ class S2BaoabTickFunction(torch.autograd.Function):
         damp: float,
     ):
         """Inputs s_in, v_in, h_ext, ex: BC3HW (B, C, 3, H, W)."""
-        lib = _load_s2_cuda_ext()
+        lib = _load_s2_cuda_ext(s_in.device)
         s_c = s_in.contiguous()
         v_c = v_in.contiguous()
         he_c = h_ext.contiguous()
@@ -407,13 +441,14 @@ class S2BaoabTickFunction(torch.autograd.Function):
         h_eff_out = torch.empty_like(s_c)
         tens_out = torch.empty((B, C, H, W), device=s_c.device, dtype=torch.float32)
 
-        stream = torch.cuda.current_stream(s_c.device).cuda_stream
-        err = lib.launch_s2_baoab_tick_fwd(
-            s_c.data_ptr(), v_c.data_ptr(), he_c.data_ptr(), ex_c.data_ptr(),
-            an_c.data_ptr(), bi_c.data_ptr(), g_c.data_ptr(),
-            s_out.data_ptr(), v_out.data_ptr(), h_eff_out.data_ptr(), tens_out.data_ptr(),
-            B, C, HW, float(dt), float(mu), float(damp), stream,
-        )
+        with torch.cuda.device_of(s_c):
+            stream = torch.cuda.current_stream(s_c.device).cuda_stream
+            err = lib.launch_s2_baoab_tick_fwd(
+                s_c.data_ptr(), v_c.data_ptr(), he_c.data_ptr(), ex_c.data_ptr(),
+                an_c.data_ptr(), bi_c.data_ptr(), g_c.data_ptr(),
+                s_out.data_ptr(), v_out.data_ptr(), h_eff_out.data_ptr(), tens_out.data_ptr(),
+                B, C, HW, float(dt), float(mu), float(damp), stream,
+            )
         if err != 0:
             raise RuntimeError(f"launch_s2_baoab_tick_fwd failed with CUDA error {err}")
 
@@ -426,8 +461,8 @@ class S2BaoabTickFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, d_s_out: Tensor, d_v_out: Tensor, d_h_eff_out: Tensor, d_tens_out: Tensor):
-        lib = _load_s2_cuda_ext()
         s_c, v_c, he_c, ex_c, an_c, bi_c, g_c, h_eff_saved = ctx.saved_tensors
+        lib = _load_s2_cuda_ext(s_c.device)
         B, C, HW, dt, mu, damp = ctx.params
 
         ds_o = d_s_out.contiguous() if d_s_out is not None else torch.zeros_like(s_c)
@@ -445,15 +480,16 @@ class S2BaoabTickFunction(torch.autograd.Function):
         d_bias = torch.zeros_like(bi_c)
         d_g_wk = torch.zeros((1,), device=s_c.device, dtype=torch.float32)
 
-        stream = torch.cuda.current_stream(s_c.device).cuda_stream
-        err = lib.launch_s2_baoab_tick_bwd(
-            s_c.data_ptr(), v_c.data_ptr(), he_c.data_ptr(), ex_c.data_ptr(),
-            an_c.data_ptr(), bi_c.data_ptr(), g_c.data_ptr(), h_eff_saved.data_ptr(),
-            ds_o.data_ptr(), dv_o.data_ptr(), dh_o.data_ptr(), dt_o.data_ptr(),
-            d_s_in.data_ptr(), d_v_in.data_ptr(), d_h_ext.data_ptr(), d_ex.data_ptr(),
-            d_aniso.data_ptr(), d_bias.data_ptr(), d_g_wk.data_ptr(),
-            B, C, HW, dt, mu, damp, stream,
-        )
+        with torch.cuda.device_of(s_c):
+            stream = torch.cuda.current_stream(s_c.device).cuda_stream
+            err = lib.launch_s2_baoab_tick_bwd(
+                s_c.data_ptr(), v_c.data_ptr(), he_c.data_ptr(), ex_c.data_ptr(),
+                an_c.data_ptr(), bi_c.data_ptr(), g_c.data_ptr(), h_eff_saved.data_ptr(),
+                ds_o.data_ptr(), dv_o.data_ptr(), dh_o.data_ptr(), dt_o.data_ptr(),
+                d_s_in.data_ptr(), d_v_in.data_ptr(), d_h_ext.data_ptr(), d_ex.data_ptr(),
+                d_aniso.data_ptr(), d_bias.data_ptr(), d_g_wk.data_ptr(),
+                B, C, HW, dt, mu, damp, stream,
+            )
         if err != 0:
             raise RuntimeError(f"launch_s2_baoab_tick_bwd failed with CUDA error {err}")
         return (
@@ -508,7 +544,7 @@ class S2StageMonoFunction(torch.autograd.Function):
         use_mean_field: bool,
     ):
         """Fused SMEM/register S^2 stage mono-kernel (all K ticks in 1 launch!)."""
-        lib = _load_s2_cuda_ext()
+        lib = _load_s2_cuda_ext(h_ext.device)
         he_c = h_ext.contiguous()
         wdw_c = ex_dw_w.contiguous()
         wpw_c = ex_pw_w.contiguous()
@@ -538,33 +574,34 @@ class S2StageMonoFunction(torch.autograd.Function):
         else:
             s_traj = v_traj = ex_traj = heff_traj = smean_traj = gwk_traj = None
 
-        stream = torch.cuda.current_stream(he_c.device).cuda_stream
-        err = lib.launch_s2_stage_mono_fwd(
-            he_c.data_ptr(),
-            wdw_c.data_ptr(),
-            wpw_c.data_ptr(),
-            an_c.data_ptr(),
-            bi_c.data_ptr(),
-            wg_c.data_ptr() if wg_c is not None else 0,
-            s_out.data_ptr(),
-            s_prev_out.data_ptr(),
-            v_out.data_ptr(),
-            h_eff_out.data_ptr(),
-            tens_out.data_ptr(),
-            g_wk_tick0.data_ptr(),
-            s_traj.data_ptr() if s_traj is not None else 0,
-            v_traj.data_ptr() if v_traj is not None else 0,
-            ex_traj.data_ptr() if ex_traj is not None else 0,
-            heff_traj.data_ptr() if heff_traj is not None else 0,
-            smean_traj.data_ptr() if smean_traj is not None else 0,
-            gwk_traj.data_ptr() if gwk_traj is not None else 0,
-            B, C, H, W, K,
-            float(dt), float(mu), float(damp), float(wk_kappa),
-            1 if use_dilated_wave else 0,
-            1 if has_mf else 0,
-            1 if save_traj else 0,
-            stream,
-        )
+        with torch.cuda.device_of(he_c):
+            stream = torch.cuda.current_stream(he_c.device).cuda_stream
+            err = lib.launch_s2_stage_mono_fwd(
+                he_c.data_ptr(),
+                wdw_c.data_ptr(),
+                wpw_c.data_ptr(),
+                an_c.data_ptr(),
+                bi_c.data_ptr(),
+                wg_c.data_ptr() if wg_c is not None else 0,
+                s_out.data_ptr(),
+                s_prev_out.data_ptr(),
+                v_out.data_ptr(),
+                h_eff_out.data_ptr(),
+                tens_out.data_ptr(),
+                g_wk_tick0.data_ptr(),
+                s_traj.data_ptr() if s_traj is not None else 0,
+                v_traj.data_ptr() if v_traj is not None else 0,
+                ex_traj.data_ptr() if ex_traj is not None else 0,
+                heff_traj.data_ptr() if heff_traj is not None else 0,
+                smean_traj.data_ptr() if smean_traj is not None else 0,
+                gwk_traj.data_ptr() if gwk_traj is not None else 0,
+                B, C, H, W, K,
+                float(dt), float(mu), float(damp), float(wk_kappa),
+                1 if use_dilated_wave else 0,
+                1 if has_mf else 0,
+                1 if save_traj else 0,
+                stream,
+            )
         if err != 0:
             raise RuntimeError(f"launch_s2_stage_mono_fwd failed with CUDA error {err}")
 
@@ -583,8 +620,8 @@ class S2StageMonoFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, d_s_out, d_s_prev_out, d_v_out, d_h_eff_out, d_tens_out, _d_gwk0):
-        lib = _load_s2_cuda_ext()
         he_c, wdw_c, wpw_c, an_c, bi_c, wg_c, s_traj, v_traj, ex_traj, heff_traj, smean_traj, gwk_traj = ctx.saved_tensors
+        lib = _load_s2_cuda_ext(he_c.device)
         wdw_shape, wpw_shape, an_shape, bi_shape, wg_shape = ctx.shapes
         B, C, H, W, K, dt, mu, damp, wk_kappa, use_dil, has_mf = ctx.params
         HW = H * W
@@ -596,8 +633,8 @@ class S2StageMonoFunction(torch.autograd.Function):
         d_heff_final = d_h_eff_out.contiguous() if d_h_eff_out is not None else torch.zeros_like(he_c)
         d_tens_final = d_tens_out.contiguous() if d_tens_out is not None else torch.zeros((B, C, H, W), device=dev, dtype=torch.float32)
 
-        zero_heff = torch.zeros_like(he_c)
-        zero_tens = torch.zeros((B, C, H, W), device=dev, dtype=torch.float32)
+        zero_heff = torch.zeros_like(he_c) if K > 1 else None
+        zero_tens = torch.zeros((B, C, H, W), device=dev, dtype=torch.float32) if K > 1 else None
 
         d_h_ext_acc = torch.zeros_like(he_c)
         d_w_dw = torch.zeros_like(wdw_c)
@@ -605,71 +642,101 @@ class S2StageMonoFunction(torch.autograd.Function):
         d_aniso = torch.zeros_like(an_c)
         d_bias = torch.zeros_like(bi_c)
         d_w_global = torch.zeros_like(wg_c) if has_mf else None
-        d_ex_buf = torch.empty_like(he_c)
         d_s_next = torch.empty_like(he_c)
         d_v_next = torch.empty_like(he_c)
-        d_g_wk_ps = torch.empty((B,), device=dev, dtype=torch.float32)
-        d_s_mean = torch.empty((B, C, 3), device=dev, dtype=torch.float32) if has_mf else None
 
-        stream = torch.cuda.current_stream(dev).cuda_stream
-        for k in range(K - 1, -1, -1):
-            d_ho = d_heff_final if k == K - 1 else zero_heff
-            d_to = d_tens_final if k == K - 1 else zero_tens
-            if k == K - 1 and d_s_prev is not None:
-                # s_prev_out equals s_in of final tick (handled right after BAOAB bwd below)
-                pass
-            d_g_wk_ps.zero_()
-            if d_s_mean is not None:
-                d_s_mean.zero_()
-            err1 = lib.launch_s2_baoab_tick_ps_bwd(
-                s_traj[k].data_ptr(),
-                v_traj[k].data_ptr(),
-                he_c.data_ptr(),
-                ex_traj[k].data_ptr(),
-                an_c.data_ptr(),
-                bi_c.data_ptr(),
-                wg_c.data_ptr() if has_mf else 0,
-                smean_traj[k].data_ptr() if has_mf else 0,
-                gwk_traj[k].data_ptr(),
-                heff_traj[k].data_ptr(),
-                d_s_cur.data_ptr(),
-                d_v_cur.data_ptr(),
-                d_ho.data_ptr(),
-                d_to.data_ptr(),
-                d_s_next.data_ptr(),
-                d_v_next.data_ptr(),
-                d_h_ext_acc.data_ptr(),
-                d_ex_buf.data_ptr(),
-                d_aniso.data_ptr(),
-                d_bias.data_ptr(),
-                d_w_global.data_ptr() if d_w_global is not None else 0,
-                d_s_mean.data_ptr() if d_s_mean is not None else 0,
-                d_g_wk_ps.data_ptr(),
-                B, C, HW, dt, mu, damp, 1 if has_mf else 0, stream,
-            )
-            if err1 != 0:
-                raise RuntimeError(f"launch_s2_baoab_tick_ps_bwd failed with CUDA error {err1}")
+        use_fused_bwd = (C, H, W) in ((4, 12, 12), (5, 6, 6))
+        d_ex_buf = None if use_fused_bwd else torch.empty_like(he_c)
+        d_g_wk_ps = None if use_fused_bwd else torch.empty((B,), device=dev, dtype=torch.float32)
+        d_s_mean = (None if (use_fused_bwd or not has_mf) else torch.empty((B, C, 3), device=dev, dtype=torch.float32))
 
-            dil = 2 if (use_dil and (k % 2 == 1)) else 1
-            err2 = lib.launch_s2_ex_dw_pw_wk_bwd(
-                s_traj[k].data_ptr(),
-                wdw_c.data_ptr(),
-                wpw_c.data_ptr(),
-                d_ex_buf.data_ptr(),
-                d_s_mean.data_ptr() if d_s_mean is not None else 0,
-                d_g_wk_ps.data_ptr(),
-                d_s_next.data_ptr(),
-                d_w_dw.data_ptr(),
-                d_w_pw.data_ptr(),
-                B, C, H, W, dil, wk_kappa, 1 if has_mf else 0, stream,
-            )
-            if err2 != 0:
-                raise RuntimeError(f"launch_s2_ex_dw_pw_wk_bwd failed with CUDA error {err2}")
+        with torch.cuda.device_of(he_c):
+            stream = torch.cuda.current_stream(dev).cuda_stream
+            for k in range(K - 1, -1, -1):
+                d_ho = d_heff_final if k == K - 1 else zero_heff
+                d_to = d_tens_final if k == K - 1 else zero_tens
+                dil = 2 if (use_dil and (k % 2 == 1)) else 1
+                if use_fused_bwd:
+                    err = lib.launch_s2_stage_mono_bwd(
+                        s_traj[k].data_ptr(),
+                        v_traj[k].data_ptr(),
+                        he_c.data_ptr(),
+                        ex_traj[k].data_ptr(),
+                        wdw_c.data_ptr(),
+                        wpw_c.data_ptr(),
+                        an_c.data_ptr(),
+                        bi_c.data_ptr(),
+                        wg_c.data_ptr() if has_mf else 0,
+                        smean_traj[k].data_ptr() if has_mf else 0,
+                        gwk_traj[k].data_ptr(),
+                        heff_traj[k].data_ptr(),
+                        d_s_cur.data_ptr(),
+                        d_v_cur.data_ptr(),
+                        d_ho.data_ptr(),
+                        d_to.data_ptr(),
+                        d_s_next.data_ptr(),
+                        d_v_next.data_ptr(),
+                        d_h_ext_acc.data_ptr(),
+                        d_w_dw.data_ptr(),
+                        d_w_pw.data_ptr(),
+                        d_aniso.data_ptr(),
+                        d_bias.data_ptr(),
+                        d_w_global.data_ptr() if d_w_global is not None else 0,
+                        B, C, H, W, dil, dt, mu, damp, wk_kappa, 1 if has_mf else 0, stream,
+                    )
+                    if err != 0:
+                        raise RuntimeError(f"launch_s2_stage_mono_bwd failed with CUDA error {err}")
+                else:
+                    d_g_wk_ps.zero_()  # type: ignore[union-attr]
+                    if d_s_mean is not None:
+                        d_s_mean.zero_()
+                    err1 = lib.launch_s2_baoab_tick_ps_bwd(
+                        s_traj[k].data_ptr(),
+                        v_traj[k].data_ptr(),
+                        he_c.data_ptr(),
+                        ex_traj[k].data_ptr(),
+                        an_c.data_ptr(),
+                        bi_c.data_ptr(),
+                        wg_c.data_ptr() if has_mf else 0,
+                        smean_traj[k].data_ptr() if has_mf else 0,
+                        gwk_traj[k].data_ptr(),
+                        heff_traj[k].data_ptr(),
+                        d_s_cur.data_ptr(),
+                        d_v_cur.data_ptr(),
+                        d_ho.data_ptr(),
+                        d_to.data_ptr(),
+                        d_s_next.data_ptr(),
+                        d_v_next.data_ptr(),
+                        d_h_ext_acc.data_ptr(),
+                        d_ex_buf.data_ptr(),  # type: ignore[union-attr]
+                        d_aniso.data_ptr(),
+                        d_bias.data_ptr(),
+                        d_w_global.data_ptr() if d_w_global is not None else 0,
+                        d_s_mean.data_ptr() if d_s_mean is not None else 0,
+                        d_g_wk_ps.data_ptr(),  # type: ignore[union-attr]
+                        B, C, HW, dt, mu, damp, 1 if has_mf else 0, stream,
+                    )
+                    if err1 != 0:
+                        raise RuntimeError(f"launch_s2_baoab_tick_ps_bwd failed with CUDA error {err1}")
+                    err2 = lib.launch_s2_ex_dw_pw_wk_bwd(
+                        s_traj[k].data_ptr(),
+                        wdw_c.data_ptr(),
+                        wpw_c.data_ptr(),
+                        d_ex_buf.data_ptr(),  # type: ignore[union-attr]
+                        d_s_mean.data_ptr() if d_s_mean is not None else 0,
+                        d_g_wk_ps.data_ptr(),  # type: ignore[union-attr]
+                        d_s_next.data_ptr(),
+                        d_w_dw.data_ptr(),
+                        d_w_pw.data_ptr(),
+                        B, C, H, W, dil, wk_kappa, 1 if has_mf else 0, stream,
+                    )
+                    if err2 != 0:
+                        raise RuntimeError(f"launch_s2_ex_dw_pw_wk_bwd failed with CUDA error {err2}")
 
-            if k == K - 1 and d_s_prev is not None:
-                d_s_next.add_(d_s_prev)
-            d_s_cur, d_s_next = d_s_next, d_s_cur
-            d_v_cur, d_v_next = d_v_next, d_v_cur
+                if k == K - 1 and d_s_prev is not None:
+                    d_s_next.add_(d_s_prev)
+                d_s_cur, d_s_next = d_s_next, d_s_cur
+                d_v_cur, d_v_next = d_v_next, d_v_cur
 
         # Initial s = h_ext feeds directly into tick 0
         d_h_ext_acc.add_(d_s_cur)
@@ -742,13 +809,22 @@ class CUDAGraphTrainer:
         self.lr_t = torch.tensor(float(lr), device=self.dev, dtype=torch.float32)
         self.loss_out = torch.zeros((), device=self.dev, dtype=torch.float32)
 
-        self.opt = torch.optim.AdamW(
-            list(model.parameters()),
-            lr=self.lr_t,
-            weight_decay=float(weight_decay),
-            capturable=True,
-            foreach=True,
-        )
+        try:
+            self.opt = torch.optim.AdamW(
+                list(model.parameters()),
+                lr=self.lr_t,
+                weight_decay=float(weight_decay),
+                capturable=True,
+                fused=True,
+            )
+        except Exception:
+            self.opt = torch.optim.AdamW(
+                list(model.parameters()),
+                lr=self.lr_t,
+                weight_decay=float(weight_decay),
+                capturable=True,
+                foreach=True,
+            )
 
         def _one_step() -> Tensor:
             if self.batch_fn is not None:
@@ -853,7 +929,7 @@ def s2_cortex_infer_mega(
     """Single-launch SM_86 full-cortex eval() inference megakernel (c0=4, c1=5)."""
     import math
 
-    lib = _load_s2_cuda_ext()
+    lib = _load_s2_cuda_ext(eye_left.device)
     if lib is None:
         raise RuntimeError("S2 CUDA extension unavailable")
     if not (eye_left.is_cuda and eye_right.is_cuda):
@@ -885,28 +961,29 @@ def s2_cortex_infer_mega(
     gl_out = torch.empty((B,), device=dev, dtype=torch.float32)
     wk_out = torch.empty((B,), device=dev, dtype=torch.float32)
 
-    stream = torch.cuda.current_stream(dev).cuda_stream
-    err = lib.launch_s2_cortex_infer_mega(
-        _p(el), _p(er),
-        _p(cortex.proj0.weight), _p(cortex.proj0.bias),
-        _p(cortex.stage0.ex_dw.weight), _p(cortex.stage0.ex_pw.weight),
-        _p(cortex.stage0.aniso), _p(cortex.stage0.bias_s), _p(cortex.stage0.w_global if use_mf else None),
-        _p(cortex.proj1.weight), _p(cortex.proj1.bias),
-        _p(cortex.stage1.ex_dw.weight), _p(cortex.stage1.ex_pw.weight),
-        _p(cortex.stage1.aniso), _p(cortex.stage1.bias_s), _p(cortex.stage1.w_global if use_mf else None),
-        _p(cortex.proj2_dw.weight), _p(cortex.proj2_pw.weight), _p(cortex.proj2_pw.bias),
-        _p(cortex.stage2.ex_dw.weight), _p(cortex.stage2.ex_pw.weight),
-        _p(cortex.stage2.aniso), _p(cortex.stage2.bias_s), _p(cortex.stage2.w_global if use_mf else None),
-        _p(cortex.readout.weight), _p(cortex.readout.bias),
-        _p(cortex.door_color_head.weight), _p(cortex.door_color_head.bias),
-        _p(cortex.door_locked_head.weight), _p(cortex.door_locked_head.bias),
-        _p(cortex.switch_locked_head.weight), _p(cortex.switch_locked_head.bias),
-        _p(cortex.loc_head.weight), _p(cortex.loc_head.bias),
-        _p(logits_out), _p(bearing_out),
-        _p(dc_out), _p(dl_out), _p(sl_out),
-        _p(disp_out), _p(gl_out), _p(wk_out),
-        B, k_ticks, dt, mu, damp, wk_kappa, use_dil, use_mf, stream,
-    )
+    with torch.cuda.device_of(el):
+        stream = torch.cuda.current_stream(dev).cuda_stream
+        err = lib.launch_s2_cortex_infer_mega(
+            _p(el), _p(er),
+            _p(cortex.proj0.weight), _p(cortex.proj0.bias),
+            _p(cortex.stage0.ex_dw.weight), _p(cortex.stage0.ex_pw.weight),
+            _p(cortex.stage0.aniso), _p(cortex.stage0.bias_s), _p(cortex.stage0.w_global if use_mf else None),
+            _p(cortex.proj1.weight), _p(cortex.proj1.bias),
+            _p(cortex.stage1.ex_dw.weight), _p(cortex.stage1.ex_pw.weight),
+            _p(cortex.stage1.aniso), _p(cortex.stage1.bias_s), _p(cortex.stage1.w_global if use_mf else None),
+            _p(cortex.proj2_dw.weight), _p(cortex.proj2_pw.weight), _p(cortex.proj2_pw.bias),
+            _p(cortex.stage2.ex_dw.weight), _p(cortex.stage2.ex_pw.weight),
+            _p(cortex.stage2.aniso), _p(cortex.stage2.bias_s), _p(cortex.stage2.w_global if use_mf else None),
+            _p(cortex.readout.weight), _p(cortex.readout.bias),
+            _p(cortex.door_color_head.weight), _p(cortex.door_color_head.bias),
+            _p(cortex.door_locked_head.weight), _p(cortex.door_locked_head.bias),
+            _p(cortex.switch_locked_head.weight), _p(cortex.switch_locked_head.bias),
+            _p(cortex.loc_head.weight), _p(cortex.loc_head.bias),
+            _p(logits_out), _p(bearing_out),
+            _p(dc_out), _p(dl_out), _p(sl_out),
+            _p(disp_out), _p(gl_out), _p(wk_out),
+            B, k_ticks, dt, mu, damp, wk_kappa, use_dil, use_mf, stream,
+        )
     if err != 0:
         raise RuntimeError(f"launch_s2_cortex_infer_mega failed with CUDA error {err}")
     return {

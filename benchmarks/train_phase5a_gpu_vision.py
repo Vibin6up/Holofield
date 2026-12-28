@@ -327,6 +327,7 @@ def main() -> None:
     parser.add_argument("--cuda-graph", action="store_true", help="Capture full step in one static CUDA Graph")
     parser.add_argument("--dilated", action="store_true", help="Alternate dilation=1/2 across ticks")
     parser.add_argument("--mean-field", action="store_true", help="Add global mean-field coupling (42p)")
+    parser.add_argument("--boundary-ste", action="store_true", help="Enable zero-param graph-safe Boundary STE (T2)")
     parser.add_argument("--dt", type=float, default=0.1, help="BAOAB sampling interval dt")
     parser.add_argument("--alpha", type=float, default=2.2, help="BAOAB critical damping alpha")
     parser.add_argument("--k-ticks", type=int, default=2, help="Inner physics ticks per stage")
@@ -355,8 +356,11 @@ def main() -> None:
         use_dilated_wave=bool(args.dilated),
         use_mean_field=bool(args.mean_field),
         use_mono_kernel=bool(args.mono),
+        use_boundary_ste=bool(args.boundary_ste),
         seed=args.seed,
     ).to(dev)
+    gen = torch.Generator(device=dev).manual_seed(args.seed + 11)
+    aug_gen = torch.Generator(device=dev).manual_seed(args.seed + 31)
     use_graph = bool(args.cuda_graph and dev.type == "cuda")
     graph_trainer = None
     if use_graph:
@@ -374,12 +378,20 @@ def main() -> None:
             lsl = (F.binary_cross_entropy_with_logits(out["switch_locked_logit"], gsl, reduction="none") * sm).sum() / sm.sum().clamp_min(1.0)
             return ld + 1.2 * lb + 0.5 * ldc + 0.35 * ldl + 0.35 * lsl + 0.35 * out["eq_loss"] + 0.25 * out["fp_loss"]
 
-        graph_trainer = CUDAGraphTrainer(cortex, _s2_loss, batch_size=B, lr=args.lr, device=dev, with_lock_states=True)
+        def _batch_in_graph():
+            el, er, gp, go, gdb, gdm, gdl, gsl = generate_gpu_binocular_batch(
+                B, dev, gen, return_lock_states=True
+            )
+            if args.aug:
+                el, er = apply_light_aug(el, er, aug_gen)
+            return el, er, gp, go, gdb, gdm, gdl, gsl
+
+        graph_trainer = CUDAGraphTrainer(
+            cortex, _s2_loss, batch_size=B, lr=args.lr, device=dev, with_lock_states=True, batch_fn=_batch_in_graph
+        )
         opt = graph_trainer.opt
     else:
         opt = torch.optim.AdamW(cortex.parameters(), lr=args.lr, weight_decay=1e-4)
-    gen = torch.Generator(device=dev).manual_seed(args.seed + 11)
-    aug_gen = torch.Generator(device=dev).manual_seed(args.seed + 31)
 
     jsonl_fh = None
     if args.log_jsonl:
@@ -423,15 +435,17 @@ def main() -> None:
                 pg["lr"] = lr_now
 
             cortex.train()
-            el, er, gt_p, gt_off, gt_db, gt_dm, gt_dl, gt_sl = generate_gpu_binocular_batch(
-                B, dev, gen, return_lock_states=True
-            )
-            if args.aug:
-                el, er = apply_light_aug(el, er, aug_gen)
-
             if graph_trainer is not None:
-                loss = graph_trainer.step(el, er, gt_p, gt_off, gt_db, gt_dm, gt_dl, gt_sl, lr_now=lr_now)
+                # Batch generation runs inside the static CUDA Graph via batch_fn!
+                graph_trainer.lr_t.fill_(float(lr_now))
+                graph_trainer.graph.replay()
+                loss = graph_trainer.loss_out
             else:
+                el, er, gt_p, gt_off, gt_db, gt_dm, gt_dl, gt_sl = generate_gpu_binocular_batch(
+                    B, dev, gen, return_lock_states=True
+                )
+                if args.aug:
+                    el, er = apply_light_aug(el, er, aug_gen)
                 out = cortex(el, er)
                 logits = out["logits"]  # type: ignore[assignment]
                 bxy = out["bearing_xy"]  # type: ignore[assignment]

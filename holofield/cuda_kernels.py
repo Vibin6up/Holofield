@@ -60,13 +60,20 @@ def _find_nvcc() -> str | None:
     return None
 
 
-def _load_cuda_ext():
-    if _EXT_CACHE["tried"]:
-        return _EXT_CACHE["ext"]
-    _EXT_CACHE["tried"] = True
+def _load_cuda_ext(device: torch.device | str | int | None = None):
     if not torch.cuda.is_available():
+        _EXT_CACHE["tried"] = True
         _EXT_CACHE["err"] = "CUDA not available"
         return None
+    if device is None:
+        maj, min_ = torch.cuda.get_device_capability()
+    else:
+        maj, min_ = torch.cuda.get_device_capability(device)
+    arch = f"sm_{maj}{min_}"
+    cache_key = f"ext_{arch}"
+    if cache_key in _EXT_CACHE:
+        return _EXT_CACHE[cache_key]
+    _EXT_CACHE["tried"] = True
     nvcc = _find_nvcc()
     if nvcc is None:
         _EXT_CACHE["err"] = "nvcc not found"
@@ -74,7 +81,7 @@ def _load_cuda_ext():
     try:
         build_dir = REPO_ROOT / ".holofield_state" / "cuda_build"
         build_dir.mkdir(parents=True, exist_ok=True)
-        so_path = build_dir / "libholofield_v23_sm86.so"
+        so_path = build_dir / f"libholofield_v24_{arch}.so"
         src_mtime = CUDA_SRC.stat().st_mtime
         if not so_path.exists() or so_path.stat().st_mtime < src_mtime:
             cmd = [
@@ -83,7 +90,7 @@ def _load_cuda_ext():
                 "-Xcompiler",
                 "-fPIC",
                 "-O3",
-                "-arch=sm_86",
+                f"-arch={arch}",
                 "--ptxas-options=-v",
                 "-DHOLOFIELD_STANDALONE_CUBIN",
                 str(CUDA_SRC),
@@ -93,6 +100,7 @@ def _load_cuda_ext():
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
             if proc.returncode != 0 or not so_path.exists():
                 _EXT_CACHE["err"] = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-800:]
+                _EXT_CACHE[cache_key] = None
                 return None
 
         lib = ctypes.CDLL(str(so_path))
@@ -199,9 +207,11 @@ def _load_cuda_ext():
         ]
         lib.launch_su2_adaptive_fused.restype = ctypes.c_int
         _EXT_CACHE["ext"] = lib
+        _EXT_CACHE[cache_key] = lib
         return lib
     except Exception as exc:
         _EXT_CACHE["err"] = str(exc)
+        _EXT_CACHE[cache_key] = None
         return None
 
 
@@ -343,7 +353,7 @@ def su2_cayley_fused_loops(
         and state.shape[2] == 4
         and state.shape[1] <= 64
     ):
-        ext = _load_cuda_ext()
+        ext = _load_cuda_ext(state.device)
         if ext is not None:
             s_c = state.contiguous()
             a_c = anchor.contiguous()
@@ -352,26 +362,27 @@ def su2_cayley_fused_loops(
             act_c = active_mask.to(dtype=torch.float32).contiguous()
             om_c = omega_z.to(dtype=torch.float32).contiguous()
             out = torch.empty_like(s_c)
-            stream = torch.cuda.current_stream(s_c.device).cuda_stream
-            rc = ext.launch_su2_cayley_fused(
-                s_c.data_ptr(),
-                a_c.data_ptr(),
-                src_c.data_ptr(),
-                j_c.data_ptr(),
-                act_c.data_ptr(),
-                om_c.data_ptr(),
-                out.data_ptr(),
-                int(s_c.shape[0]),
-                int(s_c.shape[1]),
-                int(src_c.shape[1]),
-                int(steps),
-                float(dt),
-                float(gamma),
-                float(lambda_anc),
-                float(j_scale),
-                1 if include_fiber else 0,
-                ctypes.c_void_p(stream),
-            )
+            with torch.cuda.device_of(s_c):
+                stream = torch.cuda.current_stream(s_c.device).cuda_stream
+                rc = ext.launch_su2_cayley_fused(
+                    s_c.data_ptr(),
+                    a_c.data_ptr(),
+                    src_c.data_ptr(),
+                    j_c.data_ptr(),
+                    act_c.data_ptr(),
+                    om_c.data_ptr(),
+                    out.data_ptr(),
+                    int(s_c.shape[0]),
+                    int(s_c.shape[1]),
+                    int(src_c.shape[1]),
+                    int(steps),
+                    float(dt),
+                    float(gamma),
+                    float(lambda_anc),
+                    float(j_scale),
+                    1 if include_fiber else 0,
+                    ctypes.c_void_p(stream),
+                )
             if rc != 0:
                 raise RuntimeError(f"launch_su2_cayley_fused failed with CUDA error {rc}")
             return out
@@ -397,24 +408,25 @@ def su2_ghrr_bind_decay(
         and field.dim() == 3
         and field.shape[2] == 4
     ):
-        ext = _load_cuda_ext()
+        ext = _load_cuda_ext(field.device)
         if ext is not None:
             f_c = field.contiguous()
             r_c = role.contiguous()
             p_c = packet.contiguous()
             out = torch.empty_like(f_c)
-            stream = torch.cuda.current_stream(f_c.device).cuda_stream
-            rc = ext.launch_su2_ghrr_bind_decay(
-                f_c.data_ptr(),
-                r_c.data_ptr(),
-                p_c.data_ptr(),
-                out.data_ptr(),
-                int(f_c.shape[0]),
-                int(f_c.shape[1]),
-                float(gain),
-                float(decay),
-                ctypes.c_void_p(stream),
-            )
+            with torch.cuda.device_of(f_c):
+                stream = torch.cuda.current_stream(f_c.device).cuda_stream
+                rc = ext.launch_su2_ghrr_bind_decay(
+                    f_c.data_ptr(),
+                    r_c.data_ptr(),
+                    p_c.data_ptr(),
+                    out.data_ptr(),
+                    int(f_c.shape[0]),
+                    int(f_c.shape[1]),
+                    float(gain),
+                    float(decay),
+                    ctypes.c_void_p(stream),
+                )
             if rc != 0:
                 raise RuntimeError(f"launch_su2_ghrr_bind_decay failed with CUDA error {rc}")
             return out
@@ -518,7 +530,7 @@ def su2_adaptive_fused_loops(
         and state.shape[2] == 4
         and state.shape[1] <= 64
     ):
-        ext = _load_cuda_ext()
+        ext = _load_cuda_ext(state.device)
         if ext is not None:
             s_c = state.contiguous()
             a_c = anchor.contiguous()
@@ -529,34 +541,35 @@ def su2_adaptive_fused_loops(
             out = torch.empty_like(s_c)
             exec_steps = torch.zeros((s_c.shape[0],), dtype=torch.int32, device=s_c.device)
             baoab_fric = math.exp(-(2.0 * baoab_alpha + 0.5) * dt)
-            stream = torch.cuda.current_stream(s_c.device).cuda_stream
-            rc = ext.launch_su2_adaptive_fused(
-                s_c.data_ptr(),
-                a_c.data_ptr(),
-                src_c.data_ptr(),
-                j_c.data_ptr(),
-                act_c.data_ptr(),
-                om_c.data_ptr(),
-                out.data_ptr(),
-                exec_steps.data_ptr(),
-                int(s_c.shape[0]),
-                int(s_c.shape[1]),
-                int(src_c.shape[1]),
-                int(max_steps),
-                float(dt),
-                float(gamma),
-                float(lambda_anc),
-                float(j_scale),
-                float(wk_kappa),
-                float(fp_tol),
-                float(baoab_mu),
-                float(baoab_fric),
-                float(baoab_coriolis),
-                1 if use_glial else 0,
-                1 if use_baoab else 0,
-                1 if include_fiber else 0,
-                ctypes.c_void_p(stream),
-            )
+            with torch.cuda.device_of(s_c):
+                stream = torch.cuda.current_stream(s_c.device).cuda_stream
+                rc = ext.launch_su2_adaptive_fused(
+                    s_c.data_ptr(),
+                    a_c.data_ptr(),
+                    src_c.data_ptr(),
+                    j_c.data_ptr(),
+                    act_c.data_ptr(),
+                    om_c.data_ptr(),
+                    out.data_ptr(),
+                    exec_steps.data_ptr(),
+                    int(s_c.shape[0]),
+                    int(s_c.shape[1]),
+                    int(src_c.shape[1]),
+                    int(max_steps),
+                    float(dt),
+                    float(gamma),
+                    float(lambda_anc),
+                    float(j_scale),
+                    float(wk_kappa),
+                    float(fp_tol),
+                    float(baoab_mu),
+                    float(baoab_fric),
+                    float(baoab_coriolis),
+                    1 if use_glial else 0,
+                    1 if use_baoab else 0,
+                    1 if include_fiber else 0,
+                    ctypes.c_void_p(stream),
+                )
             if rc != 0:
                 raise RuntimeError(f"launch_su2_adaptive_fused failed with CUDA error {rc}")
             return out, exec_steps

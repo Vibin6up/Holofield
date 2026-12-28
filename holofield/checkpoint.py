@@ -26,6 +26,8 @@ import base64
 import hashlib
 import json
 import os
+import shutil
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List, Tuple
 
@@ -514,11 +516,52 @@ def _restore_agent(agent: AutonomousMarmosetAgent, data: Dict[str, object]) -> N
     agent.last_cb_pred = None
 
 
-def save_world_checkpoint(world: DualMarmosetWorld, path: str | Path) -> Dict[str, object]:
-    """Atomically write a SHA-256-verified 0o600 JSON checkpoint of DualMarmosetWorld."""
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    payload: Dict[str, object] = {
+def _fsync_dir(directory: Path) -> None:
+    try:
+        dir_fd = os.open(str(directory), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+
+
+def _prev_backup_path(target: Path) -> Path:
+    return target.with_name(f"{target.stem}.prev{target.suffix}")
+
+
+def _write_verified_payload(payload: Dict[str, object], target: Path) -> Dict[str, object]:
+    payload_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
+    tmp_path = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    encoded = f'{{"payload":{payload_json},"schema":"{SCHEMA_VERSION}","sha256":"{digest}"}}'.encode("utf-8")
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        view = memoryview(encoded)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    if target.exists():
+        prev_ok, _ = verify_checkpoint(target)
+        if prev_ok:
+            prev_path = _prev_backup_path(target)
+            prev_tmp = target.with_name(f".{prev_path.name}.{os.getpid()}.tmp")
+            shutil.copy2(str(target), str(prev_tmp))
+            os.chmod(prev_tmp, 0o600)
+            os.replace(prev_tmp, prev_path)
+            os.chmod(prev_path, 0o600)
+    os.replace(tmp_path, target)
+    os.chmod(target, 0o600)
+    _fsync_dir(target.parent)
+    return {"path": str(target), "sha256": digest, "bytes": len(encoded), "step_num": int(payload["step_num"])}
+
+
+def _snapshot_world_payload(world: DualMarmosetWorld) -> Dict[str, object]:
+    return {
         "schema": SCHEMA_VERSION,
         "step_num": int(world.step_num),
         "stage": str(world.stage),
@@ -558,18 +601,54 @@ def save_world_checkpoint(world: DualMarmosetWorld, path: str | Path) -> Dict[st
         "agent_a": _serialize_agent(world.agent_a),
         "agent_b": _serialize_agent(world.agent_b),
     }
-    payload_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    digest = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
-    tmp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-    encoded = f'{{"payload":{payload_json},"schema":"{SCHEMA_VERSION}","sha256":"{digest}"}}'.encode("utf-8")
-    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, encoded)
-    finally:
-        os.close(fd)
-    os.replace(tmp_path, target)
-    os.chmod(target, 0o600)
-    return {"path": str(target), "sha256": digest, "bytes": len(encoded), "step_num": world.step_num}
+
+
+def save_world_checkpoint(world: DualMarmosetWorld, path: str | Path) -> Dict[str, object]:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = _snapshot_world_payload(world)
+    return _write_verified_payload(payload, target)
+
+
+class AsyncCheckpointWriter:
+    """2-stage Chandy-Lamport async checkpoint writer (snapshot < 1.5 ms, fsync off-thread)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self.last_result: Dict[str, object] | None = None
+        self.last_error: str = ""
+
+    def submit(self, world: DualMarmosetWorld, path: str | Path) -> bool:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return False
+            target = Path(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            payload = _snapshot_world_payload(world)
+
+            def _commit() -> None:
+                try:
+                    res = _write_verified_payload(payload, target)
+                    with self._lock:
+                        self.last_result = res
+                        self.last_error = ""
+                except Exception as exc:
+                    with self._lock:
+                        self.last_error = str(exc)
+
+            self._thread = threading.Thread(target=_commit, name="holofield-ckpt", daemon=True)
+            self._thread.start()
+            return True
+
+    def flush(self, timeout: float = 5.0) -> bool:
+        t = self._thread
+        if t is not None and t.is_alive():
+            t.join(timeout=timeout)
+        return not (self._thread is not None and self._thread.is_alive())
+
+    def close(self, timeout: float = 5.0) -> None:
+        self.flush(timeout=timeout)
 
 
 def verify_checkpoint(path: str | Path) -> Tuple[bool, str]:
@@ -593,12 +672,27 @@ def verify_checkpoint(path: str | Path) -> Tuple[bool, str]:
         return False, f"corrupt checkpoint JSON: {exc}"
 
 
-def load_world_checkpoint(world: DualMarmosetWorld, path: str | Path) -> Dict[str, object]:
-    """Verify and restore full DualMarmosetWorld state from a 0o600 SHA-256 checkpoint."""
-    ok, msg = verify_checkpoint(path)
+def load_world_checkpoint(
+    world: DualMarmosetWorld,
+    path: str | Path,
+    *,
+    allow_rollback: bool = True,
+) -> Dict[str, object]:
+    """Verify and restore full DualMarmosetWorld state from a 0o600 SHA-256 checkpoint.
+
+    Falls back cleanly to `<stem>.prev<suffix>` if primary is corrupt and rollback is allowed.
+    """
+    target = Path(path)
+    rolled_back = False
+    ok, msg = verify_checkpoint(target)
     if not ok:
-        raise ValueError(f"Checkpoint verification failed: {msg}")
-    env = json.loads(Path(path).read_text(encoding="utf-8"))
+        prev = _prev_backup_path(target)
+        if allow_rollback and prev.exists() and verify_checkpoint(prev)[0]:
+            target = prev
+            rolled_back = True
+        else:
+            raise ValueError(f"Checkpoint verification failed: {msg}")
+    env = json.loads(target.read_text(encoding="utf-8"))
     payload = env["payload"]
 
     from holofield.marmoset_world import WorldObject
@@ -760,7 +854,13 @@ def load_world_checkpoint(world: DualMarmosetWorld, path: str | Path) -> Dict[st
                     if o.kind == "door" and o.locked:
                         o.color = world.required_key_color
 
-    return {"step_num": world.step_num, "stage": world.stage, "sha256": env["sha256"]}
+    return {
+        "step_num": world.step_num,
+        "stage": world.stage,
+        "sha256": env["sha256"],
+        "rolled_back": rolled_back,
+        "path": str(target),
+    }
 
 
 __all__ = [
@@ -768,4 +868,5 @@ __all__ = [
     "save_world_checkpoint",
     "verify_checkpoint",
     "load_world_checkpoint",
+    "AsyncCheckpointWriter",
 ]

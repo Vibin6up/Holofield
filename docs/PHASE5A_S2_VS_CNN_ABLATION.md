@@ -254,3 +254,30 @@ Rewrote `holofield/cuda/s2_baoab_kernel.cu` (`libholofield_s2_v23_sm86.so`) and 
 - **Gauge-Folded `W8A8 INT8`:** **`3.91×` compress | `cos=0.996635` | `drop=-0.073 pp`** (`57×` tighter than un-folded `S²-V2.2`'s `-4.175 pp`!).
 - **Real 4-Room Sim-to-Live (`256` frames):** `Partner-A=98.84%`, `Partner-B=97.53%`, `DoorColor=98.95%`, `DoorLock=96.46%`, `SwLock=99.27%`, `MAE=1.048t`, **`Det=95.21%`**.
 - **Promotion Gate Result:** `W8A8` (`-0.073 > -1.0 pp`), `Partner-A` (`98.84% >= 95%`), and `DoorLock` (`96.46% >= 95%`) all **PASS**; `real_det` (`95.21%` vs `>= 96.0%`) missed by **`-0.79 pp`**, so **`S²-V2.1` (`96.24%` real_det) stays live** while `S²-V2.3` weights are saved at `.holofield_state/live/vision_s2v23_rtx3090.pt`. Clean (un-augmented) PTQ sensitivity on `S²-V2.2 Mono+Graph` (`-12.60 pp` even after triplet folding) also remains transparently flagged as a real advantage for `CNN (Graph)` clean per-tensor PTQ (`-0.73 pp`).
+
+---
+
+## Round 6 (`S²-V2.4`, `v2.9.0` Phase 0) — Clean `W8A8` Solved (`P1`/`P2`/`T2`), `3×` Fused `s2_stage_mono_bwd_tmpl`, & Live Promotion
+
+### 1. Root Cause & Fix of Clean `S²` `W8A8` Drop (`-12.60 pp` → **`+0.229 pp` 5-seed mean!**)
+A 38-site Leave-One-Out ablation isolated **`>92%`** of the clean `S²` per-tensor `W8A8` drop to **`in_rgb = _q_sym_int8(eyes_cat)`**: uncentered `[0, 1]` quantization wastes `[-127, -1]`, colliding `RGB_OCCLUDED = (0.025, 0.035, 0.060)` and `RGB_OOB = (0.020, 0.030, 0.050)` onto the exact same `(R, G)` INT8 bins and amplifying `1,610×` through the `1/||z||₂` `S²` projective singularity on blank patches (propagating `93.9%` via `amax`/`-amin`).
+- **Fix `P1` (`0` params, `0` calib, `0` retraining):** Pad RGB with `0.0` first, shift by `-0.5` into `[-0.5, +0.5]` (`scale = 0.5/127`, halving RGB step!), absorb `+0.5 * sum(W0)` into `proj0.bias` (exact in FP32).
+- **Fix `P2` (`0` params):** Data-free bi-level Sinkhorn Cross-Layer Equalization (`CLE`, Nagel et al. *ICCV* 2019) on `(proj2_dw, proj2_pw)` and `(ex_dw, ex_pw)` + separated dynamic `INT8` quantization for small-norm `stereo_vec`.
+- **Fix `T2` (`0` params, graph-safe):** Optional `use_boundary_ste=True` straight-through projection on input/weights/boundary spins (zero changes inside `s2_stage_mono_fwd_tmpl`).
+- **Kernel & Trainer Speedups:** Implemented templated fused backward **`s2_stage_mono_bwd_tmpl<TC,TH,TW,USE_MF>`** (`20/20` kernels **`0 B` spill / `0 B` stack**, `16/16` parity `worst_rel=4.26e-07`, eliminating 32-way/576-way serialized intra-warp `atomicAdd`s: Stage-0 `(4,12,12)` **`253.9 → 83.4 µs` (`3.05×` faster)**, Stage-1/2 `(5,6,6)` **`84.8 → 32.6 µs` (`2.60×` faster)**) + `batch_fn` inside `CUDAGraphTrainer` + `AdamW(fused=True, capturable=True)` + skipping `F.pad` `s0_diff_sq` during `train()`.
+
+### 2. Clean 5-Seed `W8A8` & Throughput (`LOCKED_EVAL_SEEDS_10[:5]`, `5,000` steps, `B=256`, `0` aug)
+
+| Arm (`SM_86`, RTX 3090) | Mean Train/s | FP32 Det | `P1` `W8A8` Drop Mean (Worst) | Uncentered Stock Drop Mean (Worst) |
+| :--- | ---: | ---: | ---: | ---: |
+| `S²-V2.2 Mono+Graph` *(prev Round 5)* | `89,428`/s | `96.46%` | n/a | `-12.60 pp` *(5-seed prev `-7.87` / `-17.43`)* |
+| **`S²-V2.4 Mono+Graph` (`No-STE`, `P1+P2`)** | **`118,216`/s** (`+32.2%`) | **`97.39%`** | **`-0.254 pp` (`-0.66 pp`)** | `-4.048 pp` (`-7.06 pp`) |
+| **`S²-V2.4 Mono+Graph+STE` (`P1+P2+T2`)** | `95,861`/s | `96.93%` | **`+0.229 pp` (`+0.05 pp`!)** | `-6.450 pp` (`-9.64 pp`) |
+| `CNN (Graph, batch_fn + fused AdamW)` | **`237,080`/s** (`2.01×` vs `No-STE`) | — | *(Round 5 clean PT: `-0.73 pp`, PC: `-5.93 pp`)* | — |
+
+### 3. Production `120 s` `S²-V2.4` Burn (`vision_s2v24_rtx3090.pt`, **4/4 Gates PASSED → PROMOTED LIVE**)
+- **Throughput / Memory:** `43,761` steps, **`11,202,816` stereo pairs** (`93,356`/s w/ `STE(T2)` + `--aug`, **`88 MiB` VRAM**, `69.03 °C`).
+- **Disjoint Synth Test (`test_seed=302642`):** **`99.00%`** Det, **`97.92%`** F1, **`0.503t`** MAE, `99.30%` DoorColor, `99.47%` DoorLock, `99.19%` SwLock, `K=2×` `98.88%` (`MAE=0.518t`, `eq: 0.0043 -> 0.0042`), **`S²` norm err `1.79e-07`**, outlier **`1.732×`**.
+- **Full `W8A8 INT8` (`P1+P2+T2`):** **`3.91×` compress | `cos=0.996762` | `drop=+0.049 pp`**.
+- **Real 4-Room Sim-to-Live (`256` frames):** **`Det=97.12%` (`+0.88 pp` over live `S²-V2.1`!)**, **`F1=97.33%`**, **`MAE=0.784t` (`-0.102t` tighter!)**, **`Partner-A=96.51%`**, **`Partner-B=95.06%`**, **`DoorColor=98.95%`**, **`DoorLock=97.24%`**, **`SwLock=100.00%`**.
+- **Promotion Gate Verdict:** `real_det` (`97.12% >= 96.0%`), `W8A8` (`+0.049 >= -1.0 pp`), `Partner-A` (`96.51% >= 95%`), and `DoorLock` (`97.24% >= 95%`) **ALL PASS → `S²-V2.4` promoted to the live Observatory (`v2.9.0`, no `--llm-url`)!**

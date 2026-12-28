@@ -24,6 +24,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+import numpy as np
+import torch
+from torch import Tensor
+
 
 def assert_disjoint_splits(
     train_items: Iterable[str],
@@ -603,8 +607,268 @@ class ParietalReachabilityVerifier:
         }
 
 
+LOCKED_EVAL_SEEDS_10: Tuple[int, ...] = (
+    202601,
+    203610,
+    204619,
+    205628,
+    206637,
+    207646,
+    208655,
+    209664,
+    210673,
+    211682,
+)
+
+
+def holm_bonferroni(p_values: Sequence[float], alpha: float = 0.05) -> List[bool]:
+    """Holm-Bonferroni step-down family-wise error control (returns reject flags)."""
+    m = len(p_values)
+    if m == 0:
+        return []
+    indexed = sorted(enumerate(float(p) for p in p_values), key=lambda kv: kv[1])
+    rejected = [False] * m
+    for rank, (orig_idx, pval) in enumerate(indexed):
+        if pval <= alpha / float(m - rank):
+            rejected[orig_idx] = True
+        else:
+            break
+    return rejected
+
+
+def _interquartile_mean(vals: np.ndarray) -> float:
+    flat = np.sort(np.asarray(vals, dtype=np.float64).ravel())
+    n = flat.size
+    if n == 0:
+        return 0.0
+    if n < 4:
+        return float(np.mean(flat))
+    lo = int(np.floor(0.25 * n))
+    hi = int(np.ceil(0.75 * n))
+    return float(np.mean(flat[lo:hi]))
+
+
+def _mann_whitney_poi(a_row: np.ndarray, b_row: np.ndarray) -> float:
+    """P(A > B) + 0.5 * P(A == B) via vectorized pairwise comparison."""
+    a = np.asarray(a_row, dtype=np.float64)[:, None]
+    b = np.asarray(b_row, dtype=np.float64)[None, :]
+    return float(np.mean((a > b) + 0.5 * (a == b)))
+
+
+def rliable_iqm_poi_bootstrap(
+    scores_a: Sequence[Sequence[float]] | np.ndarray,
+    scores_b: Sequence[Sequence[float]] | np.ndarray,
+    *,
+    n_boot: int = 2000,
+    seed: int = 202601,
+    alpha: float = 0.05,
+) -> Dict[str, object]:
+    """Pure-NumPy rliable IQM, Mann-Whitney PoI, Cliff's delta & stratified bootstrap CI.
+
+    Inputs have shape (n_tasks, n_seeds). Positive delta favors arm A over arm B.
+    """
+    a = np.atleast_2d(np.asarray(scores_a, dtype=np.float64))
+    b = np.atleast_2d(np.asarray(scores_b, dtype=np.float64))
+    if a.shape != b.shape or a.size == 0:
+        raise ValueError(f"Expected matching non-empty (n_tasks, n_seeds) arrays, got {a.shape} vs {b.shape}")
+    n_tasks, n_seeds = a.shape
+    rng = np.random.default_rng(int(seed))
+
+    iqm_a = _interquartile_mean(a)
+    iqm_b = _interquartile_mean(b)
+    poi = float(np.mean([_mann_whitney_poi(a[t], b[t]) for t in range(n_tasks)]))
+    delta = 2.0 * poi - 1.0
+
+    boot_iqm_diff = np.empty(int(n_boot), dtype=np.float64)
+    boot_poi = np.empty(int(n_boot), dtype=np.float64)
+    for bi in range(int(n_boot)):
+        idx_a = rng.integers(0, n_seeds, size=(n_tasks, n_seeds))
+        idx_b = rng.integers(0, n_seeds, size=(n_tasks, n_seeds))
+        ba = np.take_along_axis(a, idx_a, axis=1)
+        bb = np.take_along_axis(b, idx_b, axis=1)
+        boot_iqm_diff[bi] = _interquartile_mean(ba) - _interquartile_mean(bb)
+        boot_poi[bi] = float(np.mean([_mann_whitney_poi(ba[t], bb[t]) for t in range(n_tasks)]))
+
+    lo_q = 100.0 * (alpha / 2.0)
+    hi_q = 100.0 * (1.0 - alpha / 2.0)
+    ci_diff = (float(np.percentile(boot_iqm_diff, lo_q)), float(np.percentile(boot_iqm_diff, hi_q)))
+    ci_poi = (float(np.percentile(boot_poi, lo_q)), float(np.percentile(boot_poi, hi_q)))
+    return {
+        "iqm_a": iqm_a,
+        "iqm_b": iqm_b,
+        "iqm_diff": iqm_a - iqm_b,
+        "iqm_diff_ci": ci_diff,
+        "poi": poi,
+        "poi_ci": ci_poi,
+        "cliffs_delta": delta,
+        "significant_improvement": bool(ci_poi[0] > 0.50),
+        "n_tasks": int(n_tasks),
+        "n_seeds": int(n_seeds),
+        "n_boot": int(n_boot),
+    }
+
+
+def assert_arm_symmetry(
+    spec_a: Dict[str, object],
+    spec_b: Dict[str, object],
+    *,
+    max_param_rel_diff: float = 0.05,
+) -> None:
+    """Enforce matched-parameter, matched-augmentation, and CUDA-Graph symmetry across A/B arms."""
+    pa = float(spec_a["params"])  # type: ignore[arg-type]
+    pb = float(spec_b["params"])  # type: ignore[arg-type]
+    rel = abs(pa - pb) / max(1.0, max(pa, pb))
+    if rel > float(max_param_rel_diff):
+        raise ValueError(f"Asymmetric parameter counts: {int(pa)} vs {int(pb)} (rel={rel:.3f} > {max_param_rel_diff:.3f})")
+    for key in ("aug", "cuda_graph", "steps", "batch_size", "loss_heads"):
+        if key in spec_a and key in spec_b and spec_a[key] != spec_b[key]:
+            raise ValueError(f"Asymmetric A/B arm field '{key}': {spec_a[key]!r} != {spec_b[key]!r}")
+
+
+class StrictPixelProxy:
+    """Runtime proxy blocking any symbolic/oracle environment leak into pixel-only agents."""
+
+    _DEFAULT_ALLOWED: Tuple[str, ...] = (
+        "render_binocular",
+        "render_binocular_eye_views",
+        "drives",
+        "step",
+        "reset",
+        "homeostatic_drives",
+        "proprio_vel_3d",
+    )
+
+    def __init__(self, env: object, allowed_attrs: Optional[Sequence[str]] = None) -> None:
+        object.__setattr__(self, "_env", env)
+        object.__setattr__(self, "_allowed", frozenset(allowed_attrs or self._DEFAULT_ALLOWED))
+
+    def __getattr__(self, name: str) -> object:
+        allowed: frozenset[str] = object.__getattribute__(self, "_allowed")
+        if name not in allowed:
+            raise RuntimeError(f"StrictPixelProxy blocked forbidden oracle attribute access: '{name}'")
+        env = object.__getattribute__(self, "_env")
+        return getattr(env, name)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise RuntimeError(f"StrictPixelProxy is read-only; cannot set '{name}'")
+
+
+class CleverHansAuditor:
+    """Zero-retrain counterfactual shortcut detector for binocular vision models."""
+
+    @staticmethod
+    @torch.no_grad()
+    def probe_blindfold(model: object, eye_shape: Tuple[int, int, int, int]) -> Dict[str, float]:
+        """Run all-zero eyes through model and report max probability & logit norm."""
+        dev = next(model.parameters()).device  # type: ignore[attr-defined]
+        zeros = torch.zeros(eye_shape, device=dev, dtype=torch.float32)
+        out = model(zeros, zeros)  # type: ignore[operator]
+        probs = torch.sigmoid(out["logits"].float())
+        return {
+            "max_prob": float(probs.max().item()),
+            "mean_prob": float(probs.mean().item()),
+            "logit_rms": float(out["logits"].float().pow(2).mean().sqrt().item()),
+        }
+
+    @staticmethod
+    @torch.no_grad()
+    def probe_chromatic_shift(
+        model: object,
+        eye_l: Tensor,
+        eye_r: Tensor,
+        rgb_gain: Tuple[float, float, float] = (1.28, 1.00, 0.72),
+    ) -> Dict[str, float]:
+        """Simulate warm/cool illuminant diagonal shift (Von Kries test)."""
+        g = torch.tensor(rgb_gain, device=eye_l.device, dtype=eye_l.dtype).view(1, 1, 1, 3)
+        base = model(eye_l, eye_r)  # type: ignore[operator]
+        shift = model((eye_l * g).clamp(0.0, 1.0), (eye_r * g).clamp(0.0, 1.0))  # type: ignore[operator]
+        b_pred = (base["logits"] > 0).float()
+        s_pred = (shift["logits"] > 0).float()
+        return {
+            "pred_agreement": float((b_pred == s_pred).float().mean().item()),
+            "mean_abs_logit_delta": float((shift["logits"] - base["logits"]).abs().mean().item()),
+            "bearing_mae": float((shift["bearing_xy"] - base["bearing_xy"]).abs().mean().item()),
+        }
+
+    @staticmethod
+    @torch.no_grad()
+    def probe_bg_swap(
+        model: object,
+        eye_l: Tensor,
+        eye_r: Tensor,
+        bg_mask: Tensor,
+        new_bg_rgb: Tuple[float, float, float] = (0.28, 0.24, 0.30),
+    ) -> Dict[str, float]:
+        """Replace background pixels while preserving foreground objects identically."""
+        bg_col = torch.tensor(new_bg_rgb, device=eye_l.device, dtype=eye_l.dtype).view(1, 1, 1, 3)
+        m = bg_mask.to(device=eye_l.device, dtype=eye_l.dtype)
+        if m.ndim == 3:
+            m = m.unsqueeze(-1)
+        el_sw = torch.where(m > 0.5, bg_col.expand_as(eye_l), eye_l)
+        er_sw = torch.where(m > 0.5, bg_col.expand_as(eye_r), eye_r)
+        base = model(eye_l, eye_r)  # type: ignore[operator]
+        sw = model(el_sw, er_sw)  # type: ignore[operator]
+        b_pred = (base["logits"] > 0).float()
+        s_pred = (sw["logits"] > 0).float()
+        return {
+            "pred_agreement": float((b_pred == s_pred).float().mean().item()),
+            "bearing_mae": float((sw["bearing_xy"] - base["bearing_xy"]).abs().mean().item()),
+        }
+
+    @staticmethod
+    @torch.no_grad()
+    def probe_target_mask(
+        model: object,
+        eye_l: Tensor,
+        eye_r: Tensor,
+        target_mask_l: Tensor,
+        target_mask_r: Tensor,
+        class_idx: int,
+        fill_rgb: Tuple[float, float, float] = (0.08, 0.10, 0.13),
+    ) -> Dict[str, float]:
+        """Erase only target pixels; true detector probability MUST drop sharply."""
+        fill = torch.tensor(fill_rgb, device=eye_l.device, dtype=eye_l.dtype).view(1, 1, 1, 3)
+        ml = target_mask_l.to(device=eye_l.device, dtype=eye_l.dtype)
+        mr = target_mask_r.to(device=eye_r.device, dtype=eye_r.dtype)
+        if ml.ndim == 3:
+            ml = ml.unsqueeze(-1)
+        if mr.ndim == 3:
+            mr = mr.unsqueeze(-1)
+        base = model(eye_l, eye_r)  # type: ignore[operator]
+        masked = model(torch.where(ml > 0.5, fill.expand_as(eye_l), eye_l), torch.where(mr > 0.5, fill.expand_as(eye_r), eye_r))  # type: ignore[operator]
+        p_before = float(torch.sigmoid(base["logits"][:, class_idx]).mean().item())
+        p_after = float(torch.sigmoid(masked["logits"][:, class_idx]).mean().item())
+        return {
+            "prob_before": p_before,
+            "prob_after": p_after,
+            "prob_drop": p_before - p_after,
+        }
+
+    @staticmethod
+    @torch.no_grad()
+    def probe_stereo_swap(model: object, eye_l: Tensor, eye_r: Tensor) -> Dict[str, float]:
+        """Swap (eye_L, eye_R) and verify binocular disparity sign/vector flips."""
+        base = model(eye_l, eye_r)  # type: ignore[operator]
+        swap = model(eye_r, eye_l)  # type: ignore[operator]
+        sv_b = base.get("stereo_vec")
+        sv_s = swap.get("stereo_vec")
+        if sv_b is None or sv_s is None:
+            return {"has_stereo_vec": 0.0, "anti_sym_err": 0.0}
+        # Exact antisymmetry: s_L x s_R == -(s_R x s_L)
+        return {
+            "has_stereo_vec": 1.0,
+            "anti_sym_err": float((sv_b + sv_s).abs().max().item()),
+        }
+
+
 __all__ = [
+    "LOCKED_EVAL_SEEDS_10",
     "assert_disjoint_splits",
+    "assert_arm_symmetry",
+    "holm_bonferroni",
+    "rliable_iqm_poi_bootstrap",
+    "StrictPixelProxy",
+    "CleverHansAuditor",
     "SurpriseGate",
     "AdaptiveConformalCalibrator",
     "AnchorEvidenceGate",

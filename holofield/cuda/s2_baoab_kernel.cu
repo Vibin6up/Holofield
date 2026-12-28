@@ -1455,6 +1455,394 @@ extern "C" int launch_s2_stage_mono_fwd(
     return static_cast<int>(cudaGetLastError());
 }
 
+// Templated per-sample fused backward mono-kernel: BAOAB + PW + DW + WK + MF in 1 launch!
+// Eliminates d_ex_buf, d_g_wk_ps, d_s_mean DRAM traffic and 32/576-way serialized atomics.
+template <int TC, int TH, int TW, bool USE_MF>
+__global__ __launch_bounds__(192)
+void s2_stage_mono_bwd_tmpl(
+    const float* __restrict__ s_in,
+    const float* __restrict__ v_in,
+    const float* __restrict__ h_ext,
+    const float* __restrict__ ex,
+    const float* __restrict__ w_dw,
+    const float* __restrict__ w_pw,
+    const float* __restrict__ aniso,
+    const float* __restrict__ bias,
+    const float* __restrict__ w_global,
+    const float* __restrict__ s_mean,
+    const float* __restrict__ g_wk_ps,
+    const float* __restrict__ h_eff_saved,
+    const float* __restrict__ d_s_out,
+    const float* __restrict__ d_v_out,
+    const float* __restrict__ d_h_eff_out,
+    const float* __restrict__ d_tens_out,
+    float* __restrict__ d_s_in,
+    float* __restrict__ d_v_in,
+    float* __restrict__ d_h_ext_acc,
+    float* __restrict__ d_w_dw,
+    float* __restrict__ d_w_pw,
+    float* __restrict__ d_aniso,
+    float* __restrict__ d_bias,
+    float* __restrict__ d_w_global,
+    int dil, float dt, float mu, float damp, float wk_kappa
+) {
+    constexpr int HW = TH * TW;
+    constexpr int HW_PAD = HW | 1;
+    constexpr int D = TC * 3;
+    constexpr int CHW = TC * HW;
+    constexpr int DHW = D * HW;
+    constexpr int D_PAD = D * HW_PAD;
+
+    __shared__ float s_sin[D_PAD];
+    __shared__ float s_buf0[D_PAD];   // d_hraw -> overwritten by d_ex_d
+    __shared__ float s_buf1[D_PAD];   // d_ex
+    __shared__ float s_buf2[D_PAD];   // ex_d
+    __shared__ float s_wdw[D * 9];
+    __shared__ float s_wpw[D * D];
+    __shared__ float s_an[D];
+    __shared__ float s_bi[D];
+    __shared__ float s_wg[D];
+    __shared__ float s_smean[D];
+    __shared__ float s_dsmean[D];
+    __shared__ float s_red[6];
+    __shared__ float s_dgwk_b;
+
+    const int b = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int sample_off = b * DHW;
+    const int tens_off = b * CHW;
+    const float g_wk = g_wk_ps[b];
+    const float c_b = 0.5f * dt * mu;
+    const float c_a = 0.5f * dt;
+    const float c_o = 0.25f * dt;
+
+    for (int i = tid; i < DHW; i += 192) {
+        const int d = i / HW;
+        const int hw = i - d * HW;
+        s_sin[d * HW_PAD + hw] = s_in[sample_off + i];
+    }
+    for (int i = tid; i < D * 9; i += 192) s_wdw[i] = w_dw[i];
+    for (int i = tid; i < D * D; i += 192) s_wpw[i] = w_pw[i];
+    if (tid < D) {
+        s_an[tid] = aniso[tid];
+        s_bi[tid] = bias[tid];
+        if constexpr (USE_MF) {
+            s_wg[tid] = w_global[tid];
+            s_smean[tid] = s_mean[b * D + tid];
+        }
+    }
+    __syncthreads();
+
+    // 1. BAOAB + Glial + Tension backward (0 global atomics!)
+    float dgwk_acc = 0.0f;
+    for (int idx = tid; idx < CHW; idx += 192) {
+        const int c = idx / HW;
+        const int hw = idx - c * HW;
+        const int o = c * 3;
+        const int lo_s = o * HW_PAD + hw;
+        const int lo_g = sample_off + o * HW + hw;
+
+        const float3 s0 = make_float3(s_sin[lo_s], s_sin[lo_s + HW_PAD], s_sin[lo_s + 2 * HW_PAD]);
+        const float3 v0 = load_bc3hw(v_in, lo_g, HW);
+        const float3 h_eff = load_bc3hw(h_eff_saved, lo_g, HW);
+
+        const float3 vt0 = proj_tan_fwd(s0, v0);
+        const float3 v1 = add3(vt0, scale3(c_b, cross3(s0, h_eff)));
+        const float3 w1 = scale3(c_a, v1);
+        const float3 s_mid = rodrigues_norm_fwd(s0, w1);
+        const float3 v1_t = par_trans_fwd(s_mid, v1);
+        const float theta = c_o * dot3(s_mid, h_eff);
+        float st, ct;
+        __sincosf(theta, &st, &ct);
+        const float3 cr = cross3(s_mid, v1_t);
+        const float3 v2 = scale3(damp, add3(scale3(ct, v1_t), scale3(st, cr)));
+        const float3 w2 = scale3(c_a, v2);
+        const float3 s1 = rodrigues_norm_fwd(s_mid, w2);
+        const float3 v2_t = par_trans_fwd(s1, v2);
+        const float3 v_pre = add3(v2_t, scale3(c_b, cross3(s1, h_eff)));
+
+        float3 d_s1 = load_bc3hw(d_s_out, lo_g, HW);
+        const float3 d_vf = load_bc3hw(d_v_out, lo_g, HW);
+        float3 d_heff = load_bc3hw(d_h_eff_out, lo_g, HW);
+        const float d_tens = d_tens_out[tens_off + idx];
+
+        float3 d_vpre = make_float3(0.0f, 0.0f, 0.0f);
+        proj_tan_bwd(s1, v_pre, d_vf, d_s1, d_vpre);
+        float3 d_v2t = d_vpre;
+        const float3 cb_dvpre = scale3(c_b, d_vpre);
+        d_s1 = add3(d_s1, cross3(h_eff, cb_dvpre));
+        d_heff = add3(d_heff, cross3(cb_dvpre, s1));
+
+        float3 d_v2 = make_float3(0.0f, 0.0f, 0.0f);
+        par_trans_bwd(s1, v2, d_v2t, d_s1, d_v2);
+
+        float3 d_smid = make_float3(0.0f, 0.0f, 0.0f);
+        float3 d_w2 = make_float3(0.0f, 0.0f, 0.0f);
+        rodrigues_norm_bwd(s_mid, w2, d_s1, d_smid, d_w2);
+        d_v2 = add3(d_v2, scale3(c_a, d_w2));
+
+        const float3 dp = scale3(damp, d_v2);
+        const float d_theta = dot3(dp, add3(scale3(-st, v1_t), scale3(ct, cr)));
+        const float3 d_cr = scale3(st, dp);
+        float3 d_v1t = add3(scale3(ct, dp), cross3(d_cr, s_mid));
+        d_smid = add3(d_smid, add3(cross3(v1_t, d_cr), scale3(c_o * d_theta, h_eff)));
+        d_heff = add3(d_heff, scale3(c_o * d_theta, s_mid));
+
+        float3 d_v1 = make_float3(0.0f, 0.0f, 0.0f);
+        par_trans_bwd(s_mid, v1, d_v1t, d_smid, d_v1);
+
+        float3 d_s0 = make_float3(0.0f, 0.0f, 0.0f);
+        float3 d_w1 = make_float3(0.0f, 0.0f, 0.0f);
+        rodrigues_norm_bwd(s0, w1, d_smid, d_s0, d_w1);
+        d_v1 = add3(d_v1, scale3(c_a, d_w1));
+
+        const float3 cb_dv1 = scale3(c_b, d_v1);
+        d_s0 = add3(d_s0, cross3(h_eff, cb_dv1));
+        d_heff = add3(d_heff, cross3(cb_dv1, s0));
+        float3 d_v0 = make_float3(0.0f, 0.0f, 0.0f);
+        proj_tan_bwd(s0, v0, d_v1, d_s0, d_v0);
+
+        float3 he = load_bc3hw(h_ext, lo_g, HW);
+        if constexpr (USE_MF) {
+            he = make_float3(
+                fmaf(s_wg[o], s_smean[o], he.x),
+                fmaf(s_wg[o + 1], s_smean[o + 1], he.y),
+                fmaf(s_wg[o + 2], s_smean[o + 2], he.z)
+            );
+        }
+        const float3 exv = load_bc3hw(ex, lo_g, HW);
+        const float3 an = make_float3(s_an[o], s_an[o + 1], s_an[o + 2]);
+        const float3 bi = make_float3(s_bi[o], s_bi[o + 1], s_bi[o + 2]);
+        const float3 h_raw = add3(add3(he, bi), add3(mul3(an, s0), scale3(g_wk, exv)));
+        const float h_sq = dot3(h_raw, h_raw);
+        const float inv_r = rsqrtf(h_sq + 1.0f);
+        float3 d_hraw = scale3(inv_r, sub3(d_heff, scale3(dot3(d_heff, h_raw) * inv_r * inv_r, h_raw)));
+        if (h_sq > 1e-12f) {
+            d_hraw = add3(d_hraw, scale3(d_tens * rsqrtf(h_sq), h_raw));
+        }
+
+        d_s0 = add3(d_s0, mul3(an, d_hraw));
+        store_bc3hw(d_s_in, lo_g, HW, d_s0);
+        store_bc3hw(d_v_in, lo_g, HW, d_v0);
+        const float3 prev_dhe = load_bc3hw(d_h_ext_acc, lo_g, HW);
+        store_bc3hw(d_h_ext_acc, lo_g, HW, add3(prev_dhe, d_hraw));
+
+        s_buf0[lo_s] = d_hraw.x;
+        s_buf0[lo_s + HW_PAD] = d_hraw.y;
+        s_buf0[lo_s + 2 * HW_PAD] = d_hraw.z;
+        s_buf1[lo_s] = g_wk * d_hraw.x;
+        s_buf1[lo_s + HW_PAD] = g_wk * d_hraw.y;
+        s_buf1[lo_s + 2 * HW_PAD] = g_wk * d_hraw.z;
+        dgwk_acc += dot3(d_hraw, exv);
+    }
+
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        dgwk_acc += __shfl_xor_sync(0xffffffffu, dgwk_acc, mask);
+    }
+    if (lane == 0) s_red[warp] = dgwk_acc;
+    __syncthreads();
+    if (tid == 0) {
+        s_dgwk_b = s_red[0] + s_red[1] + s_red[2] + s_red[3] + s_red[4] + s_red[5];
+    }
+
+    // 2. Warp-parallel channel reduction for d_aniso, d_bias, d_w_global, s_dsmean (16 lanes/channel!)
+    const int hw_group = tid >> 4;
+    const int l16 = tid & 15;
+    const unsigned int hmask = (lane < 16) ? 0x0000ffffu : 0xffff0000u;
+    for (int d = hw_group; d < D; d += 12) {
+        const int base = d * HW_PAD;
+        float db = 0.0f, da = 0.0f;
+        for (int hw = l16; hw < HW; hw += 16) {
+            const float dh = s_buf0[base + hw];
+            db += dh;
+            da = fmaf(dh, s_sin[base + hw], da);
+        }
+        #pragma unroll
+        for (int mask = 8; mask > 0; mask >>= 1) {
+            db += __shfl_xor_sync(hmask, db, mask);
+            da += __shfl_xor_sync(hmask, da, mask);
+        }
+        if (l16 == 0) {
+            atomicAdd(&d_bias[d], db);
+            atomicAdd(&d_aniso[d], da);
+            if constexpr (USE_MF) {
+                atomicAdd(&d_w_global[d], db * s_smean[d]);
+                s_dsmean[d] = db * s_wg[d];
+            }
+        }
+    }
+    __syncthreads();
+
+    // 3. Recompute zero-padded 3x3 DW into s_buf2 AND d_ex_d = W_pw^T @ d_ex into s_buf0
+    for (int i = tid; i < DHW; i += 192) {
+        const int d = i / HW;
+        const int hw = i - d * HW;
+        const int h = hw / TW;
+        const int w = hw - h * TW;
+        const int d_base = d * HW_PAD;
+        const int w_base = d * 9;
+        float acc = 0.0f;
+        #pragma unroll
+        for (int kh = 0; kh < 3; ++kh) {
+            const int ih = h + (kh - 1) * dil;
+            if (ih >= 0 && ih < TH) {
+                const int row_base = d_base + ih * TW;
+                #pragma unroll
+                for (int kw = 0; kw < 3; ++kw) {
+                    const int iw = w + (kw - 1) * dil;
+                    if (iw >= 0 && iw < TW) {
+                        acc = fmaf(s_wdw[w_base + kh * 3 + kw], s_sin[row_base + iw], acc);
+                    }
+                }
+            }
+        }
+        s_buf2[d_base + hw] = acc;
+
+        float g_acc = 0.0f;
+        #pragma unroll
+        for (int dout = 0; dout < D; ++dout) {
+            g_acc = fmaf(s_wpw[dout * D + d], s_buf1[dout * HW_PAD + hw], g_acc);
+        }
+        s_buf0[d_base + hw] = g_acc;
+    }
+    __syncthreads();
+
+    // 4. Weight grads d_w_pw & d_w_dw (1 atomicAdd per CTA per weight!)
+    for (int idx = tid; idx < D * D; idx += 192) {
+        const int dout = idx / D;
+        const int din = idx - dout * D;
+        const int o_base = dout * HW_PAD;
+        const int i_base = din * HW_PAD;
+        float acc = 0.0f;
+        for (int hw = 0; hw < HW; ++hw) acc = fmaf(s_buf1[o_base + hw], s_buf2[i_base + hw], acc);
+        if (acc != 0.0f) atomicAdd(&d_w_pw[idx], acc);
+    }
+    for (int idx = tid; idx < D * 9; idx += 192) {
+        const int d = idx / 9;
+        const int kk = idx - d * 9;
+        const int kh = kk / 3;
+        const int kw = kk - kh * 3;
+        const int oh = (kh - 1) * dil;
+        const int ow = (kw - 1) * dil;
+        const int d_base = d * HW_PAD;
+        float acc = 0.0f;
+        for (int h = 0; h < TH; ++h) {
+            const int ih = h + oh;
+            if (ih >= 0 && ih < TH) {
+                for (int w = 0; w < TW; ++w) {
+                    const int iw = w + ow;
+                    if (iw >= 0 && iw < TW) {
+                        acc = fmaf(s_buf0[d_base + h * TW + w], s_sin[d_base + ih * TW + iw], acc);
+                    }
+                }
+            }
+        }
+        if (acc != 0.0f) atomicAdd(&d_w_dw[idx], acc);
+    }
+
+    // 5. Input grad d_s_in += DW^T @ d_ex_d + WK_bwd + mean_field_bwd
+    const float wk_scale = s_dgwk_b * (2.0f * wk_kappa / static_cast<float>(CHW));
+    const float inv_hw = 1.0f / static_cast<float>(HW);
+    for (int i = tid; i < DHW; i += 192) {
+        const int d = i / HW;
+        const int hw = i - d * HW;
+        const int h = hw / TW;
+        const int w = hw - h * TW;
+        const int d_base = d * HW_PAD;
+        const int w_base = d * 9;
+        float g_dw = 0.0f;
+        #pragma unroll
+        for (int kh = 0; kh < 3; ++kh) {
+            const int oh = h - (kh - 1) * dil;
+            if (oh >= 0 && oh < TH) {
+                const int row_base = d_base + oh * TW;
+                #pragma unroll
+                for (int kw = 0; kw < 3; ++kw) {
+                    const int ow = w - (kw - 1) * dil;
+                    if (ow >= 0 && ow < TW) {
+                        g_dw = fmaf(s_wdw[w_base + kh * 3 + kw], s_buf0[row_base + ow], g_dw);
+                    }
+                }
+            }
+        }
+        auto res_at = [&](int hh, int ww) -> float {
+            const int hu = (hh > 0) ? (hh - 1) : 0;
+            const int hd = (hh + 1 < TH) ? (hh + 1) : (TH - 1);
+            const int wl = (ww > 0) ? (ww - 1) : 0;
+            const int wr = (ww + 1 < TW) ? (ww + 1) : (TW - 1);
+            const float nsum = s_sin[d_base + hu * TW + ww] + s_sin[d_base + hd * TW + ww]
+                             + s_sin[d_base + hh * TW + wl] + s_sin[d_base + hh * TW + wr];
+            return s_sin[d_base + hh * TW + ww] - 0.25f * nsum;
+        };
+        float w_self = 1.0f;
+        float wk_acc = 0.0f;
+        if (h == 0) w_self -= 0.25f;
+        if (h + 1 < TH) wk_acc += -0.25f * res_at(h + 1, w);
+        if (h == TH - 1) w_self -= 0.25f;
+        if (h > 0) wk_acc += -0.25f * res_at(h - 1, w);
+        if (w == 0) w_self -= 0.25f;
+        if (w + 1 < TW) wk_acc += -0.25f * res_at(h, w + 1);
+        if (w == TW - 1) w_self -= 0.25f;
+        if (w > 0) wk_acc += -0.25f * res_at(h, w - 1);
+        wk_acc += w_self * res_at(h, w);
+
+        float g_mf = 0.0f;
+        if constexpr (USE_MF) {
+            g_mf = s_dsmean[d] * inv_hw;
+        }
+        d_s_in[sample_off + i] += g_dw + wk_scale * wk_acc + g_mf;
+    }
+}
+
+extern "C" int launch_s2_stage_mono_bwd(
+    const float* s_in, const float* v_in, const float* h_ext, const float* ex,
+    const float* w_dw, const float* w_pw, const float* aniso, const float* bias,
+    const float* w_global, const float* s_mean, const float* g_wk_ps, const float* h_eff_saved,
+    const float* d_s_out, const float* d_v_out, const float* d_h_eff_out, const float* d_tens_out,
+    float* d_s_in, float* d_v_in, float* d_h_ext_acc,
+    float* d_w_dw, float* d_w_pw, float* d_aniso, float* d_bias, float* d_w_global,
+    int B, int C, int H, int W, int dil,
+    float dt, float mu, float damp, float wk_kappa, int use_mean_field,
+    cudaStream_t stream
+) {
+    if (C == 4 && H == 12 && W == 12) {
+        if (use_mean_field && w_global != nullptr && s_mean != nullptr && d_w_global != nullptr) {
+            s2_stage_mono_bwd_tmpl<4, 12, 12, true><<<B, 192, 0, stream>>>(
+                s_in, v_in, h_ext, ex, w_dw, w_pw, aniso, bias, w_global, s_mean, g_wk_ps, h_eff_saved,
+                d_s_out, d_v_out, d_h_eff_out, d_tens_out,
+                d_s_in, d_v_in, d_h_ext_acc, d_w_dw, d_w_pw, d_aniso, d_bias, d_w_global,
+                dil, dt, mu, damp, wk_kappa);
+        } else {
+            s2_stage_mono_bwd_tmpl<4, 12, 12, false><<<B, 192, 0, stream>>>(
+                s_in, v_in, h_ext, ex, w_dw, w_pw, aniso, bias, w_global, s_mean, g_wk_ps, h_eff_saved,
+                d_s_out, d_v_out, d_h_eff_out, d_tens_out,
+                d_s_in, d_v_in, d_h_ext_acc, d_w_dw, d_w_pw, d_aniso, d_bias, d_w_global,
+                dil, dt, mu, damp, wk_kappa);
+        }
+        return static_cast<int>(cudaGetLastError());
+    }
+    if (C == 5 && H == 6 && W == 6) {
+        if (use_mean_field && w_global != nullptr && s_mean != nullptr && d_w_global != nullptr) {
+            s2_stage_mono_bwd_tmpl<5, 6, 6, true><<<B, 192, 0, stream>>>(
+                s_in, v_in, h_ext, ex, w_dw, w_pw, aniso, bias, w_global, s_mean, g_wk_ps, h_eff_saved,
+                d_s_out, d_v_out, d_h_eff_out, d_tens_out,
+                d_s_in, d_v_in, d_h_ext_acc, d_w_dw, d_w_pw, d_aniso, d_bias, d_w_global,
+                dil, dt, mu, damp, wk_kappa);
+        } else {
+            s2_stage_mono_bwd_tmpl<5, 6, 6, false><<<B, 192, 0, stream>>>(
+                s_in, v_in, h_ext, ex, w_dw, w_pw, aniso, bias, w_global, s_mean, g_wk_ps, h_eff_saved,
+                d_s_out, d_v_out, d_h_eff_out, d_tens_out,
+                d_s_in, d_v_in, d_h_ext_acc, d_w_dw, d_w_pw, d_aniso, d_bias, d_w_global,
+                dil, dt, mu, damp, wk_kappa);
+        }
+        return static_cast<int>(cudaGetLastError());
+    }
+    return -1;
+}
+
 extern "C" int launch_s2_baoab_tick_ps_bwd(
     const float* s_in, const float* v_in, const float* h_ext, const float* ex,
     const float* aniso, const float* bias, const float* w_global,
@@ -1729,7 +2117,6 @@ void s2_cortex_infer_mega_kernel(
     __shared__ float s_tr0;
     __shared__ float s_t1;
     __shared__ float s_t2;
-    __shared__ float s_disp_b;
 
     const int b = blockIdx.x;
     const int tid = threadIdx.x;

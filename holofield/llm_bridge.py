@@ -31,8 +31,9 @@ import json
 import re
 import urllib.error
 import urllib.request
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import torch
 from torch import Tensor
@@ -87,6 +88,47 @@ class LLMBridgeConfig:
     d_llm: int = 64
     lambda_b: float = 1.0e-3
     enable_holon_reuse: bool = True
+    async_http: bool = True
+
+
+class LLMProposalMailbox:
+    """Non-blocking single-worker mailbox keeping HTTP LLM latency off 60 Hz ticks."""
+
+    def __init__(self) -> None:
+        self._exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="holofield-llm")
+        self._future: Optional[Future] = None
+        self._meta: Dict[str, object] = {}
+
+    @property
+    def pending(self) -> bool:
+        return self._future is not None and not self._future.done()
+
+    def submit_if_idle(self, fn: Callable, *args, meta: Optional[Dict[str, object]] = None) -> bool:
+        """Dispatch work only when idle; returns immediately in < 0.1 ms."""
+        if self._future is not None:
+            return False
+        self._meta = dict(meta or {})
+        self._future = self._exec.submit(fn, *args)
+        return True
+
+    def poll_ready(self) -> Optional[Tuple[Dict[str, object], str]]:
+        """Return (meta, raw_reply) if a prior request completed, else None."""
+        if self._future is None or not self._future.done():
+            return None
+        fut = self._future
+        meta = self._meta
+        self._future = None
+        self._meta = {}
+        try:
+            reply = str(fut.result() or "")
+        except Exception:
+            reply = ""
+        return meta, reply
+
+    def close(self, wait: bool = False) -> None:
+        self._exec.shutdown(wait=wait)
+        self._future = None
+        self._meta = {}
 
 
 def encode_situation_key(state_summary: Dict[str, object], d_k: int = 32) -> Tensor:
@@ -274,6 +316,7 @@ class QwenHolofieldBridge:
         self.reliability = SourceReliabilityTracker(alpha=3.0, beta=1.0)
         self.mock_advisor = OfflineMockQwenAdvisor(d_llm=self.cfg.d_llm)
         self.http_advisor = OpenAICompatibleAdvisor(self.cfg) if self.cfg.base_url else None
+        self.mailbox = LLMProposalMailbox()
 
         self.total_queries: int = 0
         self.accepted_proposals: int = 0
@@ -363,6 +406,25 @@ class QwenHolofieldBridge:
         force: bool = False,
     ) -> Dict[str, object]:
         """Consult frozen advisor only when enabled, off cooldown, and MDL-justified."""
+        # Non-blocking mailbox poll: drain completed HTTP reply without stalling tick loop
+        if self.cfg.base_url and self.http_advisor is not None and self.cfg.async_http:
+            ready = self.mailbox.poll_ready()
+            if ready is not None:
+                meta, async_reply = ready
+                if not async_reply:
+                    self.last_verdict = "ENDPOINT_UNAVAILABLE"
+                    return {"called": True, "async": True, "verdict": "ENDPOINT_UNAVAILABLE", "mdl": meta.get("mdl", {})}
+                return self._finalize_reply(
+                    step=step,
+                    agent=agent,
+                    world=world,
+                    raw_reply=async_reply,
+                    known_vocab=set(meta.get("known_vocab", agent.vocab)),  # type: ignore[arg-type]
+                    unknown_word=str(meta.get("unknown_word", "")),
+                    k_state=meta.get("k_state"),  # type: ignore[arg-type]
+                    mdl_info=dict(meta.get("mdl", {})),  # type: ignore[arg-type]
+                )
+
         if not self.cfg.enabled and not force:
             return {"called": False, "verdict": "DISABLED"}
 
@@ -439,6 +501,7 @@ class QwenHolofieldBridge:
                     if contra_r is None and not bool(sheaf_r.get("is_outlier")) and bool(p_r.get("ok")):
                         self.holon_recall_hits += 1
                         self.last_call_step = int(step)
+                        self._last_call_by_agent[agent.brain.name] = int(step)
                         self.last_recalled_hint = hint_text
                         self.last_proposal = f"HOLON: {hint_text}"
                         self.last_verdict = "HOLON_RECALL_HIT"
@@ -466,12 +529,56 @@ class QwenHolofieldBridge:
                         }
 
         advisor = self.http_advisor if (self.cfg.base_url and self.http_advisor is not None) else self.mock_advisor
+        if self.cfg.base_url and self.http_advisor is not None and self.cfg.async_http:
+            dispatched = self.mailbox.submit_if_idle(
+                self.http_advisor.advise,
+                state_summary,
+                known_vocab,
+                unknown_word,
+                meta={
+                    "known_vocab": known_vocab,
+                    "unknown_word": unknown_word,
+                    "k_state": k_state,
+                    "mdl": mdl_info,
+                },
+            )
+            if dispatched:
+                self.last_call_step = int(step)
+                self._last_call_by_agent[agent.brain.name] = int(step)
+                self.last_verdict = "ASYNC_DISPATCHED"
+                return {"called": True, "async": True, "verdict": "ASYNC_DISPATCHED", "mdl": mdl_info}
+            return {"called": False, "async": True, "verdict": "ASYNC_BUSY", "mdl": mdl_info}
+
         raw_reply = advisor.advise(state_summary, known_vocab, unknown_word=unknown_word)
         if not raw_reply and self.cfg.base_url:
             # Fail closed on offline endpoint without crashing simulation
             self.last_verdict = "ENDPOINT_UNAVAILABLE"
             return {"called": True, "verdict": "ENDPOINT_UNAVAILABLE", "mdl": mdl_info}
 
+        return self._finalize_reply(
+            step=step,
+            agent=agent,
+            world=world,
+            raw_reply=raw_reply,
+            known_vocab=known_vocab,
+            unknown_word=unknown_word,
+            k_state=k_state,
+            mdl_info=mdl_info,
+        )
+
+    def _finalize_reply(
+        self,
+        *,
+        step: int,
+        agent: AutonomousMarmosetAgent,
+        world: DualMarmosetWorld,
+        raw_reply: str,
+        known_vocab: Set[str],
+        unknown_word: str,
+        k_state: Optional[Tensor],
+        mdl_info: Dict[str, object],
+    ) -> Dict[str, object]:
+        lex_h = agent.brain.holons.get("LexicalSemanticHolon")
         self.total_queries += 1
         self.last_call_step = int(step)
         self.last_proposal = raw_reply
