@@ -3,23 +3,26 @@
 **Brain-inspired modular neural architecture uniting specialized [Helion](https://github.com/Vibin6up/Helion) S² / `SU(2)` / `S^(D-1)` spinor `Holospheres` with orthogonal [Solis](https://github.com/Vibin6up/Solis) memory `Holons` through a shared holographic wave field—enabling natural temporal ordering, zero-forgetting cross-modal binding, and self-paced Wake/NREM/REM consolidation on consumer GPUs.**
 
 > [!TIP]
-> **Project Status: `v2.8.0` — SPRINTS E–H COMPLETE: `0 B` STACK / `0 B` SPILLS ON ALL `21` `SM_86` KERNELS, `S²-V2.3` MEGAKERNEL BEATS `CNN (Graph)` (`47.4 µs` `B=1` / `2.34M/s` `B=256`), `W8A8 -0.073 pp` (`--aug`), RSS LEAKS & `S⁷` CRASH FIXED, LIVE `WaveBus` READ-BACK, MULTI-CHANNEL `Holon` & `126/126` TESTS PASSING.**
-> All clean-room modules in `holofield/` (`spinor_math`, `frame_readout`, `holosphere`, `wave_bus`, `holon`, `evidence_ledger`, `checkpoint`, `cuda_kernels`, `s2_cuda`, `quantization`, `gpu_batched_world`, `hemispheres`, `growth`, `neuromodulation`, `verify`, `sleep_controller`, `connectome`, `grounded_language`, `developmental_agent`, `llm_bridge`, `marmoset_world`, `vision`, and `observatory`) pass **`126/126` deterministic proof, falsification & regression tests** on both CPU-only and RTX 3090 CUDA, backed by **4 self-contained Lean `v4.14.0` formal proof modules** (`lean/HolofieldInvariants/`, zero Mathlib, zero `sorry`), plus an interactive zoom/pan desktop & mobile Observatory with **optional MDL-gated Qwen / frozen-LLM advisor**, **4-room cooperative puzzles**, **fiber-invariant bidirectional `Logic`/`Creative` callosal coupling**, **live `WaveBus` `ENCODE`/`RETRIEVE` read-back & `Glial Tension` & `RSS` monitoring**, **dynamic spoken vocabulary**, **human epistemic vigilance**, **neurogenesis graduation**, and **`--pragmatic-only` mode**.
+> **Project Status: `v3.2.0` — `196/196` TESTS PASSING (`Phase 0–5A + Sprints A–H + Phase 2C/2D/2E/3A/3B + Phase 4 S1`): `0 B` STACK / `0 B` SPILLS ON ALL `21` `SM_86` KERNELS, `S²-V2.3` MEGAKERNEL BEATS `CNN (Graph)` (`47.4 µs` `B=1` / `2.34M/s` `B=256`), `64×64` `sinh`-FOVEATED 3D STEREO VISION (`94.38%`, `r=-0.979`), `4`-MARMOSET TROOP (`Momo, Pip, Kiki, Luna`), `MoRAM` & `SanctuaryTransport`.**
+> All clean-room modules in `holofield/` (`spinor_math`, `spinor_muon`, `frame_readout`, `holosphere`, `wave_bus`, `holon`, `moram`, `schema_compiler`, `recursive_language`, `evidence_ledger`, `checkpoint`, `cuda_kernels`, `s2_cuda`, `quantization`, `gpu_batched_world`, `hemispheres`, `growth`, `neuromodulation`, `verify`, `sleep_controller`, `connectome`, `grounded_language`, `developmental_agent`, `llm_bridge`, `marmoset_world`, `vision`, `vision3d`, `warp_world3d`, `avatars3d`, `locomotion3d`, `prelinguistic_3d`, `object_files`, `induction_cache`, `brain3d`, `continual3d`, `sanctuary_transport`, `portal3d`, and `observatory`) pass **`196/196` deterministic proof, falsification & regression tests** on both CPU-only and RTX 3090 CUDA, backed by **4 self-contained Lean `v4.14.0` formal proof modules** (`lean/HolofieldInvariants/`, zero Mathlib, zero `sorry`), plus interactive desktop & mobile 2D/3D Observatories with **optional MDL-gated Qwen / frozen-LLM advisor**, **4-room cooperative puzzles**, **fiber-invariant bidirectional `Logic`/`Creative` callosal coupling**, **live `WaveBus` `ENCODE`/`RETRIEVE` read-back & `Glial Tension` / `RSS` monitoring**, **persistent `PBKC0001` `MoRAM` cartridges**, **visual attention board + 3D gaze rays**, and **`SanctuaryTransport` (`/dev/shm` + `TCP_NODELAY`)**.
 
 ---
 
 ## Watch Both Marmoset Brains Live (Observatory Quickstart)
 
 ```bash
-# 1. Run all 126 proof, falsification & regression gates (Phase 0–5A + Sprints A–H + S^2-V2.3 Megakernel)
+# 1. Run all 196 proof, falsification & regression gates (Phase 0–5A + Sprints A–H + Phase 2C–4 S1)
 python3 -m unittest discover -s tests -v
 
 # 2. Live multi-pane Terminal TUI (Rich): firing ganglia, myelin bars, 2D room & dialogue
 python3 -m holofield.observatory --tui --steps 60 --delay 0.20
 
-# 3. Interactive Browser Observatory (localhost or mobile-friendly WiFi LAN with NVMe persistence)
+# 3. Interactive Browser Observatory (2D room on :8765, localhost or WiFi LAN)
 python3 -m holofield.observatory --web --port 8765
 python3 -m holofield.observatory --web --lan --port 8765 --checkpoint-dir .holofield_state/live --rule-flips
+
+# 3b. Interactive 3D Embodied Troop Portal (Momo, Pip, Kiki, Luna with 64x64 stereo eyes on :8766)
+python3 -m holofield.observatory --web --world 3d --lan --port 8766 --troop 4 --eye-size 64 --checkpoint-dir .holofield_state/live_3d
 
 # 4. Headless high-resolution PNG snapshot + 0o600 JSONL telemetry
 python3 -m holofield.observatory --snapshot observatory.png --steps 48 --jsonl run.jsonl
@@ -76,6 +79,26 @@ PYTHONPATH=. python3 benchmarks/bench_phase5a_s2v2_math_freeze.py --steps 2500
   - *Round 3 Sprint B/C `S²-V2.1` (`BC3HW`, `5,656`p, `80` regs, `0 B` spills, leak-free 3-seed protocol):* **`58,172` pairs/s** (**`3.60×`** vs unfused; **`2.05×`** behind cuDNN CNN `117,541`/s). At `5K` steps, fair per-channel+INT32b+static CNN wins FP32 (`99.10%` vs `93.58%` `--aug` `S²-V2.1`) and PTQ (`97.95% / -1.15 pp`), while `S²-V2.1` wins **uncalibrated per-tensor `W8A8` (`93.58% / +0.00 pp`, `cos=0.9953`)**, outlier ceiling (**`1.732×` vs `40.975×`**), real 4-room bearing MAE (**`1.266t` vs `1.476t`**), 2-sided **`Glial+WK` OOD AUROC `1.0000`**, and **`K=2×` (`+0.17 pp`)**. Production `120 s` burn (`99 MiB` VRAM, `6.98M` pairs): **`98.90%` synth**, **`96.24%` real 4-room sim-to-live** (`Partner-A teal 97.67%`, `locked-door color 98.42%`, `DoorLock 97.64%`, `SwLock 97.81%`, `MAE 0.886t`).
   - *Round 4 `S²-V2.2` (`dt=0.18, alpha=2.0, k=1, MF`, `5,698`p, `7/7` `0 B` spill mono-kernel + Static `CUDA Graph`, fully symmetric clean data):* **`86,899` pairs/s (`5.38×` vs unfused; `3.05×` faster `B=1` infer `792.7 → 259.8 µs`)**, **`96.85%` synth / `0.701t` MAE** (beats CNN Graph `0.722t`), **`92.48%` real / `1.198t` MAE** (beats CNN Graph `1.358t`), **`30 s` wall-clock `98.71%`**, **`K=2×` `+0.29 pp`**, **`1.73×` vs `48.55×` outlier**, **`Glial+WK` `1.0000`** vs CNN Graph `0.9659` (`CNN Graph` leads throughput `194,743`/s = `2.24×` and clean `W8A8` `-0.56 pp` vs `-7.28 pp`).
   - *Round 5 `S²-V2.3` (`SM_86` `0 B` stack/spill SASS purge on `16/16` `S²` + `5/5` `SU(2)` kernels + full-cortex single-launch megakernel + triplet Frobenius gauge folding):* **`47.4 µs` `B=1` infer (`21,095`/s, `1.24×` faster than `CNN (Graph)` `58.7 µs`, `16.7×` faster than `S²-V2.1`)**, **`0.43 µs` `B=256` infer (`2.34M`/s, `1.21×` faster than `CNN (Graph)` `1.93M`/s)**, exact parity `logits_err=0.00e+00`, `1.73×` outlier, `1.0000` `Glial+WK` OOD. `120 s` `--aug` burn (`10.33M` pairs, `86,124`/s, `97 MiB` VRAM): **`98.85%` synth**, **`0.603t` MAE**, **`100%` SwLock**, **`98.84%` Partner-A**, **`K=2×` `+0.10 pp`**, **`W8A8` `3.91×` / `cos=0.9966` / `-0.073 pp`** (`real_det=95.21%`, `-0.79 pp` shy of `96%` promotion gate -> `S²-V2.1` kept live; clean PTQ `-12.60 pp` honestly tracked vs `CNN (Graph)` `-0.73 pp`).
+- **Phase 3A — Recursive Language, Product-Key `MoRAM` & `SchemaCompiler` (`v3.0.0`–`v3.0.2`):**
+  - `RecursiveGHRRCodec`: non-commutative spatial relation binding (`sim=0.0915`), `ResonatorListener` **`100%`** recovery in **`0.622 ms`**, `WaveLanguagePolicy` (`2,340 B`).
+  - `ProductKeyMoRAM`: `16 KiB` router, `16,384` buckets, zero-SVD incremental Gram-Schmidt orthogonalization, `CuckooTombstoneFilter` (`64 KiB`), and `MmapPBKCCartridge` (`PBKC0001`).
+  - `SchemaCompiler` + `PhysicalCounterAnchorVeto`: **`retention=1.000`** on Qwen-unplug benchmark (`16` unsolicited contradicting advisor proposals vetoed).
+  - Portal 3D UX: static Visual Attention Board (5 fixed object chips, bearing arrows, FOV radar SVG, neuromodulator/drive bars), click-to-inspect tick pinning, 3D gaze-ray overlay, perceptual EMA (`0.65/0.35`) + PFC goal-dwell hysteresis (`10` ticks).
+- **Phase 3B — Continual 3D, Persistent `MoRAM` & Hard-Negative Vision (`v3.1.0`):**
+  - `8`-task continual 3D benchmark: **`BWT=0.0`**, **`PRI=1.0`**, zero-shot stranger Partner-C **`drop=0.00 pp`**; persistent `moram.pbkc` / `aliases_3d.json`.
+  - `32×32` Warp3D vision burn with `18%` empty-wall hard negatives & dual coats (`4.44 s`): `val_acc=93.23%`, `W8A8=93.33%`, **`BLANK_WALL_FPR=0.48%`**, `partner=78.9% → 85.4%`, stereo `r=-0.909`, motor collisions halved **`14.9% → 7.98%`**.
+- **Phase 4 Stage S1 — `4`-Marmoset Troop, `64×64` Stereo Vision & `SanctuaryTransport` (`v3.2.0`):**
+  - Default live troop expanded to **`4` marmosets (`Momo, Pip, Kiki, Luna`, scalable to `6+`)** with selectable eye strip, circadian/weather HUD, and hearth beacon.
+  - **`64×64` `sinh`-foveated RTX 3090 stereo vision burn (`10.71 s`, `38,400` pairs):** **`val_acc=94.38%`**, **`W8A8=94.17%` (`-0.21 pp`)**, **`bearing_mae=0.145`**, **stereo `r=-0.979`**, **`partner=88.5%`**, **`BLANK_WALL_FPR=0.72%`**, `Von Kries=98.83%`.
+  - Extended `HomeostaticDrives` (`body_temp_c`, `coat_wetness`, `pain_nociception`, `circadian_phase`), `MAX_PRIMS=64` in `warp_world3d`, and `SanctuaryTransport` (double-buffered `/dev/shm` + `TCP_NODELAY` wire protocol for single- or dual-GPU decoupling).
+
+---
+
+## Companion World Repository
+
+To keep `Holofield` lean (`< 10 MiB`, pure Apache-2.0 neural architecture + CUDA kernels + Lean 4 proofs) without mixing multi-GB 3D textures, OpenUSD scenes, or Isaac Sim / Blender dependencies, the hyperrealistic 3D habitat and articulated bodies live in a dedicated companion repository:
+
+- **[`Vibin6up/Holofield-Sanctuary`](https://github.com/Vibin6up/Holofield-Sanctuary)** — OpenUSD / NVIDIA Isaac Sim 5.1 indoor/outdoor habitat (cabin, hinged pet door, permanent warm hearth, climbable mossy trees, regrowing fruit bushes, water stream, 15-min circadian weather), canonical **40-bone marmoset rig** (`Momo, Pip, Kiki, Luna` coat variants) + **CC0 caregiver rig**, and `100%` CC0/MIT-0/Public Domain 4K PBR asset fetcher, streaming lossless RGB stereo frames and physics state to `Holofield` brains over **`SanctuaryTransport`**.
 
 ---
 
