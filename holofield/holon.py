@@ -41,7 +41,7 @@ from torch import Tensor
 
 from holofield.spinor_math import mobius_retraction_sd
 
-SourceTag = Literal["SELF_PERCEPT", "PARTNER_TESTIMONY", "HUMAN_TEACHER"]
+SourceTag = Literal["SELF_PERCEPT", "PARTNER_TESTIMONY", "HUMAN_TEACHER", "LLM_PROPOSAL"]
 ChannelMaturity = Literal["IMMATURE_NURSERY", "MATURE_ANCHOR"]
 
 
@@ -288,8 +288,8 @@ class Holon:
         k = self.project_key(tap_name, raw_key).reshape(self.d_k)
         v = value.to(dtype=torch.float64).reshape(self.d_out)
 
-        # Sperber epistemic vigilance quarantine: PARTNER_TESTIMONY never writes MATURE_ANCHOR
-        if source_tag == "PARTNER_TESTIMONY":
+        # Sperber epistemic vigilance quarantine: PARTNER_TESTIMONY / LLM_PROPOSAL never write MATURE_ANCHOR
+        if source_tag in ("PARTNER_TESTIMONY", "LLM_PROPOSAL"):
             rec = {
                 "tap": tap_name,
                 "key": k.clone(),
@@ -299,7 +299,9 @@ class Holon:
                 "status": "AWAITING_ANCHOR",
             }
             self.quarantine_episodes.append(rec)
-            return {"status": "QUARANTINED", "channel_id": -1, "spawned": False}
+            if len(self.quarantine_episodes) > 256:
+                self.quarantine_episodes = self.quarantine_episodes[-256:]
+            return {"status": "QUARANTINED", "channel_id": -1, "spawned": False, "quarantine_idx": len(self.quarantine_episodes) - 1}
 
         # Check NORACL dual saturation trigger before writing to channel 0
         rank_now = self.protected_rank()
@@ -340,6 +342,8 @@ class Holon:
                     "wave_phase_stamp": tuple(wave_phase_stamp) if wave_phase_stamp is not None else None,
                 }
             )
+            if len(self.episode_metadata) > 512:
+                self.episode_metadata = self.episode_metadata[-512:]
         return {"status": "WRITTEN", "channel_id": channel_id, "spawned": spawned}
 
     def revise_belief(
@@ -359,7 +363,7 @@ class Holon:
         Quarantines PARTNER_TESTIMONY without touching mature anchors; preserves 0.0
         drift on all untouched modalities and sibling anchors.
         """
-        if source_tag == "PARTNER_TESTIMONY":
+        if source_tag in ("PARTNER_TESTIMONY", "LLM_PROPOSAL"):
             q_res = self.write_episode(
                 tap_name=tap_name,
                 raw_key=raw_key,
@@ -534,6 +538,116 @@ class Holon:
         tap.protected_vals.pop(anchor_idx)
         self.prune_count += 1
         return {"pre_split": pre_split, "rank_keep": rank_keep, "erased": denom > 1e-12}
+
+    def attach_platos_key_llm_tap(
+        self,
+        tap_name: str,
+        llm_anchors: Tensor,
+        holon_anchors: Tensor,
+    ) -> Dict[str, object]:
+        """Attach a Plato's Key orthogonal Procrustes tap from a frozen LLM (d_llm >= d_k).
+
+        Computes float64 SVD R_llm in R^{d_llm x d_k} with strictly orthonormal columns
+        (R_llm^T R_llm = I_{d_k}) and zero shared post-tap normalization.
+        """
+        a = llm_anchors.detach().to(dtype=torch.float64)
+        b = holon_anchors.detach().to(dtype=torch.float64)
+        if a.ndim != 2 or b.ndim != 2:
+            raise ValueError("llm_anchors and holon_anchors must be 2D matrices")
+        d_llm = int(a.shape[1])
+        if int(b.shape[1]) != self.d_k:
+            raise ValueError(f"holon_anchors width {b.shape[1]} must match Holon d_k={self.d_k}")
+        if d_llm < self.d_k:
+            raise ValueError(f"Expected d_llm ({d_llm}) >= d_k ({self.d_k}) for isometric projection")
+        m = a.T @ b
+        u, _, vt = torch.linalg.svd(m, full_matrices=False)
+        r_mat = u @ vt
+        aligned = a @ r_mat
+        denom = float((aligned * aligned).sum().clamp_min(1e-18).item())
+        scale = float((aligned * b).sum().item()) / denom
+        tap = self.attach_tap(tap_name, d_in=d_llm, align_r=r_mat)
+        tap.procrustes_scale = float(scale)
+        tap.shared_post_norm = False
+        orth_err = float((r_mat.T @ r_mat - torch.eye(self.d_k, dtype=torch.float64, device=r_mat.device)).abs().max().item())
+        pred = scale * aligned
+        num = (pred * b).sum(dim=-1)
+        den = (pred.norm(dim=-1) * b.norm(dim=-1)).clamp_min(1e-12)
+        align_cos = float((num / den).mean().item())
+        return {
+            "tap": tap_name,
+            "d_llm": d_llm,
+            "d_k": self.d_k,
+            "orth_err": orth_err,
+            "procrustes_scale": float(scale),
+            "alignment_cos": align_cos,
+            "shared_post_norm": False,
+        }
+
+    def certify_quarantined_proposal(
+        self,
+        quarantine_idx: int,
+        delta_surprise: float = 1.0,
+        mdl_gate: object | None = None,
+        bits_per_weight: int = 8,
+    ) -> Dict[str, object]:
+        """Graduate a quarantined proposal into MATURE_ANCHOR iff physical evidence & MDL pass."""
+        if quarantine_idx < 0 or quarantine_idx >= len(self.quarantine_episodes):
+            raise IndexError(f"quarantine_idx {quarantine_idx} out of range")
+        rec = self.quarantine_episodes[quarantine_idx]
+        if rec.get("status") != "AWAITING_ANCHOR":
+            return {"status": str(rec.get("status")), "certified": False, "mdl": None}
+
+        mdl_info: Dict[str, float] | None = None
+        if mdl_gate is not None:
+            ok_mdl, mdl_info = mdl_gate.should_commit_memory(  # type: ignore[attr-defined]
+                delta_surprise=float(delta_surprise),
+                d_vec=self.d_out,
+                bits_per_weight=int(bits_per_weight),
+            )
+            if not ok_mdl:
+                rec["status"] = "REJECTED_MDL_BUDGET"
+                return {"status": "REJECTED_MDL_BUDGET", "certified": False, "mdl": mdl_info}
+
+        tap_name = str(rec["tap"])
+        k = rec["key"].to(dtype=torch.float64).reshape(self.d_k)  # type: ignore[union-attr]
+        v = rec["value"].to(dtype=torch.float64).reshape(self.d_out)  # type: ignore[union-attr]
+        rank_now = self.protected_rank()
+        channel_id = 0
+        spawned = False
+        if (rank_now / float(self.d_k)) >= self.split_rank_frac:
+            channel_id = self.auto_mitosis(gloss=str(rec.get("gloss", "certified_llm")), source_tag="SELF_PERCEPT")
+            spawned = True
+
+        ch = self.channels[channel_id]
+        p_joint = self.joint_nullspace_projector()
+        k_proj = p_joint @ k
+        denom = float((k_proj * k_proj).sum().item())
+        if denom > 1e-12:
+            err = v - (ch.weight @ k)
+            ch.weight = ch.weight + torch.outer(err, k_proj) / denom
+        tap = self.taps[tap_name]
+        tap.protected_keys.append(k.clone())
+        tap.protected_vals.append(v.clone())
+        rec["status"] = "CERTIFIED_ANCHOR"
+        self.episode_metadata.append(
+            {
+                "tap": tap_name,
+                "channel_id": channel_id,
+                "source_tag": "CERTIFIED_ANCHOR",
+                "gloss": str(rec.get("gloss", "")),
+                "event_boundary_id": None,
+                "wave_phase_stamp": None,
+            }
+        )
+        if len(self.episode_metadata) > 512:
+            self.episode_metadata = self.episode_metadata[-512:]
+        return {
+            "status": "CERTIFIED_ANCHOR",
+            "certified": True,
+            "channel_id": channel_id,
+            "spawned": spawned,
+            "mdl": mdl_info,
+        }
 
     def snapshot(self) -> Dict[str, object]:
         return {

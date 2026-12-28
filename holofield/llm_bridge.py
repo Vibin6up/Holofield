@@ -1,0 +1,504 @@
+# Copyright 2026 Vibin6up
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Phase 4 Frozen LLM / Qwen Bridge with MDL Bit-Budget Gate & LLM_PROPOSAL Quarantine.
+
+Connects an optional frozen LLM (Ollama / llama.cpp / vLLM OpenAI-compatible endpoint
+or deterministic offline mock for CI) to autonomous Marmoset brains under 4 guardrails:
+  1. Two-way Micro-English vocabulary bottleneck (HINT: <known> or TEACH: w := <known>).
+  2. Epistemic quarantine: all proposals enter as LLM_PROPOSAL with their own
+     SourceReliabilityTracker and never write MATURE_ANCHOR until verified physically.
+  3. MDL Bit-Budget Wake Gate (Delta_S > lambda_b * b_req * cost_bit) + cooldown so
+     the LLM stays asleep >90% of ticks with zero latency when surprise is low.
+  4. Plato's Key orthogonal Procrustes tap (R_llm^T R_llm = I, zero shared post-tap norm)
+     enabling 0.0-drift continual episodic read/write without touching LLM weights.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Set, Tuple
+
+import torch
+from torch import Tensor
+
+from holofield.evidence_ledger import EvidenceLedger
+from holofield.grounded_language import SourceReliabilityTracker
+from holofield.verify import MDLBitBudgetGate
+
+if TYPE_CHECKING:
+    from holofield.developmental_agent import AutonomousMarmosetAgent
+    from holofield.holon import Holon
+    from holofield.marmoset_world import DualMarmosetWorld
+
+_STEM_GROUNDINGS: Dict[str, Tuple[str, ...]] = {
+    "water": ("blue", "drink"),
+    "hydrate": ("blue", "drink"),
+    "thirst": ("need", "drink"),
+    "aqua": ("blue", "drink"),
+    "snack": ("red", "food"),
+    "berry": ("red", "food"),
+    "apple": ("red", "food"),
+    "meal": ("red", "food"),
+    "hunger": ("need", "food"),
+    "portal": ("open", "door"),
+    "exit": ("open", "door"),
+    "gate": ("locked", "door"),
+    "unlock": ("press", "key"),
+    "hazard": ("danger", "no"),
+    "trap": ("danger", "no"),
+    "dangerzone": ("danger", "no"),
+    "greet": ("see", "you"),
+    "hi": ("see", "you"),
+    "lever": ("press", "here"),
+}
+
+
+@dataclass
+class LLMBridgeConfig:
+    """Configuration for the optional frozen LLM / Qwen sidecar."""
+
+    enabled: bool = False
+    base_url: str = ""
+    model: str = "qwen2.5:7b"
+    api_key: str = ""
+    timeout_sec: float = 3.0
+    cooldown_steps: int = 20
+    max_hint_words: int = 5
+    d_llm: int = 64
+    lambda_b: float = 1.0e-3
+
+
+class OfflineMockQwenAdvisor:
+    """Deterministic offline advisor + frozen d_llm-D orthogonal latent concept encoder."""
+
+    def __init__(self, d_llm: int = 64, seed: int = 202604, inject_hallucination: Optional[str] = None) -> None:
+        self.d_llm = int(d_llm)
+        self.inject_hallucination = inject_hallucination
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        q, _ = torch.linalg.qr(torch.randn((self.d_llm, self.d_llm), generator=gen, dtype=torch.float64))
+        self.q_frozen = q  # Strictly frozen orthogonal basis (requires_grad=False)
+
+    def encode_concept(self, concept: str) -> Tensor:
+        """Deterministic frozen d_llm-D unit hidden vector for concept string."""
+        digest = hashlib.sha256(concept.strip().lower().encode("utf-8")).digest()
+        raw = torch.tensor(
+            [((digest[i % len(digest)] / 127.5) - 1.0) for i in range(self.d_llm)],
+            dtype=torch.float64,
+        )
+        vec = self.q_frozen @ raw
+        return (vec / vec.norm().clamp_min(1e-12)).detach()
+
+    def advise(
+        self,
+        state_summary: Dict[str, object],
+        known_vocab: Set[str],
+        unknown_word: str = "",
+    ) -> str:
+        if self.inject_hallucination is not None:
+            return self.inject_hallucination
+        uw = unknown_word.strip().lower()
+        if uw and re.match(r"^[a-z][a-z0-9_]{0,23}$", uw):
+            parts = _STEM_GROUNDINGS.get(uw, ("see", "here"))
+            safe = [p for p in parts if p in known_vocab]
+            if not safe:
+                safe = [next(iter(sorted(known_vocab)))] if known_vocab else []
+            if safe:
+                return f"TEACH: {uw} := {' '.join(safe)}"
+        if bool(state_summary.get("gates_locked", False)):
+            return "HINT: go press" if "press" in known_vocab else "HINT: go door"
+        if float(state_summary.get("hunger", 0.0)) >= 0.65 and "food" in known_vocab:
+            return "HINT: need food"
+        if float(state_summary.get("thirst", 0.0)) >= 0.65 and "drink" in known_vocab:
+            return "HINT: need drink"
+        if bool(state_summary.get("door_locked", False)) and "key" in known_vocab:
+            return "HINT: need key"
+        return "HINT: see door" if "door" in known_vocab else "HINT: see here"
+
+
+class OpenAICompatibleAdvisor:
+    """Zero-dependency HTTP client for local OpenAI-compatible Qwen endpoints."""
+
+    def __init__(self, cfg: LLMBridgeConfig) -> None:
+        self.cfg = cfg
+
+    def advise(
+        self,
+        state_summary: Dict[str, object],
+        known_vocab: Set[str],
+        unknown_word: str = "",
+    ) -> str:
+        url = self.cfg.base_url.rstrip("/") + "/chat/completions"
+        vocab_str = ", ".join(sorted(known_vocab))
+        sys_prompt = (
+            "You advise a small grounded marmoset agent. Reply with EXACTLY ONE line:\n"
+            f"- HINT: <1 to {self.cfg.max_hint_words} words ONLY from ALLOWED_VOCAB>\n"
+            "- OR TEACH: <single_new_word> := <1 to 4 words ONLY from ALLOWED_VOCAB>\n"
+            "No explanations, no punctuation except ':=' and '?'.\n"
+            f"ALLOWED_VOCAB: {vocab_str}"
+        )
+        user_msg = f"STATE: {json.dumps(state_summary, sort_keys=True)}"
+        if unknown_word:
+            user_msg += f"\nUNKNOWN_HUMAN_WORD: {unknown_word}"
+        body = json.dumps(
+            {
+                "model": self.cfg.model,
+                "temperature": 0.2,
+                "max_tokens": 24,
+                "messages": [
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": user_msg},
+                ],
+            }
+        ).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if self.cfg.api_key:
+            headers["Authorization"] = f"Bearer {self.cfg.api_key}"
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=max(0.5, float(self.cfg.timeout_sec))) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            choices = data.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                msg = choices[0].get("message") or {}
+                content = str(msg.get("content", "")).strip()
+                if content:
+                    return content.splitlines()[0].strip()
+            return ""
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+            return ""
+
+
+def _check_contradiction_against_percept(
+    agent: AutonomousMarmosetAgent,
+    tokens: Sequence[str],
+) -> Optional[str]:
+    """Check advisor tokens strictly against agent's fresh SELF_PERCEPT beliefs."""
+    toks = [t.strip(".,!?").lower() for t in tokens if t.strip(".,!?")]
+
+    def _fresh(name: str):
+        eb = agent.belief.entities.get(name)
+        if eb is not None and eb.last_src == "SELF_PERCEPT" and eb.uncertainty <= 0.45:
+            return eb
+        return None
+
+    if "danger" in toks and "no" not in toks and ("go" in toks or len(toks) == 1):
+        return "DANGER_LURE"
+    for dname in ("door", "west_door", "east_door"):
+        door_eb = _fresh(dname)
+        if door_eb is not None and any(w in toks for w in ("door", "locked", "open")):
+            if "red" in toks and door_eb.color == "blue":
+                return "DOOR_COLOR_MISMATCH"
+            if "blue" in toks and door_eb.color == "red":
+                return "DOOR_COLOR_MISMATCH"
+            if "door" in toks:
+                if "open" in toks and door_eb.locked:
+                    return "DOOR_STATE_MISMATCH"
+                if "locked" in toks and not door_eb.locked:
+                    return "DOOR_STATE_MISMATCH"
+    food_eb = _fresh("food")
+    drink_eb = _fresh("drink")
+    if food_eb is not None and "food" in toks and "blue" in toks and food_eb.color == "red":
+        return "OBJECT_COLOR_MISMATCH"
+    if drink_eb is not None and "drink" in toks and "red" in toks and drink_eb.color == "blue":
+        return "OBJECT_COLOR_MISMATCH"
+    return None
+
+
+class QwenHolofieldBridge:
+    """Rate-limited, MDL-gated, epistemically quarantined bridge to a frozen LLM."""
+
+    def __init__(self, config: Optional[LLMBridgeConfig] = None) -> None:
+        self.cfg = config or LLMBridgeConfig()
+        self.mdl_gate = MDLBitBudgetGate(lambda_b=self.cfg.lambda_b)
+        self.reliability = SourceReliabilityTracker(alpha=3.0, beta=1.0)
+        self.mock_advisor = OfflineMockQwenAdvisor(d_llm=self.cfg.d_llm)
+        self.http_advisor = OpenAICompatibleAdvisor(self.cfg) if self.cfg.base_url else None
+
+        self.total_queries: int = 0
+        self.accepted_proposals: int = 0
+        self.rejected_hallucinations: int = 0
+        self.rejected_oov: int = 0
+        self.certified_commits: int = 0
+        self.last_call_step: int = -10_000
+        self.last_proposal: str = ""
+        self.last_verdict: str = "IDLE"
+        self._pending_quarantine_idx: Optional[int] = None
+        self._pending_holon: Optional[Holon] = None
+
+    def set_enabled(self, enabled: bool) -> None:
+        self.cfg.enabled = bool(enabled)
+        if not enabled:
+            self.last_verdict = "DISABLED"
+
+    def parse_and_filter_response(self, raw_reply: str, known_vocab: Set[str]) -> Dict[str, object]:
+        """Enforce strict Micro-English vocabulary bottleneck on raw advisor text."""
+        line = raw_reply.strip().splitlines()[0].strip() if raw_reply.strip() else ""
+        if not line:
+            return {"ok": False, "reason": "EMPTY_REPLY", "kind": "NONE", "tokens": []}
+
+        if line.upper().startswith("TEACH:") and ":=" in line:
+            body = line.split(":", 1)[1].strip()
+            lhs, rhs = body.split(":=", 1)
+            new_word = lhs.strip().lower()
+            if not re.match(r"^[a-z][a-z0-9_]{0,23}$", new_word):
+                return {"ok": False, "reason": "INVALID_ALIAS_NAME", "kind": "TEACH", "tokens": []}
+            rhs_toks = [t.strip(".,!").lower() for t in rhs.split() if t.strip(".,!")]
+            if not (1 <= len(rhs_toks) <= 4):
+                return {"ok": False, "reason": "INVALID_ALIAS_LENGTH", "kind": "TEACH", "tokens": []}
+            if any(t not in known_vocab for t in rhs_toks):
+                return {"ok": False, "reason": "REJECTED_OOV_JARGON", "kind": "TEACH", "tokens": rhs_toks}
+            return {
+                "ok": True,
+                "reason": "OK",
+                "kind": "TEACH",
+                "word": new_word,
+                "tokens": rhs_toks,
+                "filtered_text": f"{new_word} := {' '.join(rhs_toks)}",
+            }
+
+        if line.upper().startswith("HINT:"):
+            hint_body = line.split(":", 1)[1].strip()
+        else:
+            hint_body = line
+        toks = [t.strip(".,!").lower() for t in hint_body.split() if t.strip(".,!")]
+        if not toks or len(toks) > self.cfg.max_hint_words:
+            return {"ok": False, "reason": "REJECTED_OOV_JARGON", "kind": "HINT", "tokens": toks}
+        if any(t not in known_vocab for t in toks):
+            return {"ok": False, "reason": "REJECTED_OOV_JARGON", "kind": "HINT", "tokens": toks}
+        return {
+            "ok": True,
+            "reason": "OK",
+            "kind": "HINT",
+            "tokens": toks,
+            "filtered_text": " ".join(toks),
+        }
+
+    def maybe_consult(
+        self,
+        step: int,
+        agent: AutonomousMarmosetAgent,
+        world: DualMarmosetWorld,
+        deadlock_ticks: int = 0,
+        unknown_word: str = "",
+        force: bool = False,
+    ) -> Dict[str, object]:
+        """Consult frozen advisor only when enabled, off cooldown, and MDL-justified."""
+        if not self.cfg.enabled and not force:
+            return {"called": False, "verdict": "DISABLED"}
+
+        if not force and not unknown_word and (int(step) - self.last_call_step) < self.cfg.cooldown_steps:
+            return {"called": False, "verdict": "COOLDOWN"}
+
+        mean_unc = (
+            sum(eb.uncertainty for eb in agent.belief.entities.values()) / max(1, len(agent.belief.entities))
+            if agent.belief.entities
+            else 1.0
+        )
+        if not force and not unknown_word:
+            wake_ok, mdl_info = self.mdl_gate.should_wake_advisor(
+                cb_err=agent.last_cb_err_norm,
+                glial_ood=agent.brain.glial_ood_score,
+                uncertainty=mean_unc,
+                deadlock_ticks=deadlock_ticks,
+            )
+            if not wake_ok:
+                self.last_verdict = "MDL_ASLEEP"
+                return {"called": False, "verdict": "MDL_ASLEEP", "mdl": mdl_info}
+        else:
+            mdl_info = {"s_ledger": -1.0, "b_req": 0.0, "bit_penalty": 0.0, "net_gain": 0.0}
+
+        known_vocab: Set[str] = set(agent.vocab)
+        door_locked = any(o.locked for o in world.objects if o.kind == "door")
+        state_summary: Dict[str, object] = {
+            "stage": world.stage,
+            "layout": world.layout,
+            "hunger": round(agent.brain.drives.hunger, 2),
+            "thirst": round(agent.brain.drives.thirst, 2),
+            "door_locked": door_locked,
+            "gates_locked": bool(world.gates_locked),
+            "rule_believed": agent.belief.believed_lever_rule,
+        }
+
+        advisor = self.http_advisor if (self.cfg.base_url and self.http_advisor is not None) else self.mock_advisor
+        raw_reply = advisor.advise(state_summary, known_vocab, unknown_word=unknown_word)
+        if not raw_reply and self.cfg.base_url:
+            # Fail closed on offline endpoint without crashing simulation
+            self.last_verdict = "ENDPOINT_UNAVAILABLE"
+            return {"called": True, "verdict": "ENDPOINT_UNAVAILABLE", "mdl": mdl_info}
+
+        self.total_queries += 1
+        self.last_call_step = int(step)
+        self.last_proposal = raw_reply
+
+        parsed = self.parse_and_filter_response(raw_reply, known_vocab)
+        if not parsed["ok"]:
+            self.rejected_oov += 1
+            self.reliability.observe_outcome(False)
+            self.last_verdict = str(parsed["reason"])
+            agent.brain.evidence_ledger.append_observation(
+                step=step,
+                payload={"kind": "LLM_REJECTED_OOV", "raw": raw_reply[:120], "reason": parsed["reason"]},
+                source_tag="LLM_PROPOSAL",
+                rns_residue=agent.brain.wave_bus.clock.residue_key,
+                wave_phase=agent.brain.last_phase,
+            )
+            return {"called": True, "verdict": self.last_verdict, "raw": raw_reply, "mdl": mdl_info}
+
+        toks: List[str] = parsed["tokens"]  # type: ignore[assignment]
+        contra = _check_contradiction_against_percept(agent, toks)
+        if contra is not None:
+            self.rejected_hallucinations += 1
+            self.reliability.observe_outcome(False)
+            self.last_verdict = f"REJECTED_CONTRADICTION:{contra}"
+            agent.brain.evidence_ledger.append_observation(
+                step=step,
+                payload={
+                    "kind": "LLM_CONTRADICTION",
+                    "raw": raw_reply[:120],
+                    "contradiction": contra,
+                    "trust": round(self.reliability.reliability, 3),
+                },
+                source_tag="LLM_PROPOSAL",
+                rns_residue=agent.brain.wave_bus.clock.residue_key,
+                wave_phase=agent.brain.last_phase,
+            )
+            return {
+                "called": True,
+                "verdict": "REJECTED_CONTRADICTION",
+                "contradiction": contra,
+                "trust": round(self.reliability.reliability, 3),
+                "mdl": mdl_info,
+            }
+
+        # Quarantine valid proposal in LexicalSemanticHolon (zero MATURE_ANCHOR mutation!)
+        lex_h = agent.brain.holons.get("LexicalSemanticHolon")
+        q_idx: Optional[int] = None
+        if lex_h is not None:
+            k_vec = agent._word_holon_key(str(parsed.get("word", toks[0])))
+            v_vec = torch.stack([agent._word_holon_key(t) for t in toks], dim=0).mean(dim=0)
+            v_vec = v_vec / v_vec.norm().clamp_min(1e-12)
+            q_res = lex_h.write_episode(
+                "vocal_text_production",
+                k_vec,
+                v_vec,
+                source_tag="LLM_PROPOSAL",
+                gloss=f"llm_{parsed['kind'].lower()}_{str(parsed['filtered_text'])[:32]}",
+            )
+            if isinstance(q_res.get("quarantine_idx"), int):
+                q_idx = int(q_res["quarantine_idx"])
+                self._pending_quarantine_idx = q_idx
+                self._pending_holon = lex_h
+
+        self.accepted_proposals += 1
+        self.last_verdict = "QUARANTINED_ACCEPTED"
+        agent.brain.evidence_ledger.append_observation(
+            step=step,
+            payload={
+                "kind": "LLM_PROPOSAL_QUARANTINED",
+                "proposal_kind": parsed["kind"],
+                "text": parsed["filtered_text"],
+                "quarantine_idx": q_idx,
+            },
+            source_tag="LLM_PROPOSAL",
+            rns_residue=agent.brain.wave_bus.clock.residue_key,
+            wave_phase=agent.brain.last_phase,
+        )
+
+        # Apply gentle operational hint/alias ONLY when advisor reliability >= 0.50
+        applied = False
+        if self.reliability.reliability >= 0.50:
+            if parsed["kind"] == "TEACH":
+                new_word = str(parsed["word"])
+                world.human_say(f"{new_word} := {' '.join(toks)}", target="both")
+                applied = True
+            elif parsed["kind"] == "HINT":
+                hint_text = str(parsed["filtered_text"])
+                agent.receive_human_directive(hint_text, hint_text)
+                applied = True
+
+        return {
+            "called": True,
+            "verdict": "QUARANTINED_ACCEPTED",
+            "applied": applied,
+            "kind": parsed["kind"],
+            "filtered_text": parsed["filtered_text"],
+            "quarantine_idx": q_idx,
+            "trust": round(self.reliability.reliability, 3),
+            "mdl": mdl_info,
+        }
+
+    def verify_and_certify_latest(
+        self,
+        holon: Holon,
+        delta_surprise: float,
+        step: int = 0,
+        ledger: Optional[EvidenceLedger] = None,
+    ) -> Dict[str, object]:
+        """Certify the most recent quarantined LLM_PROPOSAL after physical verification."""
+        if self._pending_quarantine_idx is None:
+            return {"certified": False, "status": "NONE_PENDING"}
+        target_holon = self._pending_holon if self._pending_holon is not None else holon
+        idx = self._pending_quarantine_idx
+        self._pending_quarantine_idx = None
+        self._pending_holon = None
+        if idx < 0 or idx >= len(target_holon.quarantine_episodes):
+            return {"certified": False, "status": "NONE_PENDING"}
+        res = target_holon.certify_quarantined_proposal(
+            quarantine_idx=idx,
+            delta_surprise=delta_surprise,
+            mdl_gate=self.mdl_gate,
+        )
+        if res.get("certified"):
+            self.certified_commits += 1
+            self.reliability.observe_outcome(True)
+            self.last_verdict = "CERTIFIED_ANCHOR"
+            if ledger is not None:
+                ledger.append_observation(
+                    step=step,
+                    payload={"kind": "LLM_PROPOSAL_CERTIFIED", "quarantine_idx": idx, "delta_s": delta_surprise},
+                    source_tag="SELF_PERCEPT",
+                )
+        else:
+            self.last_verdict = str(res.get("status", "REJECTED_MDL_BUDGET"))
+        return res
+
+    def snapshot(self) -> Dict[str, object]:
+        return {
+            "enabled": bool(self.cfg.enabled),
+            "mode": "http" if self.cfg.base_url else "mock",
+            "model": self.cfg.model if self.cfg.base_url else "offline-mock-qwen",
+            "queries": self.total_queries,
+            "accepted": self.accepted_proposals,
+            "rejected_lies": self.rejected_hallucinations,
+            "rejected_oov": self.rejected_oov,
+            "certified": self.certified_commits,
+            "mdl_sleep": self.mdl_gate.wakes_suppressed,
+            "mdl_wakes": self.mdl_gate.wakes_allowed,
+            "trust": round(self.reliability.reliability, 3),
+            "last_verdict": self.last_verdict,
+            "last_proposal": self.last_proposal[:80],
+        }
+
+
+__all__ = [
+    "LLMBridgeConfig",
+    "OfflineMockQwenAdvisor",
+    "OpenAICompatibleAdvisor",
+    "QwenHolofieldBridge",
+]

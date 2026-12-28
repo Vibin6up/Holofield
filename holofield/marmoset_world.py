@@ -67,6 +67,7 @@ from holofield.growth import (
     graduate_or_prune_immature_spinors,
     srigl_rem_triage,
 )
+from holofield.llm_bridge import LLMBridgeConfig, QwenHolofieldBridge
 from holofield.neuromodulation import compute_vta_rpe, tashiro_rem_survival
 
 WorldMode = Literal["autonomous", "scripted"]
@@ -98,6 +99,7 @@ class DualMarmosetWorld:
         enable_rule_flips: bool = False,
         pragmatic_only: bool = False,
         layout: WorldLayout | None = None,
+        llm_config: LLMBridgeConfig | None = None,
     ) -> None:
         self._explicit_layout: WorldLayout | None = layout
         self.layout: WorldLayout = layout if layout in ("2room", "4room") else "2room"
@@ -184,6 +186,8 @@ class DualMarmosetWorld:
         self.neurogenesis_pruned: int = 0
         self.contradictions_caught: int = 0
         self.switches_activated: int = 0
+        self._ticks_since_progress: int = 0
+        self.llm_bridge = QwenHolofieldBridge(llm_config)
         self.checkpoint_dir: Path | None = Path(checkpoint_dir) if checkpoint_dir is not None else None
 
         self.agent_a.init_hippocampal_anchors()
@@ -557,6 +561,16 @@ class DualMarmosetWorld:
             }
 
         # Branch B: direct Micro-English message to A, B, or both
+        # If enabled, unknown single human words trigger a grounded LLM_PROPOSAL alias request
+        if self.llm_bridge.cfg.enabled and len(clean.split()) == 1:
+            cand = clean.strip(".,!?").lower()
+            if cand and cand not in self.agent_a.word_to_idx and cand not in self.custom_aliases:
+                self.llm_bridge.maybe_consult(
+                    step=self.step_num,
+                    agent=self.agent_a,
+                    world=self,
+                    unknown_word=cand,
+                )
         alias_map = {"hungry": "need food", "thirsty": "need drink", **self.custom_aliases}
         expanded = " ".join(alias_map.get(tok.lower(), tok.lower()) for tok in clean.split())
         self.channel.send(self.step_num, "Human", clean, provenance="Human", src_tag="HUMAN_TEACHER", vigilance=1.0)
@@ -843,11 +857,22 @@ class DualMarmosetWorld:
             hit_b = frac_b >= 0.66
             self._pending_feedback.append({"deliver_step": t + 2, "speaker_agent": self.agent_b, "words": words_b, "hit": hit_b, "frac": frac_b})
 
-        # 4. Closed-form EFE + OpAL* autonomous motor actions
+        # 4. Closed-form EFE + OpAL* autonomous motor actions (nearest locked door in 4-room mode)
+        locked_doors = [o.pos for o in self.objects if o.kind == "door" and o.locked]
+        door_pos_a = (
+            min(locked_doors, key=lambda p: math.hypot((p[0] + 0.5) - self.brain_a.position[0], (p[1] + 0.5) - self.brain_a.position[1]))
+            if locked_doors
+            else self.door_pos
+        )
+        door_pos_b = (
+            min(locked_doors, key=lambda p: math.hypot((p[0] + 0.5) - self.brain_b.position[0], (p[1] + 0.5) - self.brain_b.position[1]))
+            if locked_doors
+            else self.door_pos
+        )
         act_a = self.agent_a.select_action(
             self.width,
             self.height,
-            self.door_pos,
+            door_pos_a,
             door.locked,
             wall_y=self.wall_y,
             wall_x=self.wall_x,
@@ -858,7 +883,7 @@ class DualMarmosetWorld:
         act_b = self.agent_b.select_action(
             self.width,
             self.height,
-            self.door_pos,
+            door_pos_b,
             door.locked,
             wall_y=self.wall_y,
             wall_x=self.wall_x,
@@ -1035,6 +1060,28 @@ class DualMarmosetWorld:
                 self._respawn_episode_objects()
                 event = "NEW_FORAGE_CYCLE"
 
+        # Optional frozen LLM / Qwen advisor wake gate (MDL-gated, quarantined as LLM_PROPOSAL)
+        if event in ("DOOR_UNLOCKED_COOP", "COOP_BARTER") or "ACTIVATED COOP SWITCH" in (
+            self.milestones[-1]["text"] if self.milestones else ""
+        ):
+            self._ticks_since_progress = 0
+            if self.llm_bridge.cfg.enabled:
+                lex_h = self.brain_a.holons.get("LexicalSemanticHolon")
+                if lex_h is not None:
+                    self.llm_bridge.verify_and_certify_latest(
+                        lex_h, delta_surprise=0.85, step=t, ledger=self.brain_a.evidence_ledger
+                    )
+        else:
+            self._ticks_since_progress += 1
+        if self.llm_bridge.cfg.enabled:
+            active_ag = self.agent_a if a_speaks else self.agent_b
+            self.llm_bridge.maybe_consult(
+                step=t,
+                agent=active_ag,
+                world=self,
+                deadlock_ticks=self._ticks_since_progress,
+            )
+
         # Check developmental stage promotion D0 -> D1 -> ... -> D5
         promo = self._maybe_advance_stage()
         if promo:
@@ -1129,6 +1176,7 @@ class DualMarmosetWorld:
                 "glial_ood_a": round(self.brain_a.glial_ood_score, 3),
                 "glial_ood_b": round(self.brain_b.glial_ood_score, 3),
                 "rss_mib": round(_process_rss_mib(), 1),
+                "llm": self.llm_bridge.snapshot(),
             },
             "milestones": list(self.milestones[-16:]),
             "room": {

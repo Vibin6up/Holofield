@@ -139,11 +139,96 @@ def write_secure_json(path: str | Path, payload: Dict[str, object]) -> str:
     return digest
 
 
+@dataclass
+class MDLBitBudgetGate:
+    """Minimum Description Length / thermodynamic bit-budget gate.
+
+    Realizes the concrete numerator tradeoff:
+      allow iff surprise_or_delta_S > lambda_b * b_req * cost_bit
+    Gating both when to wake an external frozen LLM advisor (token-bit cost) and
+    when to commit a verified proposal into protected Holon memory (weight-bit cost).
+    """
+
+    lambda_b: float = 1.0e-3
+    cost_bit_int8: float = 1.0
+    cost_bit_fp16: float = 2.0
+    cost_bit_fp32: float = 4.0
+    cost_bit_llm_token: float = 1.5
+    wakes_allowed: int = 0
+    wakes_suppressed: int = 0
+    commits_allowed: int = 0
+    commits_suppressed: int = 0
+
+    def bit_penalty(self, b_req: int, cost_bit: float = 1.0) -> float:
+        return float(self.lambda_b) * float(max(0, int(b_req))) * float(cost_bit)
+
+    def should_wake_advisor(
+        self,
+        cb_err: float,
+        glial_ood: float,
+        uncertainty: float = 0.0,
+        deadlock_ticks: int = 0,
+        est_tokens: int = 24,
+        bits_per_token: int = 16,
+    ) -> Tuple[bool, Dict[str, float]]:
+        s_ledger = (
+            float(cb_err)
+            + 2.5 * float(glial_ood)
+            + 0.12 * min(2.0, max(0.0, float(uncertainty)))
+            + 0.03 * min(20, max(0, int(deadlock_ticks)))
+        )
+        b_req = int(est_tokens) * int(bits_per_token)
+        penalty = self.bit_penalty(b_req, cost_bit=self.cost_bit_llm_token)
+        allow = s_ledger > penalty
+        if allow:
+            self.wakes_allowed += 1
+        else:
+            self.wakes_suppressed += 1
+        return allow, {
+            "s_ledger": round(s_ledger, 4),
+            "b_req": float(b_req),
+            "bit_penalty": round(penalty, 4),
+            "net_gain": round(s_ledger - penalty, 4),
+        }
+
+    def should_commit_memory(
+        self,
+        delta_surprise: float,
+        d_vec: int = 32,
+        bits_per_weight: int = 8,
+    ) -> Tuple[bool, Dict[str, float]]:
+        b_req = int(d_vec) * int(bits_per_weight)
+        cost_map = {8: self.cost_bit_int8, 16: self.cost_bit_fp16, 32: self.cost_bit_fp32}
+        cost_bit = cost_map.get(int(bits_per_weight), float(bits_per_weight) / 8.0)
+        penalty = self.bit_penalty(b_req, cost_bit=cost_bit)
+        allow = float(delta_surprise) > penalty
+        if allow:
+            self.commits_allowed += 1
+        else:
+            self.commits_suppressed += 1
+        return allow, {
+            "delta_s": round(float(delta_surprise), 4),
+            "b_req": float(b_req),
+            "bit_penalty": round(penalty, 4),
+            "net_gain": round(float(delta_surprise) - penalty, 4),
+        }
+
+    def snapshot(self) -> Dict[str, object]:
+        return {
+            "lambda_b": self.lambda_b,
+            "wakes_allowed": self.wakes_allowed,
+            "wakes_suppressed": self.wakes_suppressed,
+            "commits_allowed": self.commits_allowed,
+            "commits_suppressed": self.commits_suppressed,
+        }
+
+
 __all__ = [
     "assert_disjoint_splits",
     "SurpriseGate",
     "AdaptiveConformalCalibrator",
     "AnchorEvidenceGate",
+    "MDLBitBudgetGate",
     "MutationReport",
     "OracleMutationTester",
     "write_secure_json",

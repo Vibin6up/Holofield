@@ -393,6 +393,7 @@ def save_world_checkpoint(world: DualMarmosetWorld, path: str | Path) -> Dict[st
         "neurogenesis_graduated": int(world.neurogenesis_graduated),
         "neurogenesis_pruned": int(world.neurogenesis_pruned),
         "contradictions_caught": int(world.contradictions_caught),
+        "llm_bridge": world.llm_bridge.snapshot(),
         "layout": str(world.layout),
         "gates_locked": bool(world.gates_locked),
         "switches_activated": int(world.switches_activated),
@@ -513,6 +514,16 @@ def load_world_checkpoint(world: DualMarmosetWorld, path: str | Path) -> Dict[st
     world.neurogenesis_graduated = int(payload.get("neurogenesis_graduated", 0))
     world.neurogenesis_pruned = int(payload.get("neurogenesis_pruned", 0))
     world.contradictions_caught = int(payload.get("contradictions_caught", 0))
+    llm_snap = payload.get("llm_bridge")
+    if isinstance(llm_snap, dict):
+        world.llm_bridge.total_queries = int(llm_snap.get("queries", 0))
+        world.llm_bridge.accepted_proposals = int(llm_snap.get("accepted", 0))
+        world.llm_bridge.rejected_hallucinations = int(llm_snap.get("rejected_lies", 0))
+        world.llm_bridge.rejected_oov = int(llm_snap.get("rejected_oov", 0))
+        world.llm_bridge.certified_commits = int(llm_snap.get("certified", 0))
+        world.llm_bridge.mdl_gate.wakes_suppressed = int(llm_snap.get("mdl_sleep", 0))
+        world.llm_bridge.mdl_gate.wakes_allowed = int(llm_snap.get("mdl_wakes", 0))
+        world.llm_bridge.last_verdict = str(llm_snap.get("last_verdict", "IDLE"))
     saved_layout = str(payload.get("layout", "2room"))
     if saved_layout == "4room":
         world.layout = "4room"
