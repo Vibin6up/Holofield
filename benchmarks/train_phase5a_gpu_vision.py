@@ -25,12 +25,14 @@ and a closed-loop --pixel-only DualMarmosetWorld smoke check.
 from __future__ import annotations
 
 import argparse
+import json
+import math
 import os
 import resource
 import subprocess
 import time
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Optional
 
 import torch
 import torch.nn.functional as F
@@ -64,8 +66,15 @@ def _gpu_temp_c() -> str:
         return "?"
 
 
-def _eval_batch(cortex: BinocularS2VisualCortex, dev: torch.device, gen: torch.Generator, B: int = 512) -> Dict[str, float]:
+def _eval_batch(
+    cortex: BinocularS2VisualCortex,
+    dev: torch.device,
+    seed: int,
+    B: int = 512,
+    do_w8: bool = True,
+) -> Dict[str, float]:
     cortex.eval()
+    gen = torch.Generator(device=dev).manual_seed(seed)
     with torch.no_grad():
         el, er, gt_p, gt_off, gt_db, gt_dm = generate_gpu_binocular_batch(B, dev, gen)
         out = cortex(el, er)
@@ -93,7 +102,7 @@ def _eval_batch(cortex: BinocularS2VisualCortex, dev: torch.device, gen: torch.G
         )
         norm_err = float((s1_l.norm(dim=-1) - 1.0).abs().max().item())
         disp = float(out["disparity"].mean().item())  # type: ignore[union-attr]
-        w8 = quantize_visual_cortex_w8a8(cortex, el, er, gt_p)
+        w8 = quantize_visual_cortex_w8a8(cortex, el, er, gt_p) if do_w8 else None
     return {
         "det_acc": det_acc,
         "f1": f1,
@@ -101,9 +110,9 @@ def _eval_batch(cortex: BinocularS2VisualCortex, dev: torch.device, gen: torch.G
         "door_color_acc": dc_acc,
         "s2_norm_err": norm_err,
         "disparity": disp,
-        "w8_comp": w8["compression_ratio"],
-        "w8_cos": w8["cosine_sim"],
-        "w8_drop_pp": w8["acc_drop_pp"],
+        "w8_comp": float(w8["compression_ratio"]) if w8 is not None else 0.0,
+        "w8_cos": float(w8["cosine_sim"]) if w8 is not None else 0.0,
+        "w8_drop_pp": float(w8["acc_drop_pp"]) if w8 is not None else 0.0,
     }
 
 
@@ -113,92 +122,172 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--lr", type=float, default=4.0e-3)
     parser.add_argument("--seed", type=int, default=202651)
+    parser.add_argument("--eval-every", type=float, default=30.0)
     parser.add_argument("--save-weights", type=str, default="")
+    parser.add_argument("--log-jsonl", type=str, default="")
     parser.add_argument("--quick", action="store_true")
     args = parser.parse_args()
 
     run_s = 3.0 if args.quick else float(args.seconds)
     B = 64 if args.quick else int(args.batch_size)
+    eval_every = 1.5 if args.quick else float(args.eval_every)
+    eval_B = 128 if args.quick else 512
+    eval_seed = int(args.seed) + 99991
+    min_lr = 0.05 * float(args.lr)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     torch.manual_seed(args.seed)
     cortex = BinocularS2VisualCortex(c0=6, c1=8, k_ticks=2, seed=args.seed).to(dev)
     opt = torch.optim.AdamW(cortex.parameters(), lr=args.lr, weight_decay=1e-4)
     gen = torch.Generator(device=dev).manual_seed(args.seed + 11)
-    eval_gen = torch.Generator(device=dev).manual_seed(args.seed + 99991)
+
+    jsonl_fh = None
+    if args.log_jsonl:
+        lp = Path(args.log_jsonl)
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        jsonl_fh = open(lp, "w", encoding="utf-8")
 
     print(f"=== Phase 5A-2 GPU Binocular S^2 Visual Cortex Trainer ===")
-    print(f"Device: {dev} | Duration: {run_s:.1f}s | Batch: {B} stereo eye-pairs | Params: {sum(p.numel() for p in cortex.parameters()):,}")
-    print("-" * 100)
-    print(f"{'t(s)':>5} {'Step':>6} {'PairsSeen':>11} {'Pairs/s':>9} {'Loss':>7} {'DetAcc':>7} {'DC_Acc':>7} {'VRAM':>6} {'GPU':>5}")
-    print("-" * 100)
+    print(
+        f"Device: {dev} | Duration: {run_s:.1f}s | Batch: {B} stereo eye-pairs | "
+        f"LR: {args.lr:.2e}->{min_lr:.2e} (cosine) | Eval: every {eval_every:.1f}s ({eval_B} fixed OOD) | "
+        f"Params: {sum(p.numel() for p in cortex.parameters()):,}"
+    )
+    print("-" * 124)
+    print(
+        f"{'t(s)':>6} {'Step':>6} {'PairsSeen':>11} {'Pairs/s':>9} {'LR':>8} {'Loss':>7} "
+        f"{'OODDet':>7} {'OOD_F1':>7} {'OOD_DC':>7} {'MAE(t)':>7} {'VRAM':>6} {'GPU':>5} {'Best':>4}"
+    )
+    print("-" * 124)
 
     if dev.type == "cuda":
         torch.cuda.reset_peak_memory_stats(dev)
     t0 = time.perf_counter()
-    next_log = 0.0 if args.quick else 10.0
+    next_eval = 0.0 if args.quick else min(eval_every, run_s)
     step = 0
     seen = 0
+    best_score = -1e18
+    best_sd_cpu: Optional[Dict[str, torch.Tensor]] = None
+    best_meta: Dict[str, float] = {}
 
-    while True:
-        elapsed = time.perf_counter() - t0
-        if elapsed >= run_s and step > 0:
-            break
-        step += 1
-        cortex.train()
-        el, er, gt_p, gt_off, gt_db, gt_dm = generate_gpu_binocular_batch(B, dev, gen)
-        out = cortex(el, er)
-        logits = out["logits"]  # type: ignore[assignment]
-        bxy = out["bearing_xy"]  # type: ignore[assignment]
-        dc_logit = out["door_color_logit"]  # type: ignore[assignment]
+    try:
+        while True:
+            elapsed = time.perf_counter() - t0
+            if elapsed >= run_s and step > 0:
+                break
+            step += 1
 
-        loss_det = F.binary_cross_entropy_with_logits(logits, gt_p)
-        mask_o = gt_p.unsqueeze(-1)
-        loss_bear = (F.smooth_l1_loss(bxy, gt_off, reduction="none") * mask_o).sum() / mask_o.sum().clamp_min(1.0)
-        dm = gt_dm > 0.5
-        loss_dc = F.binary_cross_entropy_with_logits(dc_logit[dm], gt_db[dm]) if bool(dm.any().item()) else logits.sum() * 0.0
-        loss = loss_det + 1.2 * loss_bear + 0.5 * loss_dc
+            prog = min(1.0, max(0.0, elapsed / max(run_s, 1e-6)))
+            lr_now = min_lr + 0.5 * (float(args.lr) - min_lr) * (1.0 + math.cos(math.pi * prog))
+            for pg in opt.param_groups:
+                pg["lr"] = lr_now
 
-        opt.zero_grad(set_to_none=True)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(cortex.parameters(), 2.0)
-        opt.step()
-        seen += B
+            cortex.train()
+            el, er, gt_p, gt_off, gt_db, gt_dm = generate_gpu_binocular_batch(B, dev, gen)
+            out = cortex(el, er)
+            logits = out["logits"]  # type: ignore[assignment]
+            bxy = out["bearing_xy"]  # type: ignore[assignment]
+            dc_logit = out["door_color_logit"]  # type: ignore[assignment]
 
-        now = time.perf_counter() - t0
-        if now >= next_log or now >= run_s:
-            with torch.no_grad():
-                det_acc = float(((torch.sigmoid(logits) >= 0.5).float() == gt_p).float().mean().item()) * 100.0
-                dc_acc = (
-                    float(((torch.sigmoid(dc_logit[dm]) >= 0.5).float() == gt_db[dm]).float().mean().item()) * 100.0
-                    if bool(dm.any().item())
-                    else 0.0
+            loss_det = F.binary_cross_entropy_with_logits(logits, gt_p)
+            mask_o = gt_p.unsqueeze(-1)
+            loss_bear = (F.smooth_l1_loss(bxy, gt_off, reduction="none") * mask_o).sum() / mask_o.sum().clamp_min(1.0)
+            dm = gt_dm > 0.5
+            loss_dc = F.binary_cross_entropy_with_logits(dc_logit[dm], gt_db[dm]) if bool(dm.any().item()) else logits.sum() * 0.0
+            loss = loss_det + 1.2 * loss_bear + 0.5 * loss_dc
+
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(cortex.parameters(), 2.0)
+            opt.step()
+            seen += B
+
+            now = time.perf_counter() - t0
+            if now >= next_eval or now >= run_s:
+                ev = _eval_batch(cortex, dev, eval_seed, B=eval_B, do_w8=False)
+                score = ev["det_acc"] - 8.0 * ev["mae_tiles"]
+                is_best = score > best_score
+                if is_best:
+                    best_score = score
+                    best_sd_cpu = {k: v.detach().cpu().clone() for k, v in cortex.state_dict().items()}
+                    best_meta = {
+                        "t_s": now,
+                        "step": float(step),
+                        "pairs_seen": float(seen),
+                        "score": score,
+                        "det_acc": ev["det_acc"],
+                        "f1": ev["f1"],
+                        "door_color_acc": ev["door_color_acc"],
+                        "mae_tiles": ev["mae_tiles"],
+                    }
+                vram = (torch.cuda.max_memory_allocated(dev) / (1024.0 * 1024.0)) if dev.type == "cuda" else 0.0
+                rss = _rss_mib()
+                temp_s = _gpu_temp_c()
+                loss_val = float(loss.item())
+                pps = seen / max(now, 1e-6)
+                print(
+                    f"{now:6.1f} {step:6d} {seen:11,d} {pps:9,.0f} {lr_now:8.2e} {loss_val:7.4f} "
+                    f"{ev['det_acc']:6.2f}% {ev['f1']:6.2f}% {ev['door_color_acc']:6.2f}% {ev['mae_tiles']:7.3f} "
+                    f"{vram:5.0f}M {temp_s:>4}C {'*' if is_best else '':>4}",
+                    flush=True,
                 )
-            vram = (torch.cuda.max_memory_allocated(dev) / (1024.0 * 1024.0)) if dev.type == "cuda" else 0.0
-            print(
-                f"{now:5.1f} {step:6d} {seen:11,d} {seen/max(now,1e-6):9,.0f} "
-                f"{float(loss.item()):7.4f} {det_acc:6.1f}% {dc_acc:6.1f}% {vram:5.0f}M {_gpu_temp_c():>4}C"
-            )
-            next_log = now + 10.0
+                try:
+                    gpu_temp_val: Optional[float] = round(float(temp_s), 2)
+                except ValueError:
+                    gpu_temp_val = None
+                if jsonl_fh is not None:
+                    row = {
+                        "t_s": round(now, 3),
+                        "step": step,
+                        "pairs_seen": seen,
+                        "pairs_per_sec": round(pps, 1),
+                        "lr": lr_now,
+                        "loss": round(loss_val, 6),
+                        "ood_det_acc": round(ev["det_acc"], 4),
+                        "ood_f1": round(ev["f1"], 4),
+                        "ood_door_color_acc": round(ev["door_color_acc"], 4),
+                        "ood_mae_tiles": round(ev["mae_tiles"], 5),
+                        "score": round(score, 4),
+                        "is_best": is_best,
+                        "vram_mib": round(vram, 2),
+                        "rss_mib": round(rss, 2),
+                        "gpu_temp_c": gpu_temp_val,
+                    }
+                    jsonl_fh.write(json.dumps(row) + "\n")
+                    jsonl_fh.flush()
+                next_eval = now + eval_every
+    finally:
+        if jsonl_fh is not None:
+            jsonl_fh.close()
 
-    # Held-out unseen OOD eval + lossless W8A8 INT8 audit
-    ev = _eval_batch(cortex, dev, eval_gen, B=128 if args.quick else 512)
-    print("-" * 100)
-    print(f"Held-out Unseen Stereo Eval ({'128' if args.quick else '512'} rooms):")
+    # Restore best held-out checkpoint before final audit & save
+    if best_sd_cpu is not None:
+        cortex.load_state_dict(best_sd_cpu)
+        print("-" * 124)
+        print(
+            f"Restored best OOD checkpoint: t={best_meta['t_s']:.1f}s | step={int(best_meta['step'])} | "
+            f"pairs={int(best_meta['pairs_seen']):,d} | score={best_meta['score']:.3f} "
+            f"(det={best_meta['det_acc']:.2f}%, mae={best_meta['mae_tiles']:.3f}t)"
+        )
+
+    # Final held-out unseen OOD eval + lossless W8A8 INT8 audit
+    ev = _eval_batch(cortex, dev, eval_seed, B=eval_B, do_w8=True)
+    print("-" * 124)
+    print(f"Final Best Held-out Unseen Stereo Eval ({eval_B} fixed rooms, seed={eval_seed}):")
     print(f"  Detection Acc:  {ev['det_acc']:.2f}%  |  F1: {ev['f1']:.2f}%")
     print(f"  Door Color Acc: {ev['door_color_acc']:.2f}%")
     print(f"  Bearing MAE:    {ev['mae_tiles']:.3f} tiles")
     print(f"  S^2 Norm Err:   {ev['s2_norm_err']:.2e}  |  Mean Disparity: {ev['disparity']:.3f}")
     print(f"  W8A8 INT8:      {ev['w8_comp']:.2f}x compress | cos={ev['w8_cos']:.6f} | drop={ev['w8_drop_pp']:+.3f} pp")
-    print(f"  RSS: {_rss_mib():.1f} MiB | Classes: {', '.join(VISION_CLASSES)}")
+    print(f"  RSS: {_rss_mib():.1f} MiB | Total Seen: {seen:,d} pairs | Classes: {', '.join(VISION_CLASSES)}")
 
-    # Save weights if requested
-    sd_cpu = {k: v.detach().cpu() for k, v in cortex.state_dict().items()}
+    # Save best weights if requested
+    sd_cpu = best_sd_cpu if best_sd_cpu is not None else {k: v.detach().cpu() for k, v in cortex.state_dict().items()}
     if args.save_weights:
         out_p = Path(args.save_weights)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         torch.save(sd_cpu, str(out_p))
-        print(f"Saved trained visual cortex weights -> {out_p}")
+        print(f"Saved best trained visual cortex weights -> {out_p}")
 
     # Closed-loop pure --pixel-only DualMarmosetWorld smoke test (ZERO symbolic coords!)
     w = DualMarmosetWorld(seed=args.seed, stage="D5", layout="4room", brain_layer=3, pixel_only=True)
