@@ -185,6 +185,7 @@ class InteractiveWorld3D:
         self.word_cache_b = BitwiseXORInductionCache(window_size=256, n_symbols=8)
         self._dialogue_3d: List[Dict[str, object]] = []
         self._attention_log: List[Dict[str, object]] = []
+        self._tick_snapshots: Dict[int, Dict[str, object]] = {}
         self._custom_aliases_3d: Dict[str, Tuple[str, ...]] = {}
         self._last_action_a: str = ""
         self._last_action_b: str = ""
@@ -479,6 +480,164 @@ class InteractiveWorld3D:
         # Ensure matching tick entry exists in attention log for direct cross-reference
         self._log_attention(telem, event="say")
 
+    @staticmethod
+    def _compact_snapshot(telem: Dict[str, object]) -> Dict[str, object]:
+        top_raw = telem.get("top_classes", [])
+        top_clean: List[Dict[str, object]] = []
+        if isinstance(top_raw, list):
+            for c in top_raw[:5]:
+                if isinstance(c, dict):
+                    top_clean.append(
+                        {
+                            "name": str(c.get("name", "")),
+                            "prob": round(float(c.get("prob", 0.0)), 3),
+                            "bx": round(float(c.get("bx", 0.0)), 3),
+                            "by": round(float(c.get("by", 0.0)), 3),
+                        }
+                    )
+        return {
+            "name": str(telem.get("name", "")),
+            "action": str(telem.get("action", "")),
+            "top_classes": top_clean,
+            "z_fix": round(float(telem.get("z_fix", 0.0)), 3),
+            "ach": round(float(telem.get("ach", 0.0)), 3),
+            "ne": round(float(telem.get("ne", 0.0)), 3),
+            "serotonin": round(float(telem.get("serotonin", 0.0)), 3),
+            "hunger": round(float(telem.get("hunger", 0.0)), 3),
+            "thirst": round(float(telem.get("thirst", 0.0)), 3),
+            "bumped": bool(telem.get("bumped", False)),
+            "reward": round(float(telem.get("reward", 0.0)), 3),
+            "active_slots": int(telem.get("active_slots", 0)),
+            "cache_depth": int(telem.get("cache_depth", 0)),
+            "cache_w": round(float(telem.get("cache_w", 0.0)), 3),
+        }
+
+    def _record_tick_snapshot(self, ta: Dict[str, object], tb: Dict[str, object], tick: int | None = None) -> None:
+        tk = int(self._tick if tick is None else tick)
+        self._tick_snapshots[tk] = {
+            "tick": tk,
+            "a": self._compact_snapshot(ta),
+            "b": self._compact_snapshot(tb),
+        }
+        if len(self._tick_snapshots) > 120:
+            drop_keys = sorted(self._tick_snapshots.keys())[: len(self._tick_snapshots) - 120]
+            for dk in drop_keys:
+                self._tick_snapshots.pop(dk, None)
+
+    @staticmethod
+    def _project_world_point(
+        pt_xyz: Tuple[float, float, float],
+        cam_pos: Tuple[float, float, float],
+        cam_yaw: float,
+        cam_pitch: float,
+        width: int = 512,
+        height: int = 320,
+        tan_half_fov: float = 0.72,
+    ) -> Optional[Tuple[float, float]]:
+        dx = float(pt_xyz[0]) - float(cam_pos[0])
+        dy = float(pt_xyz[1]) - float(cam_pos[1])
+        dz = float(pt_xyz[2]) - float(cam_pos[2])
+        sy, cy = math.sin(float(cam_yaw)), math.cos(float(cam_yaw))
+        x1 = dx * cy - dz * sy
+        y1 = dy
+        z1 = dx * sy + dz * cy
+        sp, cp = math.sin(float(cam_pitch)), math.cos(float(cam_pitch))
+        x_cam = x1
+        y_cam = y1 * cp + z1 * sp
+        z_cam = -y1 * sp + z1 * cp
+        if not math.isfinite(z_cam) or z_cam <= 0.08:
+            return None
+        aspect = float(width) / max(1.0, float(height))
+        u = (x_cam / z_cam) / (float(tan_half_fov) * aspect)
+        v = -(y_cam / z_cam) / float(tan_half_fov)
+        ux, vy = 0.5 * (u + 1.0), 0.5 * (v + 1.0)
+        if not (math.isfinite(ux) and math.isfinite(vy)):
+            return None
+        return (round(ux, 4), round(vy, 4))
+
+    def _compute_gaze_overlay(self) -> List[Dict[str, object]]:
+        if self.camera_mode in ("eye_a", "eye_b") or not self.closed_loop_3d:
+            return []
+        if self.camera_mode == "visitor":
+            cam_pos, cam_yaw, cam_pitch = self.visitor.pos, self.visitor.yaw, self.visitor.pitch
+        else:
+            cam_pos, cam_yaw, cam_pitch = self.cam_pos, self.cam_yaw, self.cam_pitch
+
+        act_to_cls = {
+            "APPROACH_FOOD": "food",
+            "APPROACH_DRINK": "drink",
+            "TRACK_PARTNER": "partner",
+            "DETOUR_OBSTACLE": "door",
+        }
+        gamma_fov = float(self.world.gamma_fov)
+        tan_hf = float(self.world.tan_half_fov)
+        inv_sinh = (1.0 / math.sinh(gamma_fov)) if gamma_fov > 1e-4 else 0.0
+        out: List[Dict[str, object]] = []
+        for cid, marm, telem in (
+            ("A", self.marm_a, self.brain_3d_a.last_telemetry),
+            ("B", self.marm_b, self.brain_3d_b.last_telemetry),
+        ):
+            if not telem:
+                continue
+            eye_c, wyaw, wpitch, _ = marm.eye_pose()
+            action = str(telem.get("action", "EXPLORE_SCAN"))
+            top_raw = telem.get("top_classes", [])
+            top_list = [c for c in top_raw if isinstance(c, dict)] if isinstance(top_raw, list) else []
+            want_cls = act_to_cls.get(action, "")
+            focus = next((c for c in top_list if str(c.get("name", "")) == want_cls), None)
+            if focus is None and top_list:
+                focus = top_list[0]
+
+            if focus is not None:
+                bx = max(-1.0, min(1.0, float(focus.get("bx", 0.0))))
+                by = max(-1.0, min(1.0, float(focus.get("by", 0.0))))
+                if gamma_fov > 1e-4:
+                    uf = math.sinh(gamma_fov * bx) * inv_sinh
+                    vf = math.sinh(gamma_fov * by) * inv_sinh
+                else:
+                    uf, vf = bx, by
+                rx, ry, rz = uf * tan_hf, -vf * tan_hf, 1.0
+                rn = math.sqrt(rx * rx + ry * ry + rz * rz)
+                rx, ry, rz = rx / max(1e-8, rn), ry / max(1e-8, rn), rz / max(1e-8, rn)
+                raw_name = str(focus.get("name", ""))
+                focus_label = "fence" if raw_name == "door" else raw_name
+                focus_prob = round(float(focus.get("prob", 0.0)), 3)
+            else:
+                rx, ry, rz = 0.0, 0.0, 1.0
+                focus_label = ""
+                focus_prob = 0.0
+
+            sp, cp = math.sin(float(wpitch)), math.cos(float(wpitch))
+            x1 = rx
+            y1 = ry * cp - rz * sp
+            z1 = ry * sp + rz * cp
+            sy, cy = math.sin(float(wyaw)), math.cos(float(wyaw))
+            wx = x1 * cy + z1 * sy
+            wy = y1
+            wz = -x1 * sy + z1 * cy
+
+            z_fix = float(telem.get("z_fix", 1.2))
+            if not math.isfinite(z_fix):
+                z_fix = 1.2
+            z_dist = max(0.35, min(2.6, z_fix))
+            focus_xyz = (eye_c[0] + z_dist * wx, eye_c[1] + z_dist * wy, eye_c[2] + z_dist * wz)
+            eye_uv = self._project_world_point(eye_c, cam_pos, cam_yaw, cam_pitch)
+            target_uv = self._project_world_point(focus_xyz, cam_pos, cam_yaw, cam_pitch)
+            out.append(
+                {
+                    "id": cid,
+                    "name": marm.name,
+                    "action": action,
+                    "focus_label": focus_label,
+                    "focus_prob": focus_prob,
+                    "eye_uv": list(eye_uv) if eye_uv is not None else None,
+                    "target_uv": list(target_uv) if target_uv is not None else None,
+                    "z_fix": round(z_fix, 3),
+                    "bumped": bool(telem.get("bumped", False)),
+                }
+            )
+        return out
+
     def step(self, dt: float = 0.08, step_brain: bool = True) -> Dict[str, object]:
         self._tick += 1
         t = self._tick * dt
@@ -521,21 +680,29 @@ class InteractiveWorld3D:
             # Tick-aligned attention log (every 6 ticks, or immediately on action change / bump / reward)
             act_a = str(ta.get("action", ""))
             act_b = str(tb.get("action", ""))
+            logged_event = False
             if act_a != self._last_action_a or self._bumped_a or self._reward_a > 0.1 or (self._tick % 6 == 0):
                 ev = "eat" if self._reward_a > 0.1 else ("bump" if self._bumped_a else ("switch" if act_a != self._last_action_a else ""))
                 self._log_attention(ta, event=ev)
+                logged_event = True
             if act_b != self._last_action_b or self._bumped_b or self._reward_b > 0.1 or (self._tick % 6 == 0):
                 ev = "eat" if self._reward_b > 0.1 else ("bump" if self._bumped_b else ("switch" if act_b != self._last_action_b else ""))
                 self._log_attention(tb, event=ev)
+                logged_event = True
             self._last_action_a = act_a
             self._last_action_b = act_b
 
             # Grounded 3D Micro-English utterances synced to tick (never 2D room dialogue!)
+            emitted_utt = False
             if step_brain and not self.prelinguistic_only:
                 if self._tick % 24 == 1 or (self._reward_a > 0.1):
                     self._emit_grounded_utterance(ta, self.word_cache_a)
+                    emitted_utt = True
                 elif self._tick % 24 == 13 or (self._reward_b > 0.1):
                     self._emit_grounded_utterance(tb, self.word_cache_b)
+                    emitted_utt = True
+            if logged_event or emitted_utt:
+                self._record_tick_snapshot(ta, tb, tick=self._tick)
         else:
             # Legacy scripted sway/gaze mode (kept for backward-compat Phase 2C tests)
             self.marm_a.pos = (-0.78 + 0.14 * math.sin(t * 0.45), 0.0, 0.72 + 0.10 * math.cos(t * 0.35))
@@ -786,6 +953,8 @@ class InteractiveWorld3D:
             },
             "dialogue": list(self._dialogue_3d[-40:]) if self.closed_loop_3d else list(self.brain_world.dialogue_log[-18:]),
             "attention_log": list(self._attention_log[-50:]),
+            "gaze_overlay": self._compute_gaze_overlay(),
+            "tick_snapshots": {str(k): v for k, v in sorted(self._tick_snapshots.items())[-60:]},
             "moram_facts": int(self.moram.fact_count),
             "aliases_3d": {k: list(v) for k, v in self._custom_aliases_3d.items()},
             "milestones": list(self.brain_world.milestones[-6:]),
@@ -808,7 +977,11 @@ _PORTAL3D_HTML = """<!doctype html>
   main { display:grid; grid-template-columns:minmax(320px,1.5fr) minmax(290px,1fr); gap:12px; padding:12px; max-width:1280px; margin:0 auto; }
   @media (max-width:860px) { main { grid-template-columns:1fr; } }
   .card { background:var(--card); border:1px solid var(--bd); border-radius:10px; padding:12px; display:flex; flex-direction:column; gap:10px; }
-  #view { width:100%; border-radius:8px; border:1px solid var(--bd); background:#000; image-rendering:auto; cursor:grab; touch-action:none; }
+  .view-wrap { position:relative; width:100%; border-radius:8px; overflow:hidden; border:1px solid var(--bd); background:#000; }
+  #view { display:block; width:100%; background:#000; image-rendering:auto; cursor:grab; touch-action:none; }
+  #gaze-svg { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
+  @keyframes gazePulse { 0%,100% { opacity:0.95; } 50% { opacity:0.45; } }
+  .gaze-pulse { animation:gazePulse 1.4s ease-in-out infinite; }
   #eyes { width:100%; border-radius:6px; border:1px solid var(--bd); background:#000; image-rendering:pixelated; }
   .row { display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
   button, select, input[type=text] { background:#21262d; color:var(--tx); border:1px solid var(--bd); border-radius:6px; padding:6px 10px; font-size:13px; cursor:pointer; }
@@ -818,12 +991,38 @@ _PORTAL3D_HTML = """<!doctype html>
   .chat-log { height:250px; overflow-y:auto; background:#0d1117; border:1px solid var(--bd); border-radius:8px; padding:8px; font-size:13px; display:flex; flex-direction:column; gap:6px; }
   .brain-log { height:220px; overflow-y:auto; background:#0d1117; border:1px solid var(--bd); border-radius:8px; padding:8px; font-size:12px; display:flex; flex-direction:column; gap:5px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
   .msg { padding:5px 8px; border-radius:6px; background:#1c2128; }
+  .chat-log .msg { cursor:pointer; transition:background 0.15s, box-shadow 0.15s; }
+  .chat-log .msg:hover { background:#252c36; }
+  .chat-log .msg.pinned { background:#2a2618; box-shadow:inset 0 0 0 1px #d29922; }
   .msg.human { border-left:3px solid var(--gr); }
   .msg.visitor { border-left:3px solid var(--ac); }
   .msg.a { border-left:3px solid #d29922; }
   .msg.b { border-left:3px solid #a371f7; }
   .tk { color:var(--mut); font-size:11px; margin-right:6px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
   .mut { color:var(--mut); font-size:12px; }
+  .attn-grid { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  @media (max-width:520px) { .attn-grid { grid-template-columns:1fr; } }
+  .attn-card { background:#0d1117; border:1px solid var(--bd); border-radius:8px; padding:8px; display:flex; flex-direction:column; gap:6px; }
+  .attn-card.a { border-top:3px solid #f0b429; }
+  .attn-card.b { border-top:3px solid #b388ff; }
+  .attn-top { display:flex; align-items:center; justify-content:space-between; gap:4px; flex-wrap:wrap; }
+  .attn-name { font-size:12px; font-weight:700; }
+  .attn-act { font-size:10px; padding:2px 6px; border-radius:999px; background:#21262d; border:1px solid var(--bd); font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+  .ev-pill { font-size:10px; padding:1px 5px; border-radius:999px; font-weight:700; }
+  .ev-pill.bump { background:#5a1e1e; color:#ff9492; border:1px solid #f85149; }
+  .ev-pill.eat { background:#183a24; color:#7ee787; border:1px solid #3fb950; }
+  .chip-grid { display:grid; grid-template-columns:repeat(3,1fr); gap:4px; }
+  .chip { display:flex; flex-direction:column; align-items:center; justify-content:center; border-radius:6px; padding:4px 3px; font-size:10px; border:1px solid #30363d; background:#161b22; color:#c9d1d9; transition:opacity 0.12s, box-shadow 0.12s, border-color 0.12s, background 0.12s; min-height:36px; }
+  .chip .c-lbl { font-weight:600; line-height:1.1; }
+  .chip .c-val { font-size:9px; color:#8b949e; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; line-height:1.15; }
+  .chip.lit { color:#f0f6fc; }
+  .chip.lit .c-val { color:#e6edf3; }
+  .radar-wrap { display:flex; align-items:center; justify-content:center; background:#090d12; border:1px solid #21262d; border-radius:6px; padding:2px 0; }
+  .bars { display:flex; flex-direction:column; gap:3px; }
+  .bar-row { display:grid; grid-template-columns:30px 1fr 28px; align-items:center; gap:5px; font-size:10px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; color:var(--mut); }
+  .bar-track { height:5px; background:#21262d; border-radius:999px; overflow:hidden; }
+  .bar-fill { height:100%; border-radius:999px; transition:width 0.12s linear; }
+  .pin-pill { font-size:11px; padding:2px 8px; border-radius:999px; background:#3b2f0b; color:#f0b429; border:1px solid #d29922; cursor:pointer; }
   .dpad { display:grid; grid-template-columns:repeat(3,44px); gap:4px; }
 </style>
 </head>
@@ -845,10 +1044,14 @@ _PORTAL3D_HTML = """<!doctype html>
       <button onclick="setMode('eye_b')" id="m-eye_b">Marmoset-B Eyes</button>
       <button onclick="doControl('toggle')" id="btn-pause">Pause</button>
       <button onclick="doControl('toggle_prelinguistic')" id="btn-pre">Mode: Language</button>
+      <button onclick="toggleGaze()" id="btn-gaze" class="active">Gaze: ON</button>
       <button onclick="doControl('save')">Save</button>
       <button onclick="doControl('reset')">Reset Room</button>
     </div>
-    <img id="view" alt="3D World View" src="/api/3d/frame" />
+    <div class="view-wrap">
+      <img id="view" alt="3D World View" src="/api/3d/frame" />
+      <svg id="gaze-svg" viewBox="0 0 512 320" preserveAspectRatio="none"></svg>
+    </div>
     <div>
       <div class="mut" style="margin-bottom:4px;">Live Stereo Retina Strip: A-L | A-R &nbsp;&nbsp; B-L | B-R</div>
       <img id="eyes" alt="Marmoset Stereo Eyes" src="/api/3d/eyes" />
@@ -898,10 +1101,15 @@ _PORTAL3D_HTML = """<!doctype html>
     <div class="mut" id="pose-info"></div>
     <div style="border-top:1px solid var(--bd); padding-top:8px; display:flex; flex-direction:column; gap:6px;">
       <div class="row" style="justify-content:space-between;">
-        <span style="font-size:12px; color:var(--ac);" id="brain-hdr">Closed-Loop 3D Brains · Attention Log</span>
-        <button id="btn-brain-scroll" style="font-size:11px; padding:3px 8px;" onclick="toggleBrainScroll()">Auto-scroll: ON</button>
+        <span style="font-size:12px; color:var(--ac);" id="brain-hdr">3D Visual Attention</span>
+        <div class="row" style="gap:4px;">
+          <button id="btn-unpin" class="pin-pill" style="display:none;" onclick="pinTick(null)"></button>
+          <button id="btn-brain-view" style="font-size:11px; padding:3px 8px;" onclick="toggleBrainView()">View: Visual</button>
+          <button id="btn-brain-scroll" style="font-size:11px; padding:3px 8px; display:none;" onclick="toggleBrainScroll()">Auto-scroll: ON</button>
+        </div>
       </div>
-      <div class="brain-log" id="brain-log"></div>
+      <div id="attention-board" class="attn-grid"></div>
+      <div class="brain-log" id="brain-log" style="display:none;"></div>
     </div>
   </section>
 </main>
@@ -962,48 +1170,242 @@ view.addEventListener("pointermove", (e) => {
   mv(0, 0, 0, dx * 0.008, -dy * 0.006);
 });
 let brainAutoScroll = true;
+let brainViewMode = "visual";
+let gazeEnabled = true;
+let pinnedTick = null;
+let lastState = null;
+
 function toggleBrainScroll() {
   brainAutoScroll = !brainAutoScroll;
   document.getElementById("btn-brain-scroll").textContent = "Auto-scroll: " + (brainAutoScroll ? "ON" : "OFF");
 }
+function toggleBrainView() {
+  brainViewMode = (brainViewMode === "visual") ? "log" : "visual";
+  document.getElementById("btn-brain-view").textContent = "View: " + (brainViewMode === "visual" ? "Visual" : "Log");
+  document.getElementById("attention-board").style.display = (brainViewMode === "visual") ? "grid" : "none";
+  document.getElementById("brain-log").style.display = (brainViewMode === "log") ? "flex" : "none";
+  document.getElementById("btn-brain-scroll").style.display = (brainViewMode === "log") ? "inline-block" : "none";
+}
+function toggleGaze() {
+  gazeEnabled = !gazeEnabled;
+  const btn = document.getElementById("btn-gaze");
+  btn.textContent = "Gaze: " + (gazeEnabled ? "ON" : "OFF");
+  btn.classList.toggle("active", gazeEnabled);
+  if (!gazeEnabled) document.getElementById("gaze-svg").innerHTML = "";
+}
+function pinTick(tk) {
+  if (tk === null || tk === pinnedTick) {
+    pinnedTick = null;
+  } else {
+    pinnedTick = Number(tk);
+  }
+  if (lastState) renderPortalUI(lastState);
+}
 function esc(x) { return String(x || "").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
+
+const OBJ_META = [
+  { key: "food", label: "Food", color: "#f85149" },
+  { key: "drink", label: "Drink", color: "#58a6ff" },
+  { key: "door", label: "Fence", color: "#c99768" },
+  { key: "switch", label: "Switch", color: "#e3b341" },
+  { key: "partner", label: "Partner", color: "#e6edf3" }
+];
+const ACT_FOCUS = {
+  APPROACH_FOOD: "food",
+  APPROACH_DRINK: "drink",
+  DETOUR_OBSTACLE: "door",
+  TRACK_PARTNER: "partner"
+};
+
+function renderGazeOverlay(s) {
+  const svg = document.getElementById("gaze-svg");
+  if (!gazeEnabled || s.camera_mode === "eye_a" || s.camera_mode === "eye_b" || !s.gaze_overlay || !s.gaze_overlay.length) {
+    svg.innerHTML = "";
+    return;
+  }
+  const parts = [];
+  for (const g of s.gaze_overlay) {
+    if (!g.target_uv) continue;
+    const col = g.id === "A" ? "#f0b429" : "#b388ff";
+    const tx = Math.max(12, Math.min(500, g.target_uv[0] * 512));
+    const ty = Math.max(14, Math.min(306, g.target_uv[1] * 320));
+    if (g.eye_uv) {
+      const ex = g.eye_uv[0] * 512;
+      const ey = g.eye_uv[1] * 320;
+      parts.push(`<line x1="${ex.toFixed(1)}" y1="${ey.toFixed(1)}" x2="${tx.toFixed(1)}" y2="${ty.toFixed(1)}" stroke="${col}" stroke-width="2" stroke-dasharray="5,4" stroke-opacity="0.85" />`);
+      parts.push(`<circle cx="${ex.toFixed(1)}" cy="${ey.toFixed(1)}" r="3.5" fill="${col}" />`);
+    }
+    const rMain = g.focus_label ? 12 : 8;
+    parts.push(`<circle class="gaze-pulse" cx="${tx.toFixed(1)}" cy="${ty.toFixed(1)}" r="${rMain}" fill="none" stroke="${col}" stroke-width="2" />`);
+    parts.push(`<circle cx="${tx.toFixed(1)}" cy="${ty.toFixed(1)}" r="3" fill="${col}" />`);
+    const txt = g.focus_label ? `${g.id} · ${g.focus_label} ${Math.round(g.focus_prob * 100)}%` : `${g.id} · scan`;
+    const pw = Math.max(54, txt.length * 6.4 + 10);
+    const lx = Math.max(6, Math.min(506 - pw, tx - pw / 2));
+    const ly = ty > 28 ? ty - 30 : ty + 16;
+    parts.push(`<rect x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" width="${pw.toFixed(1)}" height="16" rx="8" fill="#0d1117" fill-opacity="0.82" stroke="${col}" stroke-width="1" />`);
+    parts.push(`<text x="${(lx + pw / 2).toFixed(1)}" y="${(ly + 11.5).toFixed(1)}" text-anchor="middle" fill="#f0f6fc" font-size="10" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">${esc(txt)}</text>`);
+  }
+  svg.innerHTML = parts.join("");
+}
+
+function buildRadarSvg(b, focusKey, accentCol) {
+  const z = (b && isFinite(Number(b.z_fix))) ? Number(b.z_fix) : 1.2;
+  const cx = 70, cy = 66, rMax = 56;
+  const parts = [
+    `<path d="M ${cx} ${cy} L ${cx - rMax} ${cy - 4} A ${rMax} ${rMax} 0 0 1 ${cx + rMax} ${cy - 4} Z" fill="#111924" stroke="#30363d" stroke-width="1" />`,
+    `<path d="M ${cx - 28} ${cy - 2} A 28 28 0 0 1 ${cx + 28} ${cy - 2}" fill="none" stroke="#21262d" stroke-width="1" stroke-dasharray="2,2" />`,
+    `<path d="M ${cx - 46} ${cy - 3} A 46 46 0 0 1 ${cx + 46} ${cy - 3}" fill="none" stroke="#21262d" stroke-width="1" stroke-dasharray="2,2" />`,
+    `<circle cx="${cx}" cy="${cy - 1}" r="2.5" fill="${accentCol}" />`
+  ];
+  const detMap = {};
+  for (const c of (b && b.top_classes) || []) detMap[String(c.name)] = c;
+  for (const m of OBJ_META) {
+    const d = detMap[m.key];
+    if (!d) continue;
+    const bx = Math.max(-1, Math.min(1, Number(d.bx || 0)));
+    const p = Math.max(0, Math.min(1, Number(d.prob || 0)));
+    const ang = bx * 1.15;
+    const dist = Math.max(12, Math.min(rMax - 6, (z / 2.6) * (rMax - 8)));
+    const px = cx + Math.sin(ang) * dist;
+    const py = cy - Math.cos(ang) * dist;
+    const isF = (m.key === focusKey);
+    const rr = isF ? 4.8 : (2.6 + 1.8 * p);
+    if (isF) parts.push(`<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="${(rr + 3).toFixed(1)}" fill="none" stroke="${accentCol}" stroke-width="1.3" />`);
+    parts.push(`<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="${rr.toFixed(1)}" fill="${m.color}" fill-opacity="${(0.45 + 0.55 * p).toFixed(2)}" />`);
+  }
+  parts.push(`<text x="135" y="12" text-anchor="end" fill="#8b949e" font-size="9" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">Z ${z.toFixed(2)}m</text>`);
+  return `<svg width="140" height="72" viewBox="0 0 140 72">${parts.join("")}</svg>`;
+}
+
+function buildBar(label, val, color) {
+  const v = Math.max(0, Math.min(1, Number(val || 0)));
+  return `<div class="bar-row"><span>${label}</span><div class="bar-track"><div class="bar-fill" style="width:${(v * 100).toFixed(0)}%;background:${color};"></div></div><span>${v.toFixed(2)}</span></div>`;
+}
+
+function buildAttnCard(side, b) {
+  const isA = side === "A";
+  const accent = isA ? "#f0b429" : "#b388ff";
+  const name = (b && b.name) ? b.name : (isA ? "Marmoset-A" : "Marmoset-B");
+  const action = (b && b.action) ? String(b.action) : "WARMUP";
+  const shortAct = action.replace("APPROACH_", "GO ").replace("DETOUR_OBSTACLE", "DETOUR").replace("TRACK_PARTNER", "PARTNER").replace("EXPLORE_SCAN", "SCAN");
+  const detMap = {};
+  for (const c of (b && b.top_classes) || []) detMap[String(c.name)] = c;
+  let focusKey = ACT_FOCUS[action] || "";
+  if (!focusKey && b && b.top_classes && b.top_classes.length) focusKey = String(b.top_classes[0].name || "");
+  const pills = [];
+  if (b && b.bumped) pills.push(`<span class="ev-pill bump">BUMP</span>`);
+  if (b && Number(b.reward || 0) > 0.1) pills.push(`<span class="ev-pill eat">EAT</span>`);
+
+  const chips = OBJ_META.map(m => {
+    const d = detMap[m.key];
+    const p = d ? Math.max(0, Math.min(1, Number(d.prob || 0))) : 0;
+    const lit = d && p >= 0.4;
+    const isF = lit && m.key === focusKey;
+    const bx = d ? Number(d.bx || 0) : 0;
+    const arrow = lit ? (bx < -0.22 ? "◀" : (bx > 0.22 ? "▶" : "●")) : "·";
+    const op = lit ? (0.55 + 0.45 * p).toFixed(2) : "0.28";
+    const bd = isF ? accent : (lit ? m.color : "#30363d");
+    const glow = isF ? `0 0 8px ${accent}88` : (lit ? `0 0 6px ${m.color}55` : "none");
+    const bg = lit ? `${m.color}26` : "#161b22";
+    const pct = lit ? `${Math.round(p * 100)}% ${arrow}` : "—";
+    return `<div class="chip${lit ? " lit" : ""}" style="opacity:${op};border-color:${bd};box-shadow:${glow};background:${bg};"><span class="c-lbl">${m.label}</span><span class="c-val">${pct}</span></div>`;
+  }).join("");
+
+  return `<div class="attn-card ${isA ? "a" : "b"}">` +
+    `<div class="attn-top"><span class="attn-name" style="color:${accent};">${esc(name)}</span><span class="attn-act">${esc(shortAct)}</span>${pills.join("")}</div>` +
+    `<div class="chip-grid">${chips}</div>` +
+    `<div class="radar-wrap">${buildRadarSvg(b, focusKey, accent)}</div>` +
+    `<div class="bars">` +
+      buildBar("ACh", b && b.ach, "#58a6ff") +
+      buildBar("NE", b && b.ne, "#f0883e") +
+      buildBar("5HT", b && b.serotonin, "#a371f7") +
+      buildBar("Hng", b && b.hunger, "#f85149") +
+      buildBar("Thr", b && b.thirst, "#39c5cf") +
+    `</div>` +
+  `</div>`;
+}
+
+function resolveSnapshot(s, tk) {
+  const snaps = s.tick_snapshots || {};
+  if (snaps[String(tk)]) return snaps[String(tk)];
+  const keys = Object.keys(snaps).map(Number).filter(n => !isNaN(n)).sort((a, b) => a - b);
+  let best = null;
+  for (const k of keys) {
+    if (k <= tk) best = snaps[String(k)];
+  }
+  return best || (keys.length ? snaps[String(keys[keys.length - 1])] : null);
+}
+
+function renderPortalUI(s) {
+  lastState = s;
+  document.getElementById("stat-mode").textContent = "mode: " + s.camera_mode;
+  document.getElementById("stat-tick").textContent = "tick: " + s.tick + " · step: " + s.step;
+  document.getElementById("stat-warp").textContent = "warp: " + (s.warp_enabled ? "CUDA" : "CPU");
+  renderGazeOverlay(s);
+
+  const log = document.getElementById("chat-log");
+  const chatNearBottom = (log.scrollHeight - log.scrollTop - log.clientHeight) < 40;
+  log.innerHTML = (s.dialogue || []).map(d => {
+    const sp = String(d.speaker || "");
+    const cls = sp === "Human" ? "human" : (sp.endsWith("A") ? "a" : "b");
+    const hasTk = d.tick !== undefined && d.tick !== null;
+    const tkVal = hasTk ? Number(d.tick) : null;
+    const isPin = hasTk && pinnedTick !== null && tkVal === pinnedTick;
+    const tk = hasTk ? `<span class="tk">[${d.tick}]</span>` : "";
+    const clickAttr = hasTk ? `data-tick="${tkVal}" onclick="pinTick(${tkVal})"` : "";
+    return `<div class="msg ${cls}${isPin ? " pinned" : ""}" ${clickAttr}>${tk}<b>${esc(sp)}</b>: ${esc(d.text)}</div>`;
+  }).join("");
+  if (chatNearBottom && pinnedTick === null) log.scrollTop = log.scrollHeight;
+
+  document.getElementById("pose-info").textContent =
+    `A ${JSON.stringify(s.marm_a.pos)} | B ${JSON.stringify(s.marm_b.pos)} | Visitor present=${s.visitor.present} ${JSON.stringify(s.visitor.pos)}`;
+  document.getElementById("btn-pre").textContent = s.prelinguistic_only ? "Mode: Pre-Ling (P0-P5)" : "Mode: Language";
+
+  const unpinBtn = document.getElementById("btn-unpin");
+  let snapA = s.brain_3d_a;
+  let snapB = s.brain_3d_b;
+  if (pinnedTick !== null) {
+    const sn = resolveSnapshot(s, pinnedTick);
+    if (sn) {
+      snapA = sn.a;
+      snapB = sn.b;
+      unpinBtn.textContent = `Pinned @ tick ${sn.tick} · Live`;
+    } else {
+      unpinBtn.textContent = `Tick ${pinnedTick} (no snap) · Live`;
+    }
+    unpinBtn.style.display = "inline-block";
+  } else {
+    unpinBtn.style.display = "none";
+  }
+
+  document.getElementById("brain-hdr").textContent =
+    `3D Visual Attention (vision: ${s.vision3d_trained ? "trained" : "init"} · motor: ${s.motor3d_trained ? "trained" : "reflex"} · MoRAM: ${s.moram_facts || 0})`;
+  document.getElementById("attention-board").innerHTML =
+    buildAttnCard("A", snapA) + buildAttnCard("B", snapB);
+
+  const blog = document.getElementById("brain-log");
+  const prevScroll = blog.scrollTop;
+  blog.innerHTML = (s.attention_log || []).map(e => {
+    const sp = String(e.speaker || "");
+    const cls = sp === "Visitor" ? "visitor" : (sp.endsWith("A") ? "a" : "b");
+    const tk = (e.tick !== undefined) ? `<span class="tk">[${e.tick}]</span>` : "";
+    if (sp === "Visitor") {
+      return `<div class="msg ${cls}">${tk}<b>Visitor</b> [${esc(e.action)}] ${esc(e.event || e.seen)}</div>`;
+    }
+    const ev = e.event ? ` · <i>${esc(e.event)}</i>` : "";
+    return `<div class="msg ${cls}">${tk}<b>${esc(sp)}</b> [${esc(e.action)}] seen: ${esc(e.seen)}<br/>` +
+      `<span class="mut">Z=${e.z_fix}m · ACh=${e.ach} NE=${e.ne} 5-HT=${e.serotonin} · slots=${e.slots} · XOR d=${e.cache_depth} w=${e.cache_w}${ev}</span></div>`;
+  }).join("");
+  blog.scrollTop = brainAutoScroll ? blog.scrollHeight : prevScroll;
+}
+
 async function refresh() {
   const ts = Date.now();
   view.src = "/api/3d/frame?t=" + ts;
   document.getElementById("eyes").src = "/api/3d/eyes?t=" + ts;
   try {
     const s = await (await fetch("/api/3d/state")).json();
-    document.getElementById("stat-mode").textContent = "mode: " + s.camera_mode;
-    document.getElementById("stat-tick").textContent = "tick: " + s.tick + " · step: " + s.step;
-    document.getElementById("stat-warp").textContent = "warp: " + (s.warp_enabled ? "CUDA" : "CPU");
-    const log = document.getElementById("chat-log");
-    const chatNearBottom = (log.scrollHeight - log.scrollTop - log.clientHeight) < 40;
-    log.innerHTML = (s.dialogue || []).map(d => {
-      const sp = String(d.speaker || "");
-      const cls = sp === "Human" ? "human" : (sp.endsWith("A") ? "a" : "b");
-      const tk = (d.tick !== undefined) ? `<span class="tk">[${d.tick}]</span>` : "";
-      return `<div class="msg ${cls}">${tk}<b>${esc(sp)}</b>: ${esc(d.text)}</div>`;
-    }).join("");
-    if (chatNearBottom) log.scrollTop = log.scrollHeight;
-    document.getElementById("pose-info").textContent =
-      `A ${JSON.stringify(s.marm_a.pos)} | B ${JSON.stringify(s.marm_b.pos)} | Visitor present=${s.visitor.present} ${JSON.stringify(s.visitor.pos)}`;
-    document.getElementById("btn-pre").textContent = s.prelinguistic_only ? "Mode: Pre-Ling (P0-P5)" : "Mode: Language";
-    document.getElementById("brain-hdr").textContent =
-      `3D Brain Attention Log (vision: ${s.vision3d_trained ? "trained" : "init"} · motor: ${s.motor3d_trained ? "trained" : "reflex"} · MoRAM: ${s.moram_facts || 0})`;
-    const blog = document.getElementById("brain-log");
-    const prevScroll = blog.scrollTop;
-    blog.innerHTML = (s.attention_log || []).map(e => {
-      const sp = String(e.speaker || "");
-      const cls = sp === "Visitor" ? "visitor" : (sp.endsWith("A") ? "a" : "b");
-      const tk = (e.tick !== undefined) ? `<span class="tk">[${e.tick}]</span>` : "";
-      if (sp === "Visitor") {
-        return `<div class="msg ${cls}">${tk}<b>Visitor</b> [${esc(e.action)}] ${esc(e.event || e.seen)}</div>`;
-      }
-      const ev = e.event ? ` · <i>${esc(e.event)}</i>` : "";
-      return `<div class="msg ${cls}">${tk}<b>${esc(sp)}</b> [${esc(e.action)}] seen: ${esc(e.seen)}<br/>` +
-        `<span class="mut">Z=${e.z_fix}m · ACh=${e.ach} NE=${e.ne} 5-HT=${e.serotonin} · slots=${e.slots} · XOR d=${e.cache_depth} w=${e.cache_w}${ev}</span></div>`;
-    }).join("");
-    blog.scrollTop = brainAutoScroll ? blog.scrollHeight : prevScroll;
+    renderPortalUI(s);
   } catch (_) {}
 }
 setInterval(refresh, 110);

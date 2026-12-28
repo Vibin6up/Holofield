@@ -269,6 +269,51 @@ class TestPhase3ALanguageMoRAMOutgrow(unittest.TestCase):
         self.assertIn("overflow-y:auto", _PORTAL3D_HTML)
         self.assertIn("Auto-scroll: ON", _PORTAL3D_HTML)
 
+    def test_p3a_08_portal3d_static_attention_board_and_gaze_overlay(self) -> None:
+        portal = InteractiveWorld3D(seed=2026, device="cpu", closed_loop_3d=True)
+        for _ in range(30):
+            portal.step(dt=0.08, step_brain=True)
+
+        st = portal.state_dict()
+        self.assertIn("gaze_overlay", st)
+        self.assertIn("tick_snapshots", st)
+        gaze = st["gaze_overlay"]
+        self.assertIsInstance(gaze, list)
+        self.assertEqual(len(gaze), 2)
+        for g in gaze:
+            self.assertIn(g["id"], ("A", "B"))
+            for uv_key in ("eye_uv", "target_uv"):
+                uv = g[uv_key]
+                if uv is not None:
+                    self.assertEqual(len(uv), 2)
+                    self.assertTrue(np.isfinite(uv[0]) and np.isfinite(uv[1]))
+
+        # Tick snapshots cover dialogue ticks for click-to-inspect cross-reference
+        snaps = st["tick_snapshots"]
+        self.assertGreater(len(snaps), 0)
+        for d in st["dialogue"]:
+            if d.get("speaker") != "Human" and "tick" in d:
+                tk_key = str(d["tick"])
+                self.assertIn(tk_key, snaps, f"Missing snapshot for dialogue tick {tk_key}")
+                self.assertIn("a", snaps[tk_key])
+                self.assertIn("b", snaps[tk_key])
+
+        # Eye POV hides spectator gaze overlay cleanly
+        portal.set_camera_mode("eye_a")
+        self.assertEqual(portal.state_dict()["gaze_overlay"], [])
+
+        # HTML contains visual attention board, gaze overlay SVG, toggles, click-to-pin, and legacy log toggle
+        for marker in (
+            'id="attention-board"',
+            'id="gaze-svg"',
+            'id="btn-gaze"',
+            'id="btn-brain-view"',
+            "pinTick",
+            'id="brain-log"',
+            'id="btn-brain-scroll"',
+        ):
+            self.assertIn(marker, _PORTAL3D_HTML)
+
 
 if __name__ == "__main__":
     unittest.main()
