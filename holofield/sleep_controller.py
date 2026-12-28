@@ -17,9 +17,10 @@ from __future__ import annotations
 
 import math
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Tuple
+from typing import Callable, Deque, Dict, List, Tuple
 
 import numpy as np
 import torch
@@ -142,6 +143,61 @@ class SleepReceipt:
     extra: Dict[str, object] = field(default_factory=dict)
 
 
+class PythagoreanDriftTracker:
+    """Multi-cycle Pythagorean drift coherence guard against slow aligned poisoning.
+
+    Tracks a bounded window of detached FP32 CPU weight deltas ΔW_1..ΔW_T across
+    NREM/REM sleep consolidations and computes:
+        κ_T = ||Σ ΔW_t||_F / sqrt(Σ ||ΔW_t||_F^2 + ε)
+    Orthogonal updates yield κ_T ≈ 1.0 (allowed), while persistent collinear
+    poisoning drives κ_T ≈ sqrt(T) > max_kappa (rejected with 0.0-drift rollback).
+    """
+
+    def __init__(
+        self,
+        max_window: int = 24,
+        max_kappa: float = 2.2,
+        min_samples: int = 4,
+        eps: float = 1e-9,
+    ) -> None:
+        self.max_window = int(max(2, max_window))
+        self.max_kappa = float(max_kappa)
+        self.min_samples = int(max(2, min_samples))
+        self.eps = float(eps)
+        self._deltas: Deque[Tensor] = deque(maxlen=self.max_window)
+        self.last_kappa: float = 0.0
+        self.accepted_count: int = 0
+        self.rejected_count: int = 0
+
+    def preview_kappa(self, candidate_delta: Tensor) -> Tuple[bool, float]:
+        """Return (allowed, kappa_t) without mutating internal window history."""
+        d = candidate_delta.detach().reshape(-1).to(dtype=torch.float32, device="cpu")
+        if float(d.norm().item()) <= self.eps:
+            return True, self.last_kappa
+        matching = [x for x in self._deltas if x.numel() == d.numel()]
+        items = matching[-(self.max_window - 1) :] + [d]
+        sum_norm = float(torch.stack(items, dim=0).sum(dim=0).norm().item())
+        sum_sq = sum(float((x * x).sum().item()) for x in items)
+        kappa = sum_norm / math.sqrt(sum_sq + self.eps)
+        if len(items) < self.min_samples or sum_sq <= 1e-12:
+            return True, kappa
+        return (kappa <= self.max_kappa), kappa
+
+    def commit_delta(self, candidate_delta: Tensor) -> float:
+        """Record an accepted detached FP32 CPU delta and return updated kappa_t."""
+        d = candidate_delta.detach().reshape(-1).to(dtype=torch.float32, device="cpu").clone()
+        _, kappa = self.preview_kappa(d)
+        if float(d.norm().item()) > self.eps:
+            self._deltas.append(d)
+        self.last_kappa = float(kappa)
+        self.accepted_count += 1
+        return self.last_kappa
+
+    def record_rejection(self, kappa: float) -> None:
+        self.last_kappa = float(kappa)
+        self.rejected_count += 1
+
+
 class HomeostaticSleepController:
     """State-driven Wake / NREM-SHY / Resonator-REM controller with 0o600 SHA-256 receipts."""
 
@@ -152,6 +208,8 @@ class HomeostaticSleepController:
         surprise_thresh: float = 0.20,
         receipt_dir: str | Path | None = None,
         n_ganglia: int = 12,
+        max_drift_window: int = 24,
+        max_drift_kappa: float = 2.2,
     ) -> None:
         self.holon = holon
         self.p_thresh = p_thresh
@@ -159,6 +217,7 @@ class HomeostaticSleepController:
         self.anchor_gate = AnchorEvidenceGate()
         self.mutation_tester = OracleMutationTester()
         self.astro = AstrocytePurinergicState(n_ganglia=n_ganglia)
+        self.drift_tracker = PythagoreanDriftTracker(max_window=max_drift_window, max_kappa=max_drift_kappa)
         self.receipt_dir = Path(receipt_dir) if receipt_dir is not None else None
         self.inbox: List[BufferedEpisode] = []
         self.cycle_id: int = 0
@@ -206,6 +265,8 @@ class HomeostaticSleepController:
                 continue
             by_tap.setdefault(ep.tap_name, []).append(ep)
 
+        snap = self.holon.snapshot()
+        w0_before = self.holon.channels[0].weight.detach().clone()
         total_spawns = 0
         comp_ratios: List[float] = []
         for t_name, eps in by_tap.items():
@@ -215,6 +276,48 @@ class HomeostaticSleepController:
             comp_ratios.append(float(res["compaction_ratio"]))
             total_spawns += int(res["spawns"])
 
+        delta_w0 = self.holon.channels[0].weight.detach() - w0_before
+        ok_drift, kappa_t = self.drift_tracker.preview_kappa(delta_w0)
+        if not ok_drift:
+            self.holon.restore(snap)
+            if tap_name is None:
+                self.inbox.clear()
+            else:
+                self.inbox = [e for e in self.inbox if e.tap_name != tap_name]
+            self.drift_tracker.record_rejection(kappa_t)
+            self.mode = "WAKE"
+            extra = {"kappa_t": round(kappa_t, 4)}
+            payload = {
+                "cycle_id": self.cycle_id,
+                "mode": "NREM",
+                "timestamp": time.time(),
+                "accepted": False,
+                "reason": "PYTHAGOREAN_DRIFT_POISON",
+                "compaction_ratio": 0.0,
+                "spawns": 0,
+                "adenosine_before": a_before,
+                "adenosine_after": self.astro.mean_adenosine,
+                "extra": extra,
+            }
+            digest = ""
+            if self.receipt_dir is not None:
+                digest = write_secure_json(self.receipt_dir / f"sleep_cycle_{self.cycle_id:04d}.json", payload)
+            rec = SleepReceipt(
+                cycle_id=self.cycle_id,
+                mode="NREM",
+                accepted=False,
+                reason="PYTHAGOREAN_DRIFT_POISON",
+                compaction_ratio=0.0,
+                spawns=0,
+                adenosine_before=a_before,
+                adenosine_after=self.astro.mean_adenosine,
+                sha256=digest,
+                extra=extra,
+            )
+            self.receipts.append(rec)
+            return rec
+
+        kappa_t = self.drift_tracker.commit_delta(delta_w0)
         mean_comp = float(sum(comp_ratios) / len(comp_ratios)) if comp_ratios else 0.0
         if tap_name is None:
             self.inbox.clear()
@@ -223,6 +326,7 @@ class HomeostaticSleepController:
         a_after = self.astro.clear_nrem(dt_nrem=2.0, rho_compacted=mean_comp)
         self.mode = "WAKE"
 
+        extra = {"kappa_t": round(kappa_t, 4)}
         payload = {
             "cycle_id": self.cycle_id,
             "mode": "NREM",
@@ -233,6 +337,7 @@ class HomeostaticSleepController:
             "spawns": total_spawns,
             "adenosine_before": a_before,
             "adenosine_after": a_after,
+            "extra": extra,
         }
         digest = ""
         if self.receipt_dir is not None:
@@ -247,6 +352,7 @@ class HomeostaticSleepController:
             adenosine_before=a_before,
             adenosine_after=a_after,
             sha256=digest,
+            extra=extra,
         )
         self.receipts.append(rec)
         return rec
@@ -347,8 +453,20 @@ class HomeostaticSleepController:
         if max_anchor_drift > 1e-12:
             return _reject("NON_REGRESSION_DRIFT", {"max_anchor_drift": max_anchor_drift})
 
+        delta_w0 = self.holon.channels[0].weight.detach() - w_before.detach()
+        ok_drift, kappa_t = self.drift_tracker.preview_kappa(delta_w0)
+        if not ok_drift:
+            self.drift_tracker.record_rejection(kappa_t)
+            return _reject("PYTHAGOREAN_DRIFT_POISON", {"kappa_t": round(kappa_t, 4)})
+        kappa_t = self.drift_tracker.commit_delta(delta_w0)
+
         a_after = self.astro.clear_nrem(dt_nrem=1.0, rho_compacted=0.2)
         self.mode = "WAKE"
+        extra = {
+            "max_anchor_drift": max_anchor_drift,
+            "killed": m_rep.killed,
+            "kappa_t": round(kappa_t, 4),
+        }
         payload = {
             "cycle_id": self.cycle_id,
             "mode": "REM",
@@ -359,7 +477,7 @@ class HomeostaticSleepController:
             "spawns": 0,
             "adenosine_before": a_before,
             "adenosine_after": a_after,
-            "extra": {"max_anchor_drift": max_anchor_drift, "killed": m_rep.killed},
+            "extra": extra,
         }
         digest = ""
         if self.receipt_dir is not None:
@@ -374,7 +492,7 @@ class HomeostaticSleepController:
             adenosine_before=a_before,
             adenosine_after=a_after,
             sha256=digest,
-            extra={"max_anchor_drift": max_anchor_drift, "killed": m_rep.killed},
+            extra=extra,
         )
         self.receipts.append(rec)
         return rec
@@ -384,5 +502,6 @@ __all__ = [
     "AstrocytePurinergicState",
     "BufferedEpisode",
     "SleepReceipt",
+    "PythagoreanDriftTracker",
     "HomeostaticSleepController",
 ]

@@ -39,7 +39,11 @@ from torch import Tensor
 
 from holofield.evidence_ledger import EvidenceLedger
 from holofield.grounded_language import SourceReliabilityTracker
-from holofield.verify import MDLBitBudgetGate
+from holofield.verify import (
+    MDLBitBudgetGate,
+    ParietalReachabilityVerifier,
+    SheafEpistemicArbitrator,
+)
 
 if TYPE_CHECKING:
     from holofield.developmental_agent import AutonomousMarmosetAgent
@@ -121,6 +125,8 @@ class OfflineMockQwenAdvisor:
             if safe:
                 return f"TEACH: {uw} := {' '.join(safe)}"
         if bool(state_summary.get("gates_locked", False)):
+            if state_summary.get("can_reach_switch") is False and "open" in known_vocab:
+                return "HINT: need open"
             return "HINT: go press" if "press" in known_vocab else "HINT: go door"
         if float(state_summary.get("hunger", 0.0)) >= 0.65 and "food" in known_vocab:
             return "HINT: need food"
@@ -226,6 +232,8 @@ class QwenHolofieldBridge:
     def __init__(self, config: Optional[LLMBridgeConfig] = None) -> None:
         self.cfg = config or LLMBridgeConfig()
         self.mdl_gate = MDLBitBudgetGate(lambda_b=self.cfg.lambda_b)
+        self.sheaf_arbitrator = SheafEpistemicArbitrator()
+        self.parietal_verifier = ParietalReachabilityVerifier()
         self.reliability = SourceReliabilityTracker(alpha=3.0, beta=1.0)
         self.mock_advisor = OfflineMockQwenAdvisor(d_llm=self.cfg.d_llm)
         self.http_advisor = OpenAICompatibleAdvisor(self.cfg) if self.cfg.base_url else None
@@ -233,6 +241,8 @@ class QwenHolofieldBridge:
         self.total_queries: int = 0
         self.accepted_proposals: int = 0
         self.rejected_hallucinations: int = 0
+        self.rejected_sheaf_outliers: int = 0
+        self.rejected_unreachable: int = 0
         self.rejected_oov: int = 0
         self.certified_commits: int = 0
         self.last_call_step: int = -10_000
@@ -325,6 +335,7 @@ class QwenHolofieldBridge:
 
         known_vocab: Set[str] = set(agent.vocab)
         door_locked = any(o.locked for o in world.objects if o.kind == "door")
+        sw_check = self.parietal_verifier.verify_hint_tokens(agent, world, ("go", "press"))
         state_summary: Dict[str, object] = {
             "stage": world.stage,
             "layout": world.layout,
@@ -332,6 +343,7 @@ class QwenHolofieldBridge:
             "thirst": round(agent.brain.drives.thirst, 2),
             "door_locked": door_locked,
             "gates_locked": bool(world.gates_locked),
+            "can_reach_switch": bool(sw_check["ok"]) if bool(world.gates_locked) else True,
             "rule_believed": agent.belief.believed_lever_rule,
         }
 
@@ -361,6 +373,17 @@ class QwenHolofieldBridge:
             return {"called": True, "verdict": self.last_verdict, "raw": raw_reply, "mdl": mdl_info}
 
         toks: List[str] = parsed["tokens"]  # type: ignore[assignment]
+        # 5-node Cellular Sheaf evaluation (pinpoints outlier source + cools temp under tension)
+        sheaf_rep = self.sheaf_arbitrator.evaluate_agent_claim(
+            agent,
+            "LLM_PROPOSAL",
+            toks,
+            candidate_reliability=self.reliability.reliability,
+        )
+        agent.brain.last_sheaf_energy = float(sheaf_rep["energy"])
+        agent.brain.last_sheaf_outlier = str(sheaf_rep["outlier"])
+        agent.brain.last_sheaf_temp_scale = float(sheaf_rep["temp_scale"])
+
         contra = _check_contradiction_against_percept(agent, toks)
         if contra is not None:
             self.rejected_hallucinations += 1
@@ -372,6 +395,8 @@ class QwenHolofieldBridge:
                     "kind": "LLM_CONTRADICTION",
                     "raw": raw_reply[:120],
                     "contradiction": contra,
+                    "sheaf_energy": sheaf_rep["energy"],
+                    "sheaf_outlier": sheaf_rep["outlier"],
                     "trust": round(self.reliability.reliability, 3),
                 },
                 source_tag="LLM_PROPOSAL",
@@ -382,9 +407,62 @@ class QwenHolofieldBridge:
                 "called": True,
                 "verdict": "REJECTED_CONTRADICTION",
                 "contradiction": contra,
+                "sheaf": sheaf_rep,
                 "trust": round(self.reliability.reliability, 3),
                 "mdl": mdl_info,
             }
+
+        if bool(sheaf_rep.get("is_outlier")):
+            self.rejected_sheaf_outliers += 1
+            self.rejected_hallucinations += 1
+            self.reliability.observe_outcome(False)
+            self.last_verdict = "REJECTED_SHEAF_OUTLIER"
+            agent.brain.evidence_ledger.append_observation(
+                step=step,
+                payload={
+                    "kind": "LLM_SHEAF_OUTLIER",
+                    "raw": raw_reply[:120],
+                    "sheaf": sheaf_rep,
+                    "trust": round(self.reliability.reliability, 3),
+                },
+                source_tag="LLM_PROPOSAL",
+                rns_residue=agent.brain.wave_bus.clock.residue_key,
+                wave_phase=agent.brain.last_phase,
+            )
+            return {
+                "called": True,
+                "verdict": "REJECTED_SHEAF_OUTLIER",
+                "sheaf": sheaf_rep,
+                "trust": round(self.reliability.reliability, 3),
+                "mdl": mdl_info,
+            }
+
+        # Deterministic < 1 KiB parietal reachability / held-item count falsifier on HINTs
+        if parsed["kind"] == "HINT":
+            p_rep = self.parietal_verifier.verify_hint_tokens(agent, world, toks)
+            if not bool(p_rep["ok"]):
+                self.rejected_unreachable += 1
+                self.last_verdict = f"REJECTED_{p_rep['reason']}"
+                agent.brain.evidence_ledger.append_observation(
+                    step=step,
+                    payload={
+                        "kind": "LLM_PARIETAL_REJECTED",
+                        "raw": raw_reply[:120],
+                        "reason": p_rep["reason"],
+                        "target_kind": p_rep.get("target_kind", ""),
+                    },
+                    source_tag="LLM_PROPOSAL",
+                    rns_residue=agent.brain.wave_bus.clock.residue_key,
+                    wave_phase=agent.brain.last_phase,
+                )
+                return {
+                    "called": True,
+                    "verdict": "REJECTED_PARIETAL_UNREACHABLE",
+                    "reason": p_rep["reason"],
+                    "parietal": p_rep,
+                    "sheaf": sheaf_rep,
+                    "mdl": mdl_info,
+                }
 
         # Quarantine valid proposal in LexicalSemanticHolon (zero MATURE_ANCHOR mutation!)
         lex_h = agent.brain.holons.get("LexicalSemanticHolon")
@@ -486,6 +564,8 @@ class QwenHolofieldBridge:
             "queries": self.total_queries,
             "accepted": self.accepted_proposals,
             "rejected_lies": self.rejected_hallucinations,
+            "rejected_sheaf": self.rejected_sheaf_outliers,
+            "rejected_unreachable": self.rejected_unreachable,
             "rejected_oov": self.rejected_oov,
             "certified": self.certified_commits,
             "mdl_sleep": self.mdl_gate.wakes_suppressed,

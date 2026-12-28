@@ -211,3 +211,12 @@ Conceptual & Scientific Attribution:
     task-adaptive neuronal timescale stretching, event-boundary-triggered
     hippocampal encoding, Complementary Learning Systems, and timescale-
     separated fast/slow memory evaluation.
+  - SpinorFlow reference architecture (@cirnosad) — conceptual inspiration for
+    critically damped BAOAB (mu = 6.0) integration, Woinowsky-Krieger (WK)
+    stiffening, Glial unit-ball projection, branchless Adaptive-K CUDA graphs,
+    lossless W8A8 INT8 quantization, and Trap-5 fresh plasticity boosting.
+  - Jackson, J. (2026, https://github.com/jacksonjp0311-gif/symbioteos, MIT
+    License) — clean-room conceptual inspiration only (zero code copied) for
+    multi-cycle Pythagorean drift coherence gating, cellular sheaf disagreement
+    energy and temperature cooling, stateless calm-EMA emergency override,
+    deterministic micro-verifiers, and hidden-tab UI idle-burn pacing.

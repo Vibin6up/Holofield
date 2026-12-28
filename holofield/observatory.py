@@ -804,6 +804,7 @@ function escapeHtml(s) {
   return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 }
 async function poll() {
+  if (typeof document !== 'undefined' && document.hidden) return;
   try {
     const r = await fetch('/api/state', {cache:'no-store'});
     if (!r.ok) return;
@@ -856,8 +857,9 @@ async function poll() {
     const llm = lrn.llm || {};
     const btnAdv = document.getElementById('btnAdvisor');
     if (btnAdv) { btnAdv.classList.toggle('active', Boolean(llm.enabled)); btnAdv.textContent = llm.enabled ? 'Advisor ON' : 'Advisor'; }
-    const llmLine = `Advisor(${escapeHtml(llm.mode || 'mock')}): ${llm.enabled ? 'ON' : 'OFF'} · Q=${llm.queries || 0} · Sleep=${llm.mdl_sleep || 0} · Lies=${llm.rejected_lies || 0} · Cert=${llm.certified || 0} · T=${(llm.trust ?? 0.75).toFixed(2)}`;
-    document.getElementById('stats').innerHTML = `<div class="stat-item"><strong>Phase 4 State</strong> · Map: ${escapeHtml((lrn.layout || '2room').toUpperCase())} · Core: ${escapeHtml((lrn.integrator || 'BAOAB').toUpperCase())}+WK · Rule: ${escapeHtml(lrn.lever_rule || 'MATCH_COLOR')} · Rev: ${lrn.rule_revisions || 0} · Switches: ${lrn.switches_activated || 0}<br/><span style="color:#94a3b8;font-size:11px;">Hemi A: ${escapeHtml(lrn.dominant_a || 'LOGIC')} (${(lrn.alpha_logic_a ?? 0.65).toFixed(2)}) · B: ${escapeHtml(lrn.dominant_b || 'LOGIC')} (${(lrn.alpha_logic_b ?? 0.65).toFixed(2)}) · Coh: ${(lrn.callosal_coh_a ?? 0.7).toFixed(2)}/${(lrn.callosal_coh_b ?? 0.7).toFixed(2)} · Creative Wins: ${lrn.creative_breakthroughs || 0}<br/>Glial Tension: A=${(lrn.glial_tension_a ?? 0).toFixed(3)} B=${(lrn.glial_tension_b ?? 0).toFixed(3)} · OOD: ${(lrn.glial_ood_a ?? 0).toFixed(3)}/${(lrn.glial_ood_b ?? 0).toFixed(3)}<br/>${llmLine}<br/>Taught: ${lrn.custom_words_taught || 0} · Spoken: ${lrn.custom_words_spoken || 0} · Mode: ${lrn.pragmatic_only ? 'PRAGMATIC' : 'GROUNDED'} (R=${lrn.pragmatic_rewards || 0})<br/>Trust(Human): A=${(lrn.human_trust_a ?? 0.8).toFixed(2)} B=${(lrn.human_trust_b ?? 0.8).toFixed(2)} · Lies: ${lrn.contradictions_caught || 0} · Grad: ${lrn.neurogenesis_graduated || 0} · Sleeps: ${lrn.sleep_cycles || 0}<br/>EvidenceLedger SHA-256: ${lrn.ledger_ok === false ? 'ERROR' : 'OK'} (A=${lrn.ledger_a || 0}, B=${lrn.ledger_b || 0}) · CB-Err ${(lrn.cb_err || 0).toFixed(3)} · RSS ${(lrn.rss_mib ?? 0).toFixed(0)} MiB</span></div>` + [frame.brain_a, frame.brain_b].map(b => {
+    const llmLine = `Advisor(${escapeHtml(llm.mode || 'mock')}): ${llm.enabled ? 'ON' : 'OFF'} · Q=${llm.queries || 0} · Sleep=${llm.mdl_sleep || 0} · Lies=${llm.rejected_lies || 0} · Unreach=${llm.rejected_unreachable || 0} · Cert=${llm.certified || 0} · T=${(llm.trust ?? 0.75).toFixed(2)}`;
+    const p4bLine = `Sheaf E=${(lrn.sheaf_energy_a ?? 0).toFixed(2)}/${(lrn.sheaf_energy_b ?? 0).toFixed(2)} · Sleep κ=${(lrn.sleep_kappa_a ?? 0).toFixed(2)}/${(lrn.sleep_kappa_b ?? 0).toFixed(2)} · Glial Byp=${lrn.glial_bypasses || 0}`;
+    document.getElementById('stats').innerHTML = `<div class="stat-item"><strong>Phase 4B State</strong> · Map: ${escapeHtml((lrn.layout || '2room').toUpperCase())} · Core: ${escapeHtml((lrn.integrator || 'BAOAB').toUpperCase())}+WK · Rule: ${escapeHtml(lrn.lever_rule || 'MATCH_COLOR')} · Rev: ${lrn.rule_revisions || 0} · Switches: ${lrn.switches_activated || 0}<br/><span style="color:#94a3b8;font-size:11px;">Hemi A: ${escapeHtml(lrn.dominant_a || 'LOGIC')} (${(lrn.alpha_logic_a ?? 0.65).toFixed(2)}) · B: ${escapeHtml(lrn.dominant_b || 'LOGIC')} (${(lrn.alpha_logic_b ?? 0.65).toFixed(2)}) · Coh: ${(lrn.callosal_coh_a ?? 0.7).toFixed(2)}/${(lrn.callosal_coh_b ?? 0.7).toFixed(2)} · Creative Wins: ${lrn.creative_breakthroughs || 0}<br/>Glial Tension: A=${(lrn.glial_tension_a ?? 0).toFixed(3)} B=${(lrn.glial_tension_b ?? 0).toFixed(3)} · OOD: ${(lrn.glial_ood_a ?? 0).toFixed(3)}/${(lrn.glial_ood_b ?? 0).toFixed(3)}<br/>${p4bLine}<br/>${llmLine}<br/>Taught: ${lrn.custom_words_taught || 0} · Spoken: ${lrn.custom_words_spoken || 0} · Mode: ${lrn.pragmatic_only ? 'PRAGMATIC' : 'GROUNDED'} (R=${lrn.pragmatic_rewards || 0})<br/>Trust(Human): A=${(lrn.human_trust_a ?? 0.8).toFixed(2)} B=${(lrn.human_trust_b ?? 0.8).toFixed(2)} · Lies: ${lrn.contradictions_caught || 0} · Grad: ${lrn.neurogenesis_graduated || 0} · Sleeps: ${lrn.sleep_cycles || 0}<br/>EvidenceLedger SHA-256: ${lrn.ledger_ok === false ? 'ERROR' : 'OK'} (A=${lrn.ledger_a || 0}, B=${lrn.ledger_b || 0}) · CB-Err ${(lrn.cb_err || 0).toFixed(3)} · RSS ${(lrn.rss_mib ?? 0).toFixed(0)} MiB</span></div>` + [frame.brain_a, frame.brain_b].map(b => {
       const hs = Object.entries(b.holons).map(([k,v]) => `${k}: ${v.channels}ch/${v.spawns}sp`).join(' · ');
       const meanM = (b.ganglia.reduce((acc, g) => acc + g.myelin, 0) / b.ganglia.length).toFixed(3);
       return `<div class="stat-item"><strong>${escapeHtml(b.name)}</strong> (${b.sleep_mode}) · rel=${b.partner_reliability} · mean myelin=${meanM}<br/><span style="color:#94a3b8;font-size:11px;">${escapeHtml(hs)}</span></div>`;
@@ -865,6 +867,9 @@ async function poll() {
   } catch (e) {}
 }
 setInterval(poll, 450);
+if (typeof document !== 'undefined' && document.addEventListener) {
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
+}
 poll();
 </script>
 </body>

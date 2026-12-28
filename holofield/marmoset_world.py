@@ -68,6 +68,7 @@ from holofield.growth import (
     srigl_rem_triage,
 )
 from holofield.llm_bridge import LLMBridgeConfig, QwenHolofieldBridge
+from holofield.verify import SheafEpistemicArbitrator
 from holofield.neuromodulation import compute_vta_rpe, tashiro_rem_survival
 
 WorldMode = Literal["autonomous", "scripted"]
@@ -188,6 +189,8 @@ class DualMarmosetWorld:
         self.switches_activated: int = 0
         self._ticks_since_progress: int = 0
         self.llm_bridge = QwenHolofieldBridge(llm_config)
+        self._sheaf = SheafEpistemicArbitrator()
+        self._last_sleep_vocal: Dict[str, torch.Tensor] = {}
         self.checkpoint_dir: Path | None = Path(checkpoint_dir) if checkpoint_dir is not None else None
 
         self.agent_a.init_hippocampal_anchors()
@@ -255,6 +258,13 @@ class DualMarmosetWorld:
             srigl_rem_triage(g, n_rewire=1)
             if agent.last_cb_err_norm > 0.25 and bool((g.slot_state == 0).any().item()):
                 birth_dual_gradmax_spinor(g)
+        # Track real multi-sleep vocal drift coherence via PythagoreanDriftTracker (detached CPU FP32)
+        if not brain.sleep.inbox and hasattr(agent, "w_vocal"):
+            cur_v = agent.w_vocal.detach().to(device="cpu", dtype=torch.float32).clone()
+            prev_v = self._last_sleep_vocal.get(brain.name)
+            if prev_v is not None and prev_v.shape == cur_v.shape:
+                brain.sleep.drift_tracker.commit_delta(cur_v - prev_v)
+            self._last_sleep_vocal[brain.name] = cur_v
         agent._episode_da_pos = 0.0
         brain.evidence_ledger.append_observation(
             step=self.step_num,
@@ -597,6 +607,15 @@ class DualMarmosetWorld:
         directives: Dict[str, Dict[str, object]] = {}
         contradictions: List[Dict[str, object]] = []
         for ag, br in targets:
+            s_rep = self._sheaf.evaluate_agent_claim(
+                ag,
+                "HUMAN_TEACHER",
+                expanded.split(),
+                candidate_reliability=ag.human_reliability.reliability,
+            )
+            br.last_sheaf_energy = float(s_rep["energy"])
+            br.last_sheaf_outlier = str(s_rep["outlier"])
+            br.last_sheaf_temp_scale = float(s_rep["temp_scale"])
             res = ag.receive_human_directive(clean, expanded)
             directives[br.name] = res
             if res.get("contradiction"):
@@ -845,6 +864,15 @@ class DualMarmosetWorld:
 
         if text_a:
             self._emit_turn(self.brain_a, self.brain_b, text_a, self.agent_b.reliability)
+            s_rep_b = self._sheaf.evaluate_agent_claim(
+                self.agent_b,
+                "PARTNER_TESTIMONY",
+                words_a,
+                candidate_reliability=self.agent_b.reliability.reliability,
+            )
+            self.brain_b.last_sheaf_energy = float(s_rep_b["energy"])
+            self.brain_b.last_sheaf_outlier = str(s_rep_b["outlier"])
+            self.brain_b.last_sheaf_temp_scale = float(s_rep_b["temp_scale"])
             self.agent_b.decode_partner_utterance(text_a, tuple(self.brain_a.position))
             # Honest strict grounding: >= 2/3 of emitted words must match live perceptual targets
             frac_a = sum(1 for w in words_a if w in targets_a) / float(max(1, len(words_a)))
@@ -852,6 +880,15 @@ class DualMarmosetWorld:
             self._pending_feedback.append({"deliver_step": t + 2, "speaker_agent": self.agent_a, "words": words_a, "hit": hit_a, "frac": frac_a})
         if text_b:
             self._emit_turn(self.brain_b, self.brain_a, text_b, self.agent_a.reliability)
+            s_rep_a = self._sheaf.evaluate_agent_claim(
+                self.agent_a,
+                "PARTNER_TESTIMONY",
+                words_b,
+                candidate_reliability=self.agent_a.reliability.reliability,
+            )
+            self.brain_a.last_sheaf_energy = float(s_rep_a["energy"])
+            self.brain_a.last_sheaf_outlier = str(s_rep_a["outlier"])
+            self.brain_a.last_sheaf_temp_scale = float(s_rep_a["temp_scale"])
             self.agent_a.decode_partner_utterance(text_b, tuple(self.brain_b.position))
             frac_b = sum(1 for w in words_b if w in targets_b) / float(max(1, len(words_b)))
             hit_b = frac_b >= 0.66
@@ -1175,6 +1212,13 @@ class DualMarmosetWorld:
                 "glial_tension_b": round(self.brain_b.mean_glial_tension, 3),
                 "glial_ood_a": round(self.brain_a.glial_ood_score, 3),
                 "glial_ood_b": round(self.brain_b.glial_ood_score, 3),
+                "glial_bypasses": self.brain_a.glial_emergency_bypasses + self.brain_b.glial_emergency_bypasses,
+                "sheaf_energy_a": round(self.brain_a.last_sheaf_energy, 3),
+                "sheaf_energy_b": round(self.brain_b.last_sheaf_energy, 3),
+                "sheaf_outlier_a": self.brain_a.last_sheaf_outlier,
+                "sheaf_outlier_b": self.brain_b.last_sheaf_outlier,
+                "sleep_kappa_a": round(self.brain_a.sleep.drift_tracker.last_kappa, 3),
+                "sleep_kappa_b": round(self.brain_b.sleep.drift_tracker.last_kappa, 3),
                 "rss_mib": round(_process_rss_mib(), 1),
                 "llm": self.llm_bridge.snapshot(),
             },

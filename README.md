@@ -3,7 +3,7 @@
 **Brain-inspired modular neural architecture uniting specialized [Helion](https://github.com/Vibin6up/Helion) S² / `SU(2)` / `S^(D-1)` spinor `Holospheres` with orthogonal [Solis](https://github.com/Vibin6up/Solis) memory `Holons` through a shared holographic wave field—enabling natural temporal ordering, zero-forgetting cross-modal binding, and self-paced Wake/NREM/REM consolidation on consumer GPUs.**
 
 > [!TIP]
-> **Project Status: PHASE 4 FROZEN LLM / QWEN BRIDGE (`80/80` Tests Passing on CPU & RTX 3090 CUDA, `MDLBitBudgetGate`, `Plato's Key` Procrustes Tap, `LLM_PROPOSAL` Quarantine, `BAOAB`+`Glial`+`WK`, `SM_86` Static CUDA Graph `Adaptive-K` `0 B` Spills, `W8A8 INT8`, Bidirectional Callosum, Lean `v4.14.0` Proofs) — `v2.5.0`.**
+> **Project Status: PHASE 4B EPISTEMIC & STABILITY HARDENING (`86/86` Tests Passing on CPU & RTX 3090 CUDA, Pythagorean Sleep-Drift Guard, 5-Node Cellular Sheaf Arbitrator, Stateless Glial Bypass, `< 1 KiB` Parietal Reachability Verifier, Mobile Tab Pacing, `MDLBitBudgetGate`, `Plato's Key` Tap, `BAOAB`+`Glial`+`WK`, `SM_86` Adaptive-K, `W8A8 INT8`, Lean `v4.14.0` Proofs) — `v2.5.1`.**
 > All clean-room modules in `holofield/` (`spinor_math`, `frame_readout`, `holosphere`, `wave_bus`, `holon`, `evidence_ledger`, `checkpoint`, `cuda_kernels`, `quantization`, `gpu_batched_world`, `hemispheres`, `growth`, `neuromodulation`, `verify`, `sleep_controller`, `connectome`, `grounded_language`, `developmental_agent`, `llm_bridge`, `marmoset_world`, and `observatory`) pass **`80/80` deterministic proof & falsification tests** on both CPU-only and RTX 3090 CUDA, backed by **4 self-contained Lean `v4.14.0` formal proof modules** (`lean/HolofieldInvariants/`, zero Mathlib, zero `sorry`), plus an interactive zoom/pan desktop & mobile Observatory with **optional MDL-gated Qwen / frozen-LLM advisor**, **4-room cooperative puzzles**, **fiber-invariant bidirectional `Logic`/`Creative` callosal coupling**, **live `Glial Tension` & `RSS` monitoring**, **dynamic spoken vocabulary**, **human epistemic vigilance**, **neurogenesis graduation**, and **`--pragmatic-only` mode**.
 
 ---
@@ -188,7 +188,7 @@ See [`NOTICE`](NOTICE) and [`BLUEPRINT.md`](BLUEPRINT.md) Part II for complete c
 
 ## Special Thanks
 
-Special thanks to [@cirnosad](https://x.com/cirnosad) on X for SpinorFlow and for dropping a few breadcrumbs along the way.
+Special thanks to [@cirnosad](https://x.com/cirnosad) on X for SpinorFlow and for dropping a few breadcrumbs along the way, and to James Jackson ([`SymbioteOS`](https://github.com/jacksonjp0311-gif/symbioteos), MIT) for clean-room conceptual inspiration on drift coherence, cellular sheaf arbitration, stateless spike bypass, micro-verifiers, and idle-tab pacing.
 
 ---
 

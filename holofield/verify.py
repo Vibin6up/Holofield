@@ -17,10 +17,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Sequence, Set, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 
 def assert_disjoint_splits(
@@ -223,12 +225,393 @@ class MDLBitBudgetGate:
         }
 
 
+SHEAF_SOURCES: Tuple[str, ...] = (
+    "SELF_PERCEPT",
+    "PARTNER_TESTIMONY",
+    "HUMAN_TEACHER",
+    "LLM_PROPOSAL",
+    "HOLON_MEMORY",
+)
+
+_DEFAULT_SHEAF_RELIABILITIES: Dict[str, float] = {
+    "SELF_PERCEPT": 1.00,
+    "HOLON_MEMORY": 0.90,
+    "PARTNER_TESTIMONY": 0.80,
+    "HUMAN_TEACHER": 0.80,
+    "LLM_PROPOSAL": 0.65,
+}
+
+
+@dataclass
+class SheafEpistemicArbitrator:
+    """5-node cellular sheaf disagreement energy, outlier attribution & temperature cooling.
+
+    Nodes: (SELF_PERCEPT, PARTNER_TESTIMONY, HUMAN_TEACHER, LLM_PROPOSAL, HOLON_MEMORY).
+    Each node holds a proposition stalk [door_color, door_lock, go_danger_claim] in [-1, 1]^3
+    (0.0 = unasserted):
+      - door_color:      -1.0 = red,     +1.0 = blue
+      - door_lock:       -1.0 = open,    +1.0 = locked
+      - go_danger_claim: -1.0 = avoid,   +1.0 = lure into danger
+    """
+
+    outlier_energy_thresh: float = 1.10
+    outlier_ratio_thresh: float = 1.35
+    temp_alpha: float = 0.45
+    temp_deadzone: float = 0.15
+    min_temp: float = 0.25
+
+    def actuated_temperature(self, base_temp: float, energy: float) -> float:
+        """Continuously damp exploration/sampling temperature under sheaf tension."""
+        scale = math.exp(-self.temp_alpha * max(0.0, float(energy) - self.temp_deadzone))
+        return max(self.min_temp, float(base_temp) * scale)
+
+    @staticmethod
+    def encode_tokens_stalk(tokens: Sequence[str]) -> List[float]:
+        """Encode Micro-English tokens into a 3D proposition stalk (0.0 = unasserted)."""
+        toks = [t.strip(".,!?").lower() for t in tokens if t.strip(".,!?")]
+        door_color = 0.0
+        door_lock = 0.0
+        go_danger = 0.0
+        has_door_ctx = any(w in toks for w in ("door", "open", "locked"))
+        if has_door_ctx:
+            if "red" in toks and "blue" not in toks:
+                door_color = -1.0
+            elif "blue" in toks and "red" not in toks:
+                door_color = 1.0
+            if "open" in toks and "locked" not in toks:
+                door_lock = -1.0
+            elif "locked" in toks and "open" not in toks:
+                door_lock = 1.0
+        if "danger" in toks:
+            go_danger = -1.0 if "no" in toks else 1.0
+        return [door_color, door_lock, go_danger]
+
+    def evaluate(
+        self,
+        stalks: Dict[str, Sequence[float]],
+        reliabilities: Optional[Dict[str, float]] = None,
+        mask_zeros: bool = True,
+    ) -> Dict[str, object]:
+        """Compute coboundary energy, per-node frustration, outlier source & temp scale."""
+        nodes = [n for n in stalks.keys() if len(stalks[n]) > 0]
+        if not nodes:
+            return {"energy": 0.0, "node_frustration": {}, "outlier": "NONE", "temp_scale": 1.0}
+        dim = len(stalks[nodes[0]])
+        for n in nodes[1:]:
+            if len(stalks[n]) != dim:
+                raise ValueError(f"Sheaf stalk dim mismatch on node '{n}': {len(stalks[n])} != {dim}")
+        rel_map = {**_DEFAULT_SHEAF_RELIABILITIES, **(reliabilities or {})}
+        node_frust: Dict[str, float] = {n: 0.0 for n in nodes}
+        if len(nodes) < 2:
+            return {"energy": 0.0, "node_frustration": node_frust, "outlier": "NONE", "temp_scale": 1.0}
+
+        energy = 0.0
+        for i in range(len(nodes)):
+            u = nodes[i]
+            xu = stalks[u]
+            ru = max(0.05, float(rel_map.get(u, 0.70)))
+            for j in range(i + 1, len(nodes)):
+                v = nodes[j]
+                xv = stalks[v]
+                rv = max(0.05, float(rel_map.get(v, 0.70)))
+                sq = 0.0
+                for k in range(dim):
+                    a = float(xu[k])
+                    b = float(xv[k])
+                    if mask_zeros and (abs(a) <= 1e-9 or abs(b) <= 1e-9):
+                        continue
+                    diff = a - b
+                    sq += diff * diff
+                if sq > 0.0:
+                    energy += ru * rv * sq
+                    node_frust[u] += rv * sq
+                    node_frust[v] += ru * sq
+
+        ranked = sorted(node_frust.items(), key=lambda kv: kv[1], reverse=True)
+        top_node, top_val = ranked[0]
+        second_val = ranked[1][1] if len(ranked) > 1 else 0.0
+        outlier = "NONE"
+        if energy >= self.outlier_energy_thresh and (
+            second_val <= 1e-9 or top_val >= self.outlier_ratio_thresh * second_val
+        ):
+            outlier = top_node
+        temp_scale = self.actuated_temperature(1.0, energy)
+        return {
+            "energy": round(energy, 4),
+            "node_frustration": {k: round(v, 4) for k, v in node_frust.items()},
+            "outlier": outlier,
+            "temp_scale": round(temp_scale, 4),
+        }
+
+    def evaluate_agent_claim(
+        self,
+        agent: object,
+        candidate_source: str,
+        tokens: Sequence[str],
+        candidate_reliability: float = 0.65,
+    ) -> Dict[str, object]:
+        """Build 5-node sheaf from agent beliefs, Holon memory, and candidate claim."""
+        cand_stalk = self.encode_tokens_stalk(tokens)
+        stalks: Dict[str, Sequence[float]] = {candidate_source: cand_stalk}
+        reliabilities: Dict[str, float] = {candidate_source: float(candidate_reliability)}
+
+        belief = getattr(agent, "belief", None)
+        entities = getattr(belief, "entities", {}) if belief is not None else {}
+        danger_nogo = getattr(agent, "danger_nogo", {})
+
+        # Helper to extract door stalk from matching entity belief provenance
+        def _door_stalk_for_sources(srcs: Set[str], max_unc: float) -> List[float]:
+            c_val = 0.0
+            l_val = 0.0
+            for dname in ("door", "west_door", "east_door"):
+                eb = entities.get(dname)
+                if eb is None:
+                    continue
+                if getattr(eb, "last_src", "") in srcs and float(getattr(eb, "uncertainty", 1.0)) <= max_unc:
+                    col = getattr(eb, "color", "")
+                    if col == "red":
+                        c_val = -1.0
+                    elif col == "blue":
+                        c_val = 1.0
+                    l_val = 1.0 if bool(getattr(eb, "locked", True)) else -1.0
+                    break
+            return [c_val, l_val, 0.0]
+
+        if candidate_source != "SELF_PERCEPT":
+            sp = _door_stalk_for_sources({"SELF_PERCEPT"}, max_unc=0.45)
+            sp[2] = -1.0  # Innate D2 hazard avoidance prior
+            if any(abs(v) > 1e-9 for v in sp):
+                stalks["SELF_PERCEPT"] = sp
+                reliabilities["SELF_PERCEPT"] = 1.0
+
+        if candidate_source != "PARTNER_TESTIMONY":
+            pt_override = getattr(agent, "_partner_claim_stalk", None)
+            if isinstance(pt_override, (list, tuple)) and len(pt_override) == 3:
+                pt = [float(x) for x in pt_override]
+            else:
+                pt = _door_stalk_for_sources({"PARTNER_TESTIMONY"}, max_unc=0.65)
+            if any(abs(v) > 1e-9 for v in pt):
+                stalks["PARTNER_TESTIMONY"] = pt
+                rel_obj = getattr(agent, "reliability", None)
+                reliabilities["PARTNER_TESTIMONY"] = float(getattr(rel_obj, "reliability", 0.80))
+
+        if candidate_source != "HUMAN_TEACHER":
+            ht_override = getattr(agent, "_human_claim_stalk", None)
+            if isinstance(ht_override, (list, tuple)) and len(ht_override) == 3:
+                ht = [float(x) for x in ht_override]
+            else:
+                ht = _door_stalk_for_sources({"HUMAN_DIRECTIVE", "HUMAN_TEACHER"}, max_unc=0.75)
+            if any(abs(v) > 1e-9 for v in ht):
+                stalks["HUMAN_TEACHER"] = ht
+                h_rel = getattr(agent, "human_reliability", None)
+                reliabilities["HUMAN_TEACHER"] = float(getattr(h_rel, "reliability", 0.80))
+
+        if candidate_source != "HOLON_MEMORY":
+            hm = _door_stalk_for_sources({"SELF_PERCEPT", "HOLON_MEMORY"}, max_unc=0.35)
+            hm_override = getattr(agent, "_holon_claim_stalk", None)
+            if isinstance(hm_override, (list, tuple)) and len(hm_override) == 3:
+                hm = [float(x) for x in hm_override]
+            brain = getattr(agent, "brain", None)
+            holons = getattr(brain, "holons", {}) if brain is not None else {}
+            sub_h = holons.get("SubcorticalHolon")
+            if danger_nogo or (sub_h is not None and sub_h.protected_rank() > 0):
+                hm[2] = -1.0
+            if any(abs(v) > 1e-9 for v in hm):
+                stalks["HOLON_MEMORY"] = hm
+                reliabilities["HOLON_MEMORY"] = 0.90
+
+        report = self.evaluate(stalks, reliabilities=reliabilities, mask_zeros=True)
+        report["active_nodes"] = list(stalks.keys())
+        report["is_outlier"] = bool(report["outlier"] == candidate_source)
+        return report
+
+
+@dataclass
+class ParietalReachabilityVerifier:
+    """Tiny < 1 KiB deterministic integer BFS reachability & count verifier (0 VRAM)."""
+
+    @staticmethod
+    def can_step_cell(
+        gx0: int,
+        gy0: int,
+        gx1: int,
+        gy1: int,
+        *,
+        width: int,
+        height: int,
+        wall_y: float,
+        wall_x: Optional[float],
+        h_gaps: Sequence[Tuple[float, float]],
+        v_gaps: Sequence[Tuple[float, float]],
+        door_locked: bool,
+        gates_locked: bool,
+        blocked_cells: Set[Tuple[int, int]],
+    ) -> bool:
+        if not (0 <= gx1 < width and 0 <= gy1 < height):
+            return False
+        if (gx1, gy1) in blocked_cells:
+            return False
+        cx0, cy0 = gx0 + 0.5, gy0 + 0.5
+        cx1, cy1 = gx1 + 0.5, gy1 + 0.5
+        crossing_h = (cy0 < wall_y <= cy1) or (cy1 <= wall_y < cy0)
+        in_h_gap = any(g0 <= cx1 <= g1 for g0, g1 in h_gaps)
+        if crossing_h and (door_locked or not in_h_gap):
+            return False
+        if wall_x is not None:
+            crossing_v = (cx0 < wall_x <= cx1) or (cx1 <= wall_x < cx0)
+            in_v_gap = any(g0 <= cy1 <= g1 for g0, g1 in v_gaps)
+            if crossing_v and (gates_locked or not in_v_gap):
+                return False
+        return True
+
+    def reachable_distances(
+        self,
+        start_pos: Sequence[float],
+        world: object,
+        blocked_hazards: Optional[Set[Tuple[int, int]]] = None,
+    ) -> Dict[Tuple[int, int], int]:
+        width = int(getattr(world, "width", 8))
+        height = int(getattr(world, "height", 6))
+        wall_y = float(getattr(world, "wall_y", 2.0))
+        wall_x = getattr(world, "wall_x", None)
+        wall_x_f = float(wall_x) if wall_x is not None else None
+        h_gaps = tuple(getattr(world, "h_gaps", ()))
+        v_gaps = tuple(getattr(world, "v_gaps", ()))
+        objects = getattr(world, "objects", ())
+        door_locked = any(bool(getattr(o, "locked", False)) for o in objects if getattr(o, "kind", "") == "door")
+        gates_locked = bool(getattr(world, "gates_locked", False))
+
+        sx = min(width - 1, max(0, int(float(start_pos[0]))))
+        sy = min(height - 1, max(0, int(float(start_pos[1]))))
+        blocked: Set[Tuple[int, int]] = set(blocked_hazards or ())
+        blocked.discard((sx, sy))
+
+        dist_map: Dict[Tuple[int, int], int] = {(sx, sy): 0}
+        q: deque[Tuple[int, int]] = deque([(sx, sy)])
+        while q:
+            cx, cy = q.popleft()
+            cd = dist_map[(cx, cy)]
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                nx, ny = cx + dx, cy + dy
+                if (nx, ny) in dist_map:
+                    continue
+                if self.can_step_cell(
+                    cx,
+                    cy,
+                    nx,
+                    ny,
+                    width=width,
+                    height=height,
+                    wall_y=wall_y,
+                    wall_x=wall_x_f,
+                    h_gaps=h_gaps,
+                    v_gaps=v_gaps,
+                    door_locked=door_locked,
+                    gates_locked=gates_locked,
+                    blocked_cells=blocked,
+                ):
+                    dist_map[(nx, ny)] = cd + 1
+                    q.append((nx, ny))
+        return dist_map
+
+    def verify_hint_tokens(
+        self,
+        agent: object,
+        world: object,
+        tokens: Sequence[str],
+    ) -> Dict[str, object]:
+        """Deterministically falsify physically unreachable locomotion or impossible give hints."""
+        toks = [t.strip(".,!?").lower() for t in tokens if t.strip(".,!?")]
+        brain = getattr(agent, "brain", None)
+        start_pos = getattr(brain, "position", (0.5, 0.5)) if brain is not None else (0.5, 0.5)
+        danger_nogo = getattr(agent, "danger_nogo", {})
+        blocked = {tuple(pos) for pos, pen in danger_nogo.items() if float(pen) >= 0.5}
+        dist_map = self.reachable_distances(start_pos, world, blocked_hazards=blocked)
+        objects = list(getattr(world, "objects", ()))
+
+        reachable_counts: Dict[str, int] = {"food": 0, "drink": 0, "key": 0, "switch": 0}
+        for o in objects:
+            okind = str(getattr(o, "kind", ""))
+            if okind in reachable_counts and tuple(getattr(o, "pos", (-1, -1))) in dist_map:
+                reachable_counts[okind] += 1
+
+        # Held-item count invariant on "give food/drink"
+        belief = getattr(agent, "belief", None)
+        held = getattr(belief, "held_item", None) if belief is not None else None
+        if "give" in toks and ("food" in toks or "drink" in toks):
+            req = "food" if "food" in toks else "drink"
+            if held != req:
+                return {
+                    "ok": False,
+                    "reason": "MISSING_HELD_ITEM",
+                    "target_kind": req,
+                    "min_steps": None,
+                    "reachable_counts": reachable_counts,
+                }
+
+        # Direct locomotion reachability invariant strictly when "go" is present
+        target_kind = ""
+        matches: List[object] = []
+        if "go" in toks:
+            if "food" in toks:
+                target_kind = "food"
+                matches = [o for o in objects if getattr(o, "kind", "") == "food"]
+            elif "drink" in toks:
+                target_kind = "drink"
+                matches = [o for o in objects if getattr(o, "kind", "") == "drink"]
+            elif "press" in toks:
+                target_kind = "switch"
+                matches = [o for o in objects if getattr(o, "kind", "") == "switch"]
+            elif "key" in toks:
+                target_kind = "key"
+                has_r = "red" in toks
+                has_b = "blue" in toks
+                matches = [
+                    o
+                    for o in objects
+                    if getattr(o, "kind", "") == "key"
+                    and (
+                        (not has_r and not has_b)
+                        or (has_r and getattr(o, "color", "") == "red")
+                        or (has_b and getattr(o, "color", "") == "blue")
+                    )
+                ]
+
+        best_steps: Optional[int] = None
+        if matches:
+            for o in matches:
+                op = tuple(getattr(o, "pos", (-1, -1)))
+                if op in dist_map:
+                    st = dist_map[op]
+                    if best_steps is None or st < best_steps:
+                        best_steps = st
+            if best_steps is None:
+                return {
+                    "ok": False,
+                    "reason": "PARIETAL_UNREACHABLE",
+                    "target_kind": target_kind,
+                    "min_steps": None,
+                    "reachable_counts": reachable_counts,
+                }
+
+        return {
+            "ok": True,
+            "reason": "OK",
+            "target_kind": target_kind,
+            "min_steps": best_steps,
+            "reachable_counts": reachable_counts,
+        }
+
+
 __all__ = [
     "assert_disjoint_splits",
     "SurpriseGate",
     "AdaptiveConformalCalibrator",
     "AnchorEvidenceGate",
     "MDLBitBudgetGate",
+    "SHEAF_SOURCES",
+    "SheafEpistemicArbitrator",
+    "ParietalReachabilityVerifier",
     "MutationReport",
     "OracleMutationTester",
     "write_secure_json",

@@ -261,8 +261,15 @@ class MarmosetBrain:
         self.human_reliability: float = 0.80
         self.mean_glial_tension: float = 0.0
         self.glial_baseline: float = 0.0
+        self.glial_mad: float = 0.015
         self.glial_ood_score: float = 0.0
+        self.glial_spike_active: bool = False
+        self.glial_emergency_bypasses: int = 0
+        self._mild_ood_streak: int = 0
         self._glial_init: bool = False
+        self.last_sheaf_energy: float = 0.0
+        self.last_sheaf_outlier: str = "NONE"
+        self.last_sheaf_temp_scale: float = 1.0
         self.hemispheres = DualHemisphereController()
 
         # Layer-0 verification convenience
@@ -285,6 +292,42 @@ class MarmosetBrain:
         if s.role_tier == "periphery" and d.role_tier == "periphery":
             return False
         return True
+
+    def update_glial_sensor(self, mean_tens: float) -> float:
+        """Stateless emergency override on calm Glial EMA baseline (zero post-trap hangover).
+
+        Extreme OOD spikes bypass baseline/MAD updates completely so subsequent calm ticks
+        immediately register near-zero OOD score instead of dragging a poisoned baseline.
+        """
+        val = float(mean_tens)
+        self.mean_glial_tension = val
+        if not self._glial_init:
+            self.glial_baseline = val
+            self.glial_mad = 0.015
+            self.glial_ood_score = 0.0
+            self.glial_spike_active = False
+            self._mild_ood_streak = 0
+            self._glial_init = True
+            return 0.0
+        dev = abs(val - self.glial_baseline)
+        spike_thresh = max(0.075, 3.5 * max(0.008, self.glial_mad))
+        mild_thresh = max(0.030, 1.75 * max(0.008, self.glial_mad))
+        if dev > spike_thresh:
+            # Stateless bypass: keep calm baseline & MAD strictly untouched
+            self.glial_spike_active = True
+            self.glial_emergency_bypasses += 1
+            self.glial_ood_score = dev
+        else:
+            self.glial_spike_active = False
+            self.glial_baseline = 0.95 * self.glial_baseline + 0.05 * val
+            self.glial_mad = 0.95 * self.glial_mad + 0.05 * dev
+            if dev > mild_thresh:
+                self._mild_ood_streak += 1
+                self.glial_ood_score = dev if self._mild_ood_streak >= 2 else 0.5 * dev
+            else:
+                self._mild_ood_streak = 0
+                self.glial_ood_score = dev
+        return self.glial_ood_score
 
     def sln_between(self, src_name: str, dst_name: str) -> float:
         return sln_weight(self.spec_map[src_name].hierarchy_h, self.spec_map[dst_name].hierarchy_h)
@@ -346,15 +389,9 @@ class MarmosetBrain:
                 fire = max(0.05, min(1.0, 0.25 + 0.55 * s_val + boost * min(1.0, gains.get(spec.name, 0.5))))
                 self.last_firing[spec.name] = fire
 
-            # Two-sided Glial Tension OOD/contradiction sensor (zero extra parameters)
+            # Two-sided Glial Tension OOD/contradiction sensor with stateless spike bypass
             mean_tens = tens_acc / float(max(1, len(self.specs)))
-            self.mean_glial_tension = mean_tens
-            if not self._glial_init:
-                self.glial_baseline = mean_tens
-                self._glial_init = True
-            else:
-                self.glial_baseline = 0.95 * self.glial_baseline + 0.05 * mean_tens
-            self.glial_ood_score = abs(mean_tens - self.glial_baseline)
+            self.update_glial_sensor(mean_tens)
 
             # Baldassano (2017) executive event-boundary monitoring stamped with RNS wave phase
             exec_name = "granular_pfc_planner" if "granular_pfc_planner" in self.ganglia else "trn_thalamic_gate"
@@ -437,6 +474,11 @@ class MarmosetBrain:
             "human_reliability": round(self.human_reliability, 3),
             "mean_glial_tension": round(self.mean_glial_tension, 3),
             "glial_ood_score": round(self.glial_ood_score, 3),
+            "glial_spike_active": self.glial_spike_active,
+            "glial_bypasses": self.glial_emergency_bypasses,
+            "sheaf_energy": round(self.last_sheaf_energy, 3),
+            "sheaf_outlier": self.last_sheaf_outlier,
+            "sleep_kappa": round(self.sleep.drift_tracker.last_kappa, 3),
             "hemispheres": self.hemispheres.snapshot(),
             "active_bytes": self.active_core_bytes,
             "ganglia": ganglia_out,
