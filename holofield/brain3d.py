@@ -35,6 +35,7 @@ from torch import Tensor
 
 from holofield.connectome import MarmosetBrain
 from holofield.induction_cache import BitwiseXORInductionCache
+from holofield.locomotion3d import MarmosetMotorPolicy3D, build_ego_feature_vec
 from holofield.object_files import (
     REGIME_VISIBLE,
     AKOrNHopfBinder,
@@ -365,6 +366,7 @@ class EmbodiedMarmoset3D:
         self,
         name: str = "Marmoset-A",
         vision3d: BinocularS2VisualCortex3D | None = None,
+        motor_policy: MarmosetMotorPolicy3D | None = None,
         *,
         seed: int = 101,
         device: str | None = None,
@@ -382,6 +384,9 @@ class EmbodiedMarmoset3D:
         else:
             self.vision3d = vision3d
         self.vision3d.eval()
+        self.motor_policy: Optional[MarmosetMotorPolicy3D] = motor_policy
+        if self.motor_policy is not None:
+            self.motor_policy.eval()
         self.oculomotor = ActiveOculomotorController()
         self.object_files = ObjectFileBank(max_slots=16, device="cpu")
         self.binder = AKOrNHopfBinder(n_slots=16, device="cpu")
@@ -627,8 +632,41 @@ class EmbodiedMarmoset3D:
         else:
             body_dyaw = max(-0.26, min(0.26, 0.36 * bx_target))
 
+        # Blend learned pixel-only MarmosetMotorPolicy3D when attached (zero symbolic coords!)
+        motor_learned = self.motor_policy is not None
+        if self.motor_policy is not None and not bumped and self._turn_commit_ticks == 0:
+            active_cols = (CLASS_FOOD, CLASS_DRINK, CLASS_DOOR, CLASS_SWITCH, CLASS_PARTNER)
+            mdev = next(self.motor_policy.parameters()).device
+            p5 = torch.tensor([float(probs[c]) for c in active_cols], device=mdev, dtype=torch.float32)
+            bx5 = torch.tensor([float(bearing[c, 0]) for c in active_cols], device=mdev, dtype=torch.float32)
+            sdisp = float(out["signed_disparity"][0].item())  # type: ignore[index]
+            z_norm = float(torch.sigmoid(out["depth_pred"][0]).item())  # type: ignore[index]
+            feat18 = build_ego_feature_vec(
+                p5.unsqueeze(0),
+                bx5.unsqueeze(0),
+                torch.tensor([min(2.0, max(0.0, disp_mag))], device=mdev),
+                torch.tensor([min(2.0, max(-2.0, sdisp))], device=mdev),
+                torch.tensor([z_norm], device=mdev),
+                torch.tensor([float(self.brain.drives.hunger)], device=mdev),
+                torch.tensor([float(self.brain.drives.thirst)], device=mdev),
+                torch.tensor([1.0 if bumped else 0.0], device=mdev),
+                torch.tensor([1.0 if has_detection else 0.0], device=mdev),
+                torch.tensor([float(self._scan_dir)], device=mdev),
+            )
+            _, m_pred, _ = self.motor_policy(feat18)
+            mp = m_pred[0].detach().cpu().numpy()
+            fwd = float(0.65 * float(mp[0]) + 0.35 * fwd)
+            strafe = float(0.65 * float(mp[1]) + 0.35 * strafe)
+            body_dyaw = float(max(-0.35, min(0.35, 0.65 * float(mp[2]) + 0.35 * body_dyaw)))
+            if has_detection:
+                head_dyaw_m = float(mp[3])
+            else:
+                head_dyaw_m = 0.0
+        else:
+            head_dyaw_m = 0.0
+
         if has_detection and not bumped:
-            head_dyaw = max(-0.28, min(0.28, 0.55 * bx_target - 0.12 * float(head_yaw_curr)))
+            head_dyaw = max(-0.28, min(0.28, 0.55 * bx_target + 0.35 * head_dyaw_m - 0.12 * float(head_yaw_curr)))
             head_dpitch = max(-0.18, min(0.18, -0.35 * by_target - 0.15 * float(head_pitch_curr)))
         elif foraging:
             head_dyaw = 0.24 * math.sin(self.step_count * 0.25) - 0.12 * float(head_yaw_curr)
@@ -658,6 +696,7 @@ class EmbodiedMarmoset3D:
             "bumped": bool(bumped),
             "stuck_ticks": int(self._stuck_ticks),
             "reward": round(float(reward_signal), 3),
+            "motor_learned": motor_learned,
             "torus_norm_err": float(torus_err),
             "prelinguistic_only": bool(prelinguistic_only),
             "motor": {

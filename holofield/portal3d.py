@@ -42,6 +42,7 @@ from holofield.avatars3d import (
     encode_rgb_png,
 )
 from holofield.brain3d import EmbodiedMarmoset3D
+from holofield.locomotion3d import MarmosetMotorPolicy3D
 from holofield.marmoset_world import DualMarmosetWorld
 from holofield.vision3d import BinocularS2VisualCortex3D
 from holofield.warp_world3d import (
@@ -145,8 +146,21 @@ class InteractiveWorld3D:
             self.vision3d.load_state_dict(state)
             self.vision3d_weights_loaded = True
         self.vision3d.eval()
-        self.brain_3d_a = EmbodiedMarmoset3D("Marmoset-A", vision3d=self.vision3d, seed=self.seed, device=dev)
-        self.brain_3d_b = EmbodiedMarmoset3D("Marmoset-B", vision3d=self.vision3d, seed=self.seed + 17, device=dev)
+        self.motor3d_weights_loaded: bool = False
+        self.motor_policy: Optional[MarmosetMotorPolicy3D] = None
+        mpath = (self.checkpoint_dir / "motor3d.pt") if self.checkpoint_dir is not None else None
+        if mpath is not None and mpath.exists():
+            mp = MarmosetMotorPolicy3D().to(dev)
+            mp.load_state_dict(torch.load(str(mpath), map_location=dev, weights_only=True))
+            mp.eval()
+            self.motor_policy = mp
+            self.motor3d_weights_loaded = True
+        self.brain_3d_a = EmbodiedMarmoset3D(
+            "Marmoset-A", vision3d=self.vision3d, motor_policy=self.motor_policy, seed=self.seed, device=dev
+        )
+        self.brain_3d_b = EmbodiedMarmoset3D(
+            "Marmoset-B", vision3d=self.vision3d, motor_policy=self.motor_policy, seed=self.seed + 17, device=dev
+        )
         if self.checkpoint_dir is not None:
             self.brain_3d_a.load_checkpoint(self.checkpoint_dir / "brain_3d_a.json")
             self.brain_3d_b.load_checkpoint(self.checkpoint_dir / "brain_3d_b.json")
@@ -583,6 +597,7 @@ class InteractiveWorld3D:
             "closed_loop_3d": self.closed_loop_3d,
             "prelinguistic_only": self.prelinguistic_only,
             "vision3d_trained": self.vision3d_weights_loaded,
+            "motor3d_trained": self.motor3d_weights_loaded,
             "brain_3d_a": self.brain_3d_a.last_telemetry,
             "brain_3d_b": self.brain_3d_b.last_telemetry,
             "dropped_count": self._dropped_count,
@@ -794,7 +809,7 @@ async function refresh() {
       return `<b>${b.name}</b> [${b.action}] · seen: ${det}<br/>Z_fix=${b.z_fix}m · ACh=${b.ach} NE=${b.ne} 5-HT=${b.serotonin} · slots=${b.active_slots} · XOR d=${b.cache_depth} w=${b.cache_w}`;
     };
     document.getElementById("brain-telem").innerHTML =
-      `<div style="margin-bottom:4px;color:var(--ac);">Closed-Loop 3D Brains (${s.vision3d_trained ? "trained" : "init"})</div>` +
+      `<div style="margin-bottom:4px;color:var(--ac);">Closed-Loop 3D Brains (vision: ${s.vision3d_trained ? "trained" : "init"} · motor: ${s.motor3d_trained ? "trained" : "reflex"})</div>` +
       `<div style="margin-bottom:6px;">${fmt(s.brain_3d_a)}</div><div>${fmt(s.brain_3d_b)}</div>`;
   } catch (_) {}
 }
