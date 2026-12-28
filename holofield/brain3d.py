@@ -126,12 +126,15 @@ def generate_warp3d_vision_batch(
     world.prim_data.zero_()
     world.agent_state.zero_()
 
-    # Camera pose randomized inside room
-    cam_x = torch.from_numpy(rng.uniform(-1.3, 1.3, size=B).astype(np.float32)).to(dev)
+    # Camera pose randomized across full room + full yaw (sees walls, corners, & objects realistically)
+    cam_x = torch.from_numpy(rng.uniform(-2.0, 2.0, size=B).astype(np.float32)).to(dev)
     cam_y = torch.full((B,), 0.50, device=dev, dtype=torch.float32)
-    cam_z = torch.from_numpy(rng.uniform(-2.1, -0.7, size=B).astype(np.float32)).to(dev)
-    cam_yaw = torch.from_numpy(rng.uniform(-0.35, 0.35, size=B).astype(np.float32)).to(dev)
-    cam_pitch = torch.from_numpy(rng.uniform(-0.14, 0.14, size=B).astype(np.float32)).to(dev)
+    cam_z = torch.from_numpy(rng.uniform(-2.0, 2.0, size=B).astype(np.float32)).to(dev)
+    cam_yaw = torch.from_numpy(rng.uniform(-math.pi, math.pi, size=B).astype(np.float32)).to(dev)
+    cam_pitch = torch.from_numpy(rng.uniform(-0.18, 0.16, size=B).astype(np.float32)).to(dev)
+    # 18% hard-negative empty-room / wall-facing scenes to eliminate blank-wall false positives
+    non_empty = torch.from_numpy((rng.random(B) >= 0.18).astype(np.float32)).to(dev)
+    sy_c, cy_c = torch.sin(cam_yaw), torch.cos(cam_yaw)
     world.agent_state[:, 0] = cam_x
     world.agent_state[:, 1] = cam_y
     world.agent_state[:, 2] = cam_z
@@ -145,9 +148,9 @@ def generate_warp3d_vision_batch(
     # Randomized Planckian illuminant across [2200K, 7500K] per room
     kelvins = rng.uniform(float(cct_range[0]), float(cct_range[1]), size=B)
     lrgb = np.array([planckian_cct_rgb(float(k)) for k in kelvins], dtype=np.float32)
-    world.lights[:, 0] = torch.from_numpy(rng.uniform(-1.2, 1.2, size=B).astype(np.float32)).to(dev)
+    world.lights[:, 0] = torch.from_numpy(rng.uniform(-1.5, 1.5, size=B).astype(np.float32)).to(dev)
     world.lights[:, 1] = 2.2
-    world.lights[:, 2] = torch.from_numpy(rng.uniform(-0.8, 0.6, size=B).astype(np.float32)).to(dev)
+    world.lights[:, 2] = torch.from_numpy(rng.uniform(-1.5, 1.5, size=B).astype(np.float32)).to(dev)
     world.lights[:, 3:6] = torch.from_numpy(lrgb).to(dev)
     world.lights[:, 6] = 0.34
     world.lights[:, 7] = torch.from_numpy(kelvins.astype(np.float32)).to(dev)
@@ -157,23 +160,25 @@ def generate_warp3d_vision_batch(
     tgt_bearing = torch.zeros((B, len(VISION_CLASSES), 2), device=dev, dtype=torch.float32)
     tgt_depth_min = torch.full((B,), 3.0, device=dev, dtype=torch.float32)
 
-    # Helper to place randomized object class in slot(s)
+    # Helper to place randomized object class in camera-relative cone clamped inside room
     def _place_obj(
         slot: int,
         cls_idx: int,
         kind: int,
         he: Tuple[float, float, float],
-        rgb: Tuple[float, float, float],
+        rgb: Tuple[float, float, float] | Tensor,
         tex_id: int,
         y_pos: float,
-        p_present: float = 0.58,
+        p_present: float = 0.62,
         flags: int = FLAG_SOLID | FLAG_VISIBLE,
-        z_range: Tuple[float, float] = (0.3, 2.0),
-        x_range: Tuple[float, float] = (-1.6, 1.6),
+        z_range: Tuple[float, float] = (0.55, 2.5),
+        x_range: Tuple[float, float] = (-1.35, 1.35),
     ) -> Tuple[Tensor, Tensor, Tensor]:
-        present = torch.from_numpy((rng.random(B) < p_present).astype(np.float32)).to(dev)
-        ox = torch.from_numpy(rng.uniform(x_range[0], x_range[1], size=B).astype(np.float32)).to(dev)
-        oz = torch.from_numpy(rng.uniform(z_range[0], z_range[1], size=B).astype(np.float32)).to(dev)
+        present = torch.from_numpy((rng.random(B) < p_present).astype(np.float32)).to(dev) * non_empty
+        loc_x = torch.from_numpy(rng.uniform(x_range[0], x_range[1], size=B).astype(np.float32)).to(dev)
+        loc_z = torch.from_numpy(rng.uniform(z_range[0], z_range[1], size=B).astype(np.float32)).to(dev)
+        ox = (cam_x + loc_x * cy_c + loc_z * sy_c).clamp(-world.room_half_w + 0.32, world.room_half_w - 0.32)
+        oz = (cam_z - loc_x * sy_c + loc_z * cy_c).clamp(-world.room_half_d + 0.32, world.room_half_d - 0.32)
         oy = torch.full((B,), y_pos, device=dev, dtype=torch.float32)
         world.prim_data[:, slot, 0] = kind
         world.prim_data[:, slot, 1] = ox
@@ -182,15 +187,18 @@ def generate_warp3d_vision_batch(
         world.prim_data[:, slot, 4] = he[0]
         world.prim_data[:, slot, 5] = he[1]
         world.prim_data[:, slot, 6] = he[2]
-        world.prim_data[:, slot, 7] = rgb[0]
-        world.prim_data[:, slot, 8] = rgb[1]
-        world.prim_data[:, slot, 9] = rgb[2]
+        if isinstance(rgb, Tensor):
+            world.prim_data[:, slot, 7:10] = rgb
+        else:
+            world.prim_data[:, slot, 7] = rgb[0]
+            world.prim_data[:, slot, 8] = rgb[1]
+            world.prim_data[:, slot, 9] = rgb[2]
         world.prim_data[:, slot, 10] = float(tex_id)
         world.prim_data[:, slot, 11] = present * float(flags)
         if kind == PRIM_SLATTED_FENCE:
             world.prim_data[:, slot, 14] = 0.22
         if kind == PRIM_PARTNER_HEAD:
-            world.prim_data[:, slot, 12] = torch.from_numpy(rng.uniform(0.0, 2.0 * math.pi, size=B).astype(np.float32)).to(dev)
+            world.prim_data[:, slot, 12] = torch.from_numpy(rng.uniform(-math.pi, math.pi, size=B).astype(np.float32)).to(dev)
         obj_xyz = torch.stack([ox, oy, oz], dim=-1)
         bxy, in_fov, depth = _project_world_to_foveated_bearing(
             obj_xyz, cam_xyz, cam_yaw, cam_pitch,
@@ -203,15 +211,27 @@ def generate_warp3d_vision_batch(
         return obj_xyz, vis, present
 
     # Slot 0: food (red sphere)
-    _place_obj(0, CLASS_FOOD, PRIM_SPHERE, (0.24, 0.24, 0.24), (0.94, 0.20, 0.18), 0, 0.24, p_present=0.62, z_range=(0.1, 1.9), x_range=(-1.4, 1.4))
+    _place_obj(0, CLASS_FOOD, PRIM_SPHERE, (0.24, 0.24, 0.24), (0.94, 0.20, 0.18), 0, 0.24, p_present=0.62, z_range=(0.55, 2.5), x_range=(-1.35, 1.35))
     # Slot 1: drink (blue cylinder)
-    _place_obj(1, CLASS_DRINK, PRIM_CYLINDER, (0.18, 0.30, 0.0), (0.18, 0.48, 0.94), 3, 0.30, p_present=0.62, z_range=(0.2, 2.0), x_range=(-1.5, 1.5))
+    _place_obj(1, CLASS_DRINK, PRIM_CYLINDER, (0.18, 0.30, 0.0), (0.18, 0.48, 0.94), 3, 0.30, p_present=0.62, z_range=(0.60, 2.6), x_range=(-1.45, 1.45))
     # Slot 2: door/barrier (slatted wooden fence)
-    _place_obj(2, CLASS_DOOR, PRIM_SLATTED_FENCE, (0.62, 0.36, 0.04), (0.64, 0.46, 0.28), 2, 0.36, p_present=0.55, z_range=(0.2, 1.9), x_range=(-1.5, 1.5))
+    _place_obj(2, CLASS_DOOR, PRIM_SLATTED_FENCE, (0.62, 0.36, 0.04), (0.64, 0.46, 0.28), 2, 0.36, p_present=0.58, z_range=(0.65, 2.6), x_range=(-1.40, 1.40))
     # Slot 3: switch (emissive yellow box)
-    _place_obj(3, CLASS_SWITCH, PRIM_BOX, (0.18, 0.22, 0.18), (0.98, 0.78, 0.18), 0, 0.22, p_present=0.58, flags=FLAG_SOLID | FLAG_VISIBLE | FLAG_EMISSIVE, z_range=(0.1, 2.0), x_range=(-1.5, 1.5))
-    # Slots 4..7: partner marmoset (head + torso + L/R white ear-tufts)
-    p_xyz, p_vis, p_pres = _place_obj(4, CLASS_PARTNER, PRIM_PARTNER_HEAD, (0.16, 0.16, 0.16), (0.79, 0.65, 0.53), 0, 0.50, p_present=0.60, z_range=(0.2, 2.0), x_range=(-1.4, 1.4))
+    _place_obj(3, CLASS_SWITCH, PRIM_BOX, (0.18, 0.22, 0.18), (0.98, 0.78, 0.18), 0, 0.22, p_present=0.58, flags=FLAG_SOLID | FLAG_VISIBLE | FLAG_EMISSIVE, z_range=(0.55, 2.6), x_range=(-1.45, 1.45))
+    # Slots 4..7: partner marmoset (dual-fur Momo/Pip coats + yaw-rotated white ear-tufts!)
+    is_pip = torch.from_numpy((rng.random(B) < 0.5).astype(np.float32)).to(dev)[:, None]
+    momo_face = torch.tensor([0.79, 0.65, 0.53], device=dev, dtype=torch.float32)
+    pip_face = torch.tensor([0.80, 0.70, 0.66], device=dev, dtype=torch.float32)
+    momo_fur = torch.tensor([0.64, 0.46, 0.30], device=dev, dtype=torch.float32)
+    pip_fur = torch.tensor([0.58, 0.54, 0.64], device=dev, dtype=torch.float32)
+    p_face_rgb = (1.0 - is_pip) * momo_face + is_pip * pip_face
+    p_fur_rgb = (1.0 - is_pip) * momo_fur + is_pip * pip_fur
+    p_xyz, p_vis, p_pres = _place_obj(
+        4, CLASS_PARTNER, PRIM_PARTNER_HEAD, (0.16, 0.16, 0.16), p_face_rgb, 0, 0.50,
+        p_present=0.68, z_range=(0.45, 2.35), x_range=(-1.30, 1.30),
+    )
+    pyaw = world.prim_data[:, 4, 12]
+    cpy, spy = torch.cos(pyaw), torch.sin(pyaw)
     # Partner torso
     world.prim_data[:, 5, 0] = PRIM_CYLINDER
     world.prim_data[:, 5, 1] = p_xyz[:, 0]
@@ -219,17 +239,15 @@ def generate_warp3d_vision_batch(
     world.prim_data[:, 5, 3] = p_xyz[:, 2]
     world.prim_data[:, 5, 4] = 0.125
     world.prim_data[:, 5, 5] = 0.18
-    world.prim_data[:, 5, 7] = 0.62
-    world.prim_data[:, 5, 8] = 0.46
-    world.prim_data[:, 5, 9] = 0.34
+    world.prim_data[:, 5, 7:10] = p_fur_rgb
     world.prim_data[:, 5, 10] = 5
     world.prim_data[:, 5, 11] = p_pres * float(FLAG_SOLID | FLAG_VISIBLE)
-    # Partner white ear-tufts
+    # Partner white ear-tufts rotated accurately by partner yaw
     for si, dx in ((6, -0.155), (7, 0.155)):
         world.prim_data[:, si, 0] = PRIM_SPHERE
-        world.prim_data[:, si, 1] = p_xyz[:, 0] + dx
+        world.prim_data[:, si, 1] = p_xyz[:, 0] + dx * cpy
         world.prim_data[:, si, 2] = 0.535
-        world.prim_data[:, si, 3] = p_xyz[:, 2]
+        world.prim_data[:, si, 3] = p_xyz[:, 2] - dx * spy
         world.prim_data[:, si, 4] = 0.072
         world.prim_data[:, si, 7] = 0.95
         world.prim_data[:, si, 8] = 0.94
@@ -429,6 +447,7 @@ class EmbodiedMarmoset3D:
         reward_signal: float = 0.0,
         head_pitch_curr: float = 0.0,
         head_yaw_curr: float = 0.0,
+        schema_hint: Optional[str] = None,
     ) -> Dict[str, object]:
         """Step closed-loop perception -> memory -> neuromod -> XOR cache -> 3D motor command."""
         self.step_count += 1
@@ -578,6 +597,8 @@ class EmbodiedMarmoset3D:
             opal_g = self.brain.opal.go.detach().cpu().numpy().astype(np.float64)
             opal_n = self.brain.opal.nogo.detach().cpu().numpy().astype(np.float64)
             logits += 0.20 * (opal_g[: len(ACTIONS_3D)] - opal_n[: len(ACTIONS_3D)])
+            if schema_hint and schema_hint in ACTIONS_3D:
+                logits[ACTIONS_3D.index(schema_hint)] += 0.35
         logits -= logits.max()
         p_model = np.exp(logits) / np.sum(np.exp(logits))
         conf = float(p_model.max())

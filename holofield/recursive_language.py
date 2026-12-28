@@ -63,6 +63,8 @@ LEXICON_3D_EXTRA: Tuple[str, ...] = (
     "safe",
     "come",
     "caution",
+    "momo",
+    "pip",
 )
 
 RECURSIVE_ROLES: Tuple[str, ...] = (
@@ -98,6 +100,8 @@ EXTRA_WORD_ROLE: Dict[str, str] = {
     "safe": "ATTR",
     "come": "ACT",
     "caution": "ATTR",
+    "momo": "WHO",
+    "pip": "WHO",
 }
 
 FORCE_TYPES: Tuple[str, ...] = ("ASSERT", "ASK", "CMD", "GREET")
@@ -547,7 +551,7 @@ def ground_3d_telemetry_to_utterance(
     tick: int = 0,
 ) -> Dict[str, object]:
     """Generate a truthful 3D-grounded utterance strictly from EmbodiedMarmoset3D telemetry."""
-    speaker = str(telem.get("name", "Marmoset-A"))
+    speaker = str(telem.get("name", "Momo"))
     action = str(telem.get("action", "EXPLORE_SCAN"))
     top_raw = telem.get("top_classes", [])
     top = list(top_raw) if isinstance(top_raw, list) else []

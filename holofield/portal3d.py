@@ -22,6 +22,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import math
+import os
 import secrets
 import threading
 import time
@@ -163,10 +164,10 @@ class InteractiveWorld3D:
             self.motor_policy = mp
             self.motor3d_weights_loaded = True
         self.brain_3d_a = EmbodiedMarmoset3D(
-            "Marmoset-A", vision3d=self.vision3d, motor_policy=self.motor_policy, seed=self.seed, device=dev
+            "Momo", vision3d=self.vision3d, motor_policy=self.motor_policy, seed=self.seed, device=dev
         )
         self.brain_3d_b = EmbodiedMarmoset3D(
-            "Marmoset-B", vision3d=self.vision3d, motor_policy=self.motor_policy, seed=self.seed + 17, device=dev
+            "Pip", vision3d=self.vision3d, motor_policy=self.motor_policy, seed=self.seed + 17, device=dev
         )
         if self.checkpoint_dir is not None:
             self.brain_3d_a.load_checkpoint(self.checkpoint_dir / "brain_3d_a.json")
@@ -189,6 +190,26 @@ class InteractiveWorld3D:
         self._custom_aliases_3d: Dict[str, Tuple[str, ...]] = {}
         self._last_action_a: str = ""
         self._last_action_b: str = ""
+        if self.checkpoint_dir is not None:
+            pbkc_path = self.checkpoint_dir / "moram.pbkc"
+            if pbkc_path.exists():
+                try:
+                    self.moram.import_pbkc(pbkc_path)
+                except Exception:
+                    pass
+            aliases_path = self.checkpoint_dir / "aliases_3d.json"
+            if aliases_path.exists():
+                try:
+                    loaded_aliases = json.loads(aliases_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded_aliases, dict):
+                        for aw, toks in loaded_aliases.items():
+                            if isinstance(toks, list) and toks:
+                                clean_toks = tuple(str(t).strip().lower() for t in toks if str(t).strip())
+                                if clean_toks:
+                                    self.codec_3d.register_alias_geodesic(str(aw), clean_toks)
+                                    self._custom_aliases_3d[str(aw)] = clean_toks
+                except Exception:
+                    pass
         self.cct_kelvin: float = 5500.0
         self.camera_mode: CameraMode = "spectator"
         self.cam_pos: Tuple[float, float, float] = (0.0, 1.35, -2.55)
@@ -196,7 +217,7 @@ class InteractiveWorld3D:
         self.cam_pitch: float = -0.26
 
         self.marm_a = MarmosetAvatar3D(
-            name="Marmoset-A",
+            name="Momo",
             owner_group=1,
             pos=(-0.78, 0.0, 0.72),
             body_yaw=math.pi * 0.85,
@@ -205,7 +226,7 @@ class InteractiveWorld3D:
             tail_rgb=(0.42, 0.34, 0.28),
         )
         self.marm_b = MarmosetAvatar3D(
-            name="Marmoset-B",
+            name="Pip",
             owner_group=2,
             pos=(0.82, 0.0, 0.78),
             body_yaw=-math.pi * 0.85,
@@ -329,8 +350,17 @@ class InteractiveWorld3D:
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
         self.brain_3d_a.save_checkpoint(self.checkpoint_dir / "brain_3d_a.json")
         self.brain_3d_b.save_checkpoint(self.checkpoint_dir / "brain_3d_b.json")
+        self.moram.export_pbkc(self.checkpoint_dir / "moram.pbkc")
+        aliases_path = self.checkpoint_dir / "aliases_3d.json"
+        tmp_a = aliases_path.with_suffix(".tmp")
+        with open(tmp_a, "w", encoding="utf-8") as fh:
+            json.dump({k: list(v) for k, v in self._custom_aliases_3d.items()}, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_a, 0o600)
+        os.replace(tmp_a, aliases_path)
         self.brain_world.save_checkpoint()
-        return {"ok": True, "dir": str(self.checkpoint_dir)}
+        return {"ok": True, "dir": str(self.checkpoint_dir), "moram_facts": int(self.moram.fact_count)}
 
     def _apply_motor(
         self,
@@ -639,6 +669,26 @@ class InteractiveWorld3D:
             )
         return out
 
+    def _query_schema_hint(self, brain_3d: EmbodiedMarmoset3D) -> Optional[str]:
+        telem = brain_3d.last_telemetry
+        if not telem or self.moram.fact_count == 0:
+            return None
+        goal = "drink" if float(telem.get("thirst", 0.0)) > float(telem.get("hunger", 0.0)) else "food"
+        top = telem.get("top_classes", [])
+        rel_b = "center"
+        obs_ahead = False
+        if isinstance(top, list):
+            for c in top:
+                if isinstance(c, dict):
+                    nm = str(c.get("name", ""))
+                    if nm == "door" and abs(float(c.get("bx", 0.0))) < 0.35:
+                        obs_ahead = True
+                    if nm == goal:
+                        bx = float(c.get("bx", 0.0))
+                        rel_b = "left" if bx < -0.22 else ("right" if bx > 0.22 else "center")
+        hit = self.schema_compiler.query_action(goal, rel_b, obs_ahead, "normal")
+        return hit[0] if hit is not None else None
+
     def step(self, dt: float = 0.08, step_brain: bool = True) -> Dict[str, object]:
         self._tick += 1
         t = self._tick * dt
@@ -655,18 +705,22 @@ class InteractiveWorld3D:
                 self.visitor.held_kind = ""
 
         if self.closed_loop_3d:
-            # Strict pixel-only closed loop + tactile bumper + genuine homeostatic reward
+            # Strict pixel-only closed loop + tactile bumper + genuine homeostatic reward + live MoRAM schema hint
+            hint_a = self._query_schema_hint(self.brain_3d_a)
+            hint_b = self._query_schema_hint(self.brain_3d_b)
             ta = self.brain_3d_a.perceive_and_act(
                 self._eye_a_l, self._eye_a_r, self._vel_a,
                 dt=dt, prelinguistic_only=self.prelinguistic_only,
                 bumped=self._bumped_a, reward_signal=self._reward_a,
                 head_pitch_curr=self.marm_a.head_pitch, head_yaw_curr=self.marm_a.head_yaw,
+                schema_hint=hint_a,
             )
             tb = self.brain_3d_b.perceive_and_act(
                 self._eye_b_l, self._eye_b_r, self._vel_b,
                 dt=dt, prelinguistic_only=self.prelinguistic_only,
                 bumped=self._bumped_b, reward_signal=self._reward_b,
                 head_pitch_curr=self.marm_b.head_pitch, head_yaw_curr=self.marm_b.head_yaw,
+                schema_hint=hint_b,
             )
             vax, vay, vaz, self._bumped_a = self._apply_motor(self.marm_a, self.marm_b, ta["motor"], dt)  # type: ignore[arg-type]
             vbx, vby, vbz, self._bumped_b = self._apply_motor(self.marm_b, self.marm_a, tb["motor"], dt)  # type: ignore[arg-type]
@@ -1048,8 +1102,8 @@ _PORTAL3D_HTML = """<!doctype html>
     <div class="row">
       <button onclick="setMode('spectator')" id="m-spectator" class="active">Spectator Fly-Cam</button>
       <button onclick="setMode('visitor')" id="m-visitor">Enter as Visitor</button>
-      <button onclick="setMode('eye_a')" id="m-eye_a">Marmoset-A Eyes</button>
-      <button onclick="setMode('eye_b')" id="m-eye_b">Marmoset-B Eyes</button>
+      <button onclick="setMode('eye_a')" id="m-eye_a">Momo Eyes</button>
+      <button onclick="setMode('eye_b')" id="m-eye_b">Pip Eyes</button>
       <button onclick="doControl('toggle')" id="btn-pause">Pause</button>
       <button onclick="doControl('speed')" id="btn-speed">Speed: 1×</button>
       <button onclick="doControl('toggle_prelinguistic')" id="btn-pre">Mode: Language</button>
@@ -1062,7 +1116,7 @@ _PORTAL3D_HTML = """<!doctype html>
       <svg id="gaze-svg" viewBox="0 0 512 320" preserveAspectRatio="none"></svg>
     </div>
     <div>
-      <div class="mut" style="margin-bottom:4px;">Live Stereo Retina Strip: A-L | A-R &nbsp;&nbsp; B-L | B-R</div>
+      <div class="mut" style="margin-bottom:4px;">Live Stereo Retina Strip: Momo (L|R) &nbsp;&nbsp; Pip (L|R)</div>
       <img id="eyes" alt="Marmoset Stereo Eyes" src="/api/3d/eyes" />
     </div>
     <div class="row" style="justify-content:space-between;">
@@ -1101,8 +1155,8 @@ _PORTAL3D_HTML = """<!doctype html>
     <div class="row">
       <select id="chat-tgt">
         <option value="both">Both</option>
-        <option value="A">Marmoset-A</option>
-        <option value="B">Marmoset-B</option>
+        <option value="A">Momo</option>
+        <option value="B">Pip</option>
       </select>
       <input type="text" id="chat-in" placeholder="hello / go food / word := red fruit" onkeydown="if(event.key==='Enter')sendChat()" />
       <button onclick="sendChat()">Send</button>
@@ -1276,7 +1330,8 @@ function renderGazeOverlay(s) {
     const rMain = g.focus_label ? 12 : 8;
     parts.push(`<circle class="gaze-pulse" cx="${tx.toFixed(1)}" cy="${ty.toFixed(1)}" r="${rMain}" fill="none" stroke="${col}" stroke-width="2" />`);
     parts.push(`<circle cx="${tx.toFixed(1)}" cy="${ty.toFixed(1)}" r="3" fill="${col}" />`);
-    const txt = g.focus_label ? `${g.id} · ${g.focus_label} ${Math.round(g.focus_prob * 100)}%` : `${g.id} · scan`;
+    const lbl = g.name || g.id;
+    const txt = g.focus_label ? `${lbl} · ${g.focus_label} ${Math.round(g.focus_prob * 100)}%` : `${lbl} · scan`;
     const pw = Math.max(54, txt.length * 6.4 + 10);
     const lx = Math.max(6, Math.min(506 - pw, tx - pw / 2));
     const ly = ty > 28 ? ty - 30 : ty + 16;
@@ -1323,7 +1378,7 @@ function buildBar(label, val, color) {
 function buildAttnCard(side, b) {
   const isA = side === "A";
   const accent = isA ? "#f0b429" : "#b388ff";
-  const name = (b && b.name) ? b.name : (isA ? "Marmoset-A" : "Marmoset-B");
+  const name = (b && b.name) ? b.name : (isA ? "Momo" : "Pip");
   const action = (b && b.action) ? String(b.action) : "WARMUP";
   const shortAct = action.replace("APPROACH_", "GO ").replace("DETOUR_OBSTACLE", "DETOUR").replace("TRACK_PARTNER", "PARTNER").replace("EXPLORE_SCAN", "SCAN");
   const detMap = {};
@@ -1385,7 +1440,7 @@ function renderPortalUI(s) {
   const chatNearBottom = (log.scrollHeight - log.scrollTop - log.clientHeight) < 40;
   log.innerHTML = (s.dialogue || []).map(d => {
     const sp = String(d.speaker || "");
-    const cls = sp === "Human" ? "human" : (sp.endsWith("A") ? "a" : "b");
+    const cls = sp === "Human" ? "human" : ((sp === "Momo" || sp.endsWith("A")) ? "a" : "b");
     const hasTk = d.tick !== undefined && d.tick !== null;
     const tkVal = hasTk ? Number(d.tick) : null;
     const isPin = hasTk && pinnedTick !== null && tkVal === pinnedTick;
@@ -1396,7 +1451,7 @@ function renderPortalUI(s) {
   if (chatNearBottom && pinnedTick === null) log.scrollTop = log.scrollHeight;
 
   document.getElementById("pose-info").textContent =
-    `A ${JSON.stringify(s.marm_a.pos)} | B ${JSON.stringify(s.marm_b.pos)} | Visitor present=${s.visitor.present} ${JSON.stringify(s.visitor.pos)}`;
+    `Momo ${JSON.stringify(s.marm_a.pos)} | Pip ${JSON.stringify(s.marm_b.pos)} | Visitor present=${s.visitor.present} ${JSON.stringify(s.visitor.pos)}`;
   document.getElementById("btn-pre").textContent = s.prelinguistic_only ? "Mode: Pre-Ling (P0-P5)" : "Mode: Language";
   const spBtn = document.getElementById("btn-speed");
   if (spBtn && s.slow_mode !== undefined) spBtn.textContent = s.slow_mode ? "Speed: 0.5×" : "Speed: 1×";
@@ -1427,7 +1482,7 @@ function renderPortalUI(s) {
   const prevScroll = blog.scrollTop;
   blog.innerHTML = (s.attention_log || []).map(e => {
     const sp = String(e.speaker || "");
-    const cls = sp === "Visitor" ? "visitor" : (sp.endsWith("A") ? "a" : "b");
+    const cls = sp === "Visitor" ? "visitor" : ((sp === "Momo" || sp.endsWith("A")) ? "a" : "b");
     const tk = (e.tick !== undefined) ? `<span class="tk">[${e.tick}]</span>` : "";
     if (sp === "Visitor") {
       return `<div class="msg ${cls}">${tk}<b>Visitor</b> [${esc(e.action)}] ${esc(e.event || e.seen)}</div>`;

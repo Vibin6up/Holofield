@@ -381,6 +381,65 @@ class ProductKeyMoRAM:
         os.replace(tmp, out)
         return out
 
+    def import_pbkc(self, path: str | Path) -> int:
+        """Load a `PBKC0001` binary cartridge into this `ProductKeyMoRAM` (zero SVD)."""
+        p = Path(path)
+        if not p.exists():
+            return 0
+        raw = p.read_bytes()
+        if len(raw) < _HEADER_SIZE:
+            raise ValueError(f"Truncated PBKC cartridge: {p}")
+        magic, version, n_half, slot_dim, n_entries = struct.unpack_from(_HEADER_FMT, raw, 0)
+        if magic != PBKC_MAGIC or version != 1:
+            raise ValueError(f"Invalid PBKC cartridge header: {magic!r} v{version}")
+        if int(n_half) != self.n_half or int(slot_dim) != self.slot_dim:
+            raise ValueError(
+                f"PBKC shape mismatch: file=({n_half}, {slot_dim}) vs moram=({self.n_half}, {self.slot_dim})"
+            )
+        off = _HEADER_SIZE
+        c_count = self.n_half * self.half_dim
+        c_bytes = c_count * 4
+        self.C1 = np.frombuffer(raw, dtype=np.float32, count=c_count, offset=off).reshape(
+            self.n_half, self.half_dim
+        ).copy()
+        off += c_bytes
+        self.C2 = np.frombuffer(raw, dtype=np.float32, count=c_count, offset=off).reshape(
+            self.n_half, self.half_dim
+        ).copy()
+        off += c_bytes
+        self.buckets.clear()
+        self.tombstones.clear()
+        self.fact_count = 0
+        rec_size = 12 + self.slot_dim * 8
+        loaded = 0
+        for idx in range(int(n_entries)):
+            pos = off + idx * rec_size
+            if pos + rec_size > len(raw):
+                break
+            bid, kid = struct.unpack_from("<IQ", raw, pos)
+            k_v = np.frombuffer(raw, dtype=np.float32, count=self.slot_dim, offset=pos + 12).copy()
+            v_v = np.frombuffer(raw, dtype=np.float32, count=self.slot_dim, offset=pos + 12 + self.slot_dim * 4).copy()
+            b = self.buckets.get(int(bid))
+            if b is None:
+                b = _BucketState(slot_dim=self.slot_dim)
+                self.buckets[int(bid)] = b
+            if b.write(int(kid), k_v, v_v, max_slots=max(self.max_slots_per_bucket, 16)):
+                self.fact_count += 1
+                loaded += 1
+        return loaded
+
+    @classmethod
+    def load_pbkc(cls, path: str | Path, max_slots_per_bucket: int = 4) -> "ProductKeyMoRAM":
+        """Instantiate a `ProductKeyMoRAM` directly from a `PBKC0001` cartridge file."""
+        p = Path(path)
+        raw = p.read_bytes()
+        magic, version, n_half, slot_dim, _ = struct.unpack_from(_HEADER_FMT, raw, 0)
+        if magic != PBKC_MAGIC or version != 1:
+            raise ValueError(f"Invalid PBKC cartridge header: {magic!r} v{version}")
+        moram = cls(n_half=int(n_half), slot_dim=int(slot_dim), max_slots_per_bucket=max_slots_per_bucket)
+        moram.import_pbkc(p)
+        return moram
+
 
 class MmapPBKCCartridge:
     """Read-only mmap `.pbkc` cartridge with COW delta overlay & 64 KiB tombstone filter."""
