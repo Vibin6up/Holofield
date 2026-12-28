@@ -210,7 +210,9 @@ def _serialize_brain(brain: MarmosetBrain) -> Dict[str, object]:
                 "shape": list(brain.sleep.astro.buf.shape),
                 "data": brain.sleep.astro.buf.reshape(-1).tolist(),
             },
+            "m_astro": brain.sleep.astro.m_astro.tolist(),
         },
+        "neuromod": brain.neuromod.state_dict(),
         "last_speech": brain.last_speech,
         "last_da_rpe": float(brain.last_da_rpe),
         "last_vigilance": float(brain.last_vigilance),
@@ -277,6 +279,14 @@ def _restore_brain(brain: MarmosetBrain, data: Dict[str, object]) -> None:
     arr = np.array(ab["data"], dtype=np.float32).reshape(tuple(int(x) for x in ab["shape"]))
     n_a = min(int(arr.shape[0]), int(brain.sleep.astro.buf.shape[0]))
     brain.sleep.astro.buf[:n_a] = arr[:n_a]
+    m_raw = sl.get("m_astro")  # type: ignore[union-attr]
+    if isinstance(m_raw, list):
+        m_arr = np.array(m_raw, dtype=np.float32)
+        n_ma = min(int(m_arr.shape[0]), int(brain.sleep.astro.m_astro.shape[0]))
+        brain.sleep.astro.m_astro[:n_ma] = m_arr[:n_ma]
+    nm_raw = data.get("neuromod")
+    if isinstance(nm_raw, dict):
+        brain.neuromod.load_state_dict(nm_raw)
 
     brain.last_speech = str(data.get("last_speech", ""))
     brain.last_da_rpe = float(data.get("last_da_rpe", 0.0))  # type: ignore[arg-type]

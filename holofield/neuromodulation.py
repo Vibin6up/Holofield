@@ -26,8 +26,9 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Dict, List, Tuple
+from typing import Dict, List, Sequence, Tuple
 
+import numpy as np
 import torch
 from torch import Tensor
 
@@ -152,7 +153,13 @@ class OpALStarGate:
             return 0.0
         return self.richness_s * (mu - 0.5)
 
-    def update(self, action_idx: int, da_rpe: float, eligibility: float = 1.0) -> None:
+    def update(
+        self,
+        action_idx: int,
+        da_rpe: float,
+        eligibility: float = 1.0,
+        zeta_override: float | None = None,
+    ) -> None:
         if eligibility <= 0.0:
             return
         g_val = float(self.go[action_idx].item())
@@ -161,8 +168,21 @@ class OpALStarGate:
         n_next = n_val + self.alpha_n * n_val * (-da_rpe) * eligibility
         self.go[action_idx] = max(self.eps, min(self.g_max, g_next))
         self.nogo[action_idx] = max(self.eps, min(self.g_max, n_next))
-        self.eta_pos = self.zeta * self.eta_pos + (1.0 if da_rpe > 0.0 else 0.0)
-        self.eta_neg = self.zeta * self.eta_neg + (1.0 if da_rpe <= 0.0 else 0.0)
+        z = self.zeta if zeta_override is None else max(0.05, min(1.0, float(zeta_override)))
+        self.eta_pos = z * self.eta_pos + (1.0 if da_rpe > 0.0 else 0.0)
+        self.eta_neg = z * self.eta_neg + (1.0 if da_rpe <= 0.0 else 0.0)
+
+    def apply_ne_reset(self, ne_level: float) -> None:
+        """Contract Beta meta-critic & Go/No-Go inertia toward neutral prior on NE spike."""
+        ne = max(0.0, min(1.0, float(ne_level)))
+        if ne <= 0.0:
+            return
+        k_meta = 0.75 * ne
+        self.eta_pos = (1.0 - k_meta) * self.eta_pos + k_meta * 2.0
+        self.eta_neg = (1.0 - k_meta) * self.eta_neg + k_meta * 2.0
+        k_act = 0.45 * ne
+        self.go.mul_(1.0 - k_act).add_(k_act * 1.0)
+        self.nogo.mul_(1.0 - k_act).add_(k_act * 1.0)
 
     def action_value(self, action_idx: int) -> float:
         r = self.rho
@@ -287,6 +307,320 @@ def cerebello_striatal_precision(beta_0: float, cerebellar_err_norm: float) -> f
     return beta_0 / (1.0 + cerebellar_err_norm * cerebellar_err_norm)
 
 
+class NeuromodulatorQuadrant:
+    """Exact 32-byte packed 4-neuromodulator quadrant state (Yu & Dayan 2005; Harkin et al. Nature 2025).
+
+    Packed FP32[8] layout (32 B; combined with 56 B m_astro on 14-ganglion brains = 88 B total):
+      [0] ach               — expected uncertainty, gates WaveBus ENCODE vs RETRIEVE
+      [1] ne                — unexpected uncertainty (hazard ratio), triggers autonomous resets
+      [2] serotonin         — prospective value tonic level (Harkin Nature 2025)
+      [3] expected_err_ema  — slow baseline prediction error (damped during NE spikes)
+      [4] hazard_ema        — smoothed Bayesian surprise hazard ratio
+      [5] value_ema         — slow baseline state value
+      [6] gamma_rl          — 5-HT-modulated temporal discount in [0.65, 0.97]
+      [7] beta_n_scale      — 5-HT-modulated patience/No-Go scale in [0.80, 1.20]
+    """
+
+    def __init__(self) -> None:
+        self.buf = np.zeros((8,), dtype=np.float32)
+        self.reset()
+
+    def reset(self) -> None:
+        self.buf[0] = 0.50  # ach
+        self.buf[1] = 0.00  # ne
+        self.buf[2] = 0.50  # serotonin
+        self.buf[3] = 0.15  # expected_err_ema
+        self.buf[4] = 0.00  # hazard_ema
+        self.buf[5] = 0.00  # value_ema
+        self.buf[6] = 0.90  # gamma_rl
+        self.buf[7] = 1.00  # beta_n_scale
+
+    @property
+    def nbytes(self) -> int:
+        return int(self.buf.nbytes)
+
+    @property
+    def ach(self) -> float:
+        return float(self.buf[0])
+
+    @property
+    def ne(self) -> float:
+        return float(self.buf[1])
+
+    @property
+    def serotonin(self) -> float:
+        return float(self.buf[2])
+
+    @property
+    def expected_err_ema(self) -> float:
+        return float(self.buf[3])
+
+    @property
+    def hazard_ema(self) -> float:
+        return float(self.buf[4])
+
+    @property
+    def value_ema(self) -> float:
+        return float(self.buf[5])
+
+    @property
+    def gamma_rl(self) -> float:
+        return float(self.buf[6])
+
+    @property
+    def beta_n_scale(self) -> float:
+        return float(self.buf[7])
+
+    def update(
+        self,
+        pred_err: float,
+        value_now: float = 0.0,
+        drive_cost: float = 0.0,
+        surprise_shock: float = 0.0,
+        alpha_exp: float = 0.08,
+        alpha_val: float = 0.10,
+    ) -> Dict[str, float]:
+        """Update ACh, NE, and 5-HT from current prediction error, shock, value, and drive cost."""
+        abs_err = abs(float(pred_err))
+        denom = max(0.08, float(self.buf[3]))
+        hazard = (abs_err + max(0.0, float(surprise_shock))) / denom
+        ne = max(0.0, min(1.0, 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, 1.8 * (hazard - 2.2)))))))
+        # Suppress slow expected-uncertainty baseline poisoning during acute NE spikes
+        lr_exp = alpha_exp * (1.0 - 0.85 * ne)
+        exp_new = max(0.04, (1.0 - lr_exp) * float(self.buf[3]) + lr_exp * abs_err)
+        ach = max(0.10, min(0.95, 0.25 + 0.70 * (exp_new / (exp_new + 0.35))))
+        haz_ema = 0.75 * float(self.buf[4]) + 0.25 * hazard
+
+        # Harkin et al. (Nature 2025): prospective value coding drives 5-HT -> gamma_rl
+        v_now = float(value_now)
+        v_ema_new = (1.0 - alpha_val) * float(self.buf[5]) + alpha_val * v_now
+        prospective = v_ema_new + 0.60 * (v_now - v_ema_new) - 0.50 * max(0.0, float(drive_cost))
+        serotonin = 1.0 / (1.0 + math.exp(-max(-12.0, min(12.0, 1.5 * prospective))))
+        gamma_rl = 0.65 + 0.32 * serotonin
+        beta_n_scale = 0.80 + 0.40 * serotonin
+
+        self.buf[0] = np.float32(ach)
+        self.buf[1] = np.float32(ne)
+        self.buf[2] = np.float32(serotonin)
+        self.buf[3] = np.float32(exp_new)
+        self.buf[4] = np.float32(haz_ema)
+        self.buf[5] = np.float32(v_ema_new)
+        self.buf[6] = np.float32(gamma_rl)
+        self.buf[7] = np.float32(beta_n_scale)
+        return {
+            "ach": ach,
+            "ne": ne,
+            "serotonin": serotonin,
+            "gamma_rl": gamma_rl,
+            "beta_n_scale": beta_n_scale,
+            "hazard": hazard,
+        }
+
+    def state_dict(self) -> Dict[str, object]:
+        return {"buf": self.buf.tolist()}
+
+    def load_state_dict(self, data: Dict[str, object]) -> None:
+        raw = data.get("buf")
+        if isinstance(raw, list) and len(raw) == 8:
+            self.buf[:] = np.array([float(x) for x in raw], dtype=np.float32)
+
+
+class BeliefSuccessorFeatures:
+    """Belief-space Successor Features & GPI (Barreto et al., NeurIPS 2017; exact 4 KiB M_SR)."""
+
+    def __init__(
+        self,
+        d_phi: int = 32,
+        alpha_sr: float = 0.15,
+        alpha_w: float = 0.10,
+    ) -> None:
+        self.d_phi = int(d_phi)
+        self.alpha_sr = float(alpha_sr)
+        self.alpha_w = float(alpha_w)
+        self.M_sr = torch.eye(self.d_phi, dtype=torch.float32)  # 32*32*4 = 4,096 B exact
+        self.w_reward = torch.zeros((self.d_phi,), dtype=torch.float32)
+
+    @property
+    def nbytes(self) -> int:
+        return int(self.M_sr.numel() * self.M_sr.element_size())
+
+    def reset(self) -> None:
+        self.M_sr.copy_(torch.eye(self.d_phi, dtype=torch.float32))
+        self.w_reward.zero_()
+
+    def _fit_phi(self, phi: Tensor) -> Tensor:
+        p = phi.detach().to(dtype=torch.float32, device=self.M_sr.device).reshape(-1)
+        if p.numel() == self.d_phi:
+            return p
+        out = torch.zeros((self.d_phi,), dtype=torch.float32, device=self.M_sr.device)
+        n = min(self.d_phi, int(p.numel()))
+        out[:n] = p[:n]
+        return out
+
+    def predict_psi(self, phi: Tensor) -> Tensor:
+        """Predict discounted expected future features psi(s) = M_SR @ phi(s)."""
+        return self.M_sr @ self._fit_phi(phi)
+
+    def value(self, phi: Tensor, w_drive: Tensor | None = None) -> float:
+        """Evaluate linear belief value V(s) = <M_SR @ phi(s), w_drive>."""
+        w = self.w_reward if w_drive is None else self._fit_phi(w_drive)
+        return float(torch.dot(self.predict_psi(phi), w).item())
+
+    def td_update(
+        self,
+        phi_curr: Tensor,
+        phi_next: Tensor,
+        r_imm: float,
+        gamma_rl: float = 0.90,
+        w_drive: Tensor | None = None,
+    ) -> Dict[str, float]:
+        """Local TD(0) update to M_SR (and w_reward) with zero BPTT."""
+        with torch.no_grad():
+            p_c = self._fit_phi(phi_curr)
+            p_n = self._fit_phi(phi_next)
+            w = self.w_reward if w_drive is None else self._fit_phi(w_drive)
+            psi_c = self.M_sr @ p_c
+            psi_n = self.M_sr @ p_n
+            v_curr = float(torch.dot(psi_c, w).item())
+            v_next = float(torch.dot(psi_n, w).item())
+            g = max(0.0, min(0.99, float(gamma_rl)))
+            td_err = float(r_imm) + g * v_next - v_curr
+
+            denom = max(1.0, float((p_c * p_c).sum().item()))
+            sr_delta = p_c + g * psi_n - psi_c
+            self.M_sr.add_((self.alpha_sr / denom) * torch.outer(sr_delta, p_c))
+            self.M_sr.clamp_(-8.0, 8.0)
+
+            if w_drive is None:
+                r_err = float(r_imm) - float(torch.dot(p_c, self.w_reward).item())
+                if abs(float(r_imm)) > 1e-8 or abs(r_err) > 1e-6:
+                    self.w_reward.add_((self.alpha_w / denom) * r_err * p_c)
+                    self.w_reward.clamp_(-4.0, 4.0)
+
+            return {
+                "v_curr": v_curr,
+                "v_next": v_next,
+                "td_err": td_err,
+                "sr_err_norm": float(sr_delta.norm().item()),
+            }
+
+    def gpi_select(self, candidate_phis: Dict[str, Tensor], w_drive: Tensor) -> Tuple[str, float]:
+        """Generalized Policy Improvement selection maximizing <psi(phi), w_drive>."""
+        best_key = ""
+        best_val = -1e18
+        for k, phi in candidate_phis.items():
+            v = self.value(phi, w_drive)
+            if v > best_val:
+                best_val = v
+                best_key = k
+        return best_key, best_val
+
+
+class OptionEligibilityRing:
+    """Write-protected 4-slot event-gated semi-MDP option eligibility ring (< 1 KiB)."""
+
+    def __init__(self, max_slots: int = 4, feat_dim: int = 32, max_age: int = 36) -> None:
+        self.max_slots = int(max(1, max_slots))
+        self.feat_dim = int(max(1, feat_dim))
+        self.max_age = int(max(1, max_age))
+        # Pre-allocated fixed tensor buffers: 4 * feat_dim * 4 + 4 * 4 * 4 bytes (< 1 KiB)
+        self.ctx_buf = torch.zeros((self.max_slots, self.feat_dim), dtype=torch.float32)
+        # meta columns: [active_flag, start_step, last_step, count]
+        self.meta = torch.zeros((self.max_slots, 4), dtype=torch.float32)
+        self._tags: List[str] = [""] * self.max_slots
+        self._word_indices: List[List[int]] = [[] for _ in range(self.max_slots)]
+
+    @property
+    def nbytes(self) -> int:
+        return int(self.ctx_buf.numel() * self.ctx_buf.element_size() + self.meta.numel() * self.meta.element_size())
+
+    def reset(self) -> None:
+        self.ctx_buf.zero_()
+        self.meta.zero_()
+        self._tags = [""] * self.max_slots
+        self._word_indices = [[] for _ in range(self.max_slots)]
+
+    def active_count(self) -> int:
+        return int((self.meta[:, 0] > 0.5).sum().item())
+
+    def open_option(
+        self,
+        tag: str,
+        step: int,
+        ctx_feat: Tensor,
+        word_indices: Sequence[int],
+    ) -> int:
+        """Open a write-protected option slot (never evicted by ordinary non-option ticks)."""
+        self.expire_old(step)
+        slot = -1
+        for i in range(self.max_slots):
+            if float(self.meta[i, 0].item()) < 0.5:
+                slot = i
+                break
+        if slot < 0:
+            # Recycle oldest active slot only when all 4 protected slots are occupied
+            slot = int(torch.argmin(self.meta[:, 1]).item())
+        vec = ctx_feat.detach().to(dtype=torch.float32, device="cpu").reshape(-1)
+        self.ctx_buf[slot].zero_()
+        n = min(self.feat_dim, int(vec.numel()))
+        self.ctx_buf[slot, :n] = vec[:n]
+        self.meta[slot, 0] = 1.0
+        self.meta[slot, 1] = float(step)
+        self.meta[slot, 2] = float(step)
+        self.meta[slot, 3] = float(len(word_indices))
+        self._tags[slot] = str(tag)
+        self._word_indices[slot] = [int(w) for w in word_indices]
+        return slot
+
+    def expire_old(self, step: int) -> int:
+        """Release expired slots older than max_age."""
+        expired = 0
+        for i in range(self.max_slots):
+            if float(self.meta[i, 0].item()) > 0.5 and (int(step) - int(self.meta[i, 1].item())) > self.max_age:
+                self.meta[i].zero_()
+                self.ctx_buf[i].zero_()
+                self._tags[i] = ""
+                self._word_indices[i] = []
+                expired += 1
+        return expired
+
+    def release_on_boundary(
+        self,
+        tag: str,
+        step: int,
+        da_rpe: float,
+        gamma_rl: float = 0.92,
+    ) -> List[Dict[str, object]]:
+        """Release matching option slots when event boundary fires and return discounted credits."""
+        self.expire_old(step)
+        out: List[Dict[str, object]] = []
+        g = max(0.0, min(0.99, float(gamma_rl)))
+        for i in range(self.max_slots):
+            if float(self.meta[i, 0].item()) < 0.5:
+                continue
+            slot_tag = self._tags[i]
+            if tag != "ANY" and slot_tag != tag:
+                continue
+            start_step = int(self.meta[i, 1].item())
+            dt = max(1, int(step) - start_step)
+            credit = float(da_rpe) * (g ** dt)
+            out.append(
+                {
+                    "slot": i,
+                    "tag": slot_tag,
+                    "ctx": self.ctx_buf[i].clone(),
+                    "word_indices": list(self._word_indices[i]),
+                    "credit": credit,
+                    "dt": dt,
+                }
+            )
+            self.meta[i].zero_()
+            self.ctx_buf[i].zero_()
+            self._tags[i] = ""
+            self._word_indices[i] = []
+        return out
+
+
 __all__ = [
     "YagishitaEligibilityTrace",
     "HomeostaticDrives",
@@ -296,4 +630,7 @@ __all__ = [
     "G3FWaveTraceBuffer",
     "closed_form_efe",
     "cerebello_striatal_precision",
+    "NeuromodulatorQuadrant",
+    "BeliefSuccessorFeatures",
+    "OptionEligibilityRing",
 ]

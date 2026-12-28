@@ -70,7 +70,9 @@ from holofield.growth import (
 from holofield.llm_bridge import LLMBridgeConfig, QwenHolofieldBridge
 from holofield.verify import SheafEpistemicArbitrator
 from holofield.vision import render_binocular_eye_views
+from holofield.neuromodulation import compute_vta_rpe
 from holofield.neuromodulation import compute_vta_rpe, tashiro_rem_survival
+from holofield.sleep_controller import EpisodicTransition
 
 WorldMode = Literal["autonomous", "scripted"]
 ControlMode = Literal["contingent", "yoked", "mute"]
@@ -267,6 +269,15 @@ class DualMarmosetWorld:
         if brain.sleep.inbox:
             try:
                 brain.sleep.run_nrem_shy(use_shy=True)
+            except Exception:
+                pass
+        # Active bidirectional EVB-prioritized NREM-SWR replay over episodic ring
+        if brain.sleep.episodic_ring:
+            try:
+                brain.sleep.run_nrem_evb_replay(
+                    current_phi=agent.last_belief_phi,
+                    gamma_rl=brain.neuromod.gamma_rl,
+                )
             except Exception:
                 pass
         # Track real multi-sleep vocal drift coherence via PythagoreanDriftTracker (detached CPU FP32)
@@ -829,6 +840,12 @@ class DualMarmosetWorld:
     def _step_autonomous(self) -> Dict[str, object]:
         self.step_num += 1
         t = self.step_num
+        self.agent_a._last_step_seen = t
+        self.agent_b._last_step_seen = t
+        phi_prev_a = self.agent_a.last_belief_phi.clone()
+        phi_prev_b = self.agent_b.last_belief_phi.clone()
+        prev_known_door_a = self.agent_a.belief.known_door_color
+        prev_known_door_b = self.agent_b.belief.known_door_color
         self.brain_a.sleep.mode = "WAKE"
         self.brain_b.sleep.mode = "WAKE"
         self.brain_a.drives.step_metabolism(dh=0.012, dt=0.016)
@@ -983,6 +1000,14 @@ class DualMarmosetWorld:
             self.brain_b.last_sheaf_outlier = str(s_rep_b["outlier"])
             self.brain_b.last_sheaf_temp_scale = float(s_rep_b["temp_scale"])
             self.agent_b.decode_partner_utterance(text_a, tuple(self.brain_a.position))
+            if prev_known_door_b is None and self.agent_b.belief.known_door_color is not None:
+                phi_b_ep = self.agent_b.encode_belief_phi(ctx_b)
+                v_cb = self.agent_b.sf.value(phi_prev_b)
+                v_nb = self.agent_b.sf.value(phi_b_ep)
+                td_ep = compute_vta_rpe(0.0, 0.0, v_curr=v_cb, v_next=v_nb + 0.35, gamma_rl=self.brain_b.neuromod.gamma_rl)
+                da_b += max(0.0, td_ep)
+                self.agent_b.sf.td_update(phi_prev_b, phi_b_ep, r_imm=0.25, gamma_rl=self.brain_b.neuromod.gamma_rl)
+                self.agent_b.apply_option_ring_credit("EPISTEMIC_ANSWER", t, max(0.15, td_ep))
             # Honest strict grounding: >= 2/3 of emitted words must match live perceptual targets
             frac_a = sum(1 for w in words_a if w in targets_a) / float(max(1, len(words_a)))
             hit_a = frac_a >= 0.66
@@ -999,6 +1024,14 @@ class DualMarmosetWorld:
             self.brain_a.last_sheaf_outlier = str(s_rep_a["outlier"])
             self.brain_a.last_sheaf_temp_scale = float(s_rep_a["temp_scale"])
             self.agent_a.decode_partner_utterance(text_b, tuple(self.brain_b.position))
+            if prev_known_door_a is None and self.agent_a.belief.known_door_color is not None:
+                phi_a_ep = self.agent_a.encode_belief_phi(ctx_a)
+                v_ca = self.agent_a.sf.value(phi_prev_a)
+                v_na = self.agent_a.sf.value(phi_a_ep)
+                td_ep = compute_vta_rpe(0.0, 0.0, v_curr=v_ca, v_next=v_na + 0.35, gamma_rl=self.brain_a.neuromod.gamma_rl)
+                da_a += max(0.0, td_ep)
+                self.agent_a.sf.td_update(phi_prev_a, phi_a_ep, r_imm=0.25, gamma_rl=self.brain_a.neuromod.gamma_rl)
+                self.agent_a.apply_option_ring_credit("EPISTEMIC_ANSWER", t, max(0.15, td_ep))
             frac_b = sum(1 for w in words_b if w in targets_b) / float(max(1, len(words_b)))
             hit_b = frac_b >= 0.66
             self._pending_feedback.append({"deliver_step": t + 2, "speaker_agent": self.agent_b, "words": words_b, "hit": hit_b, "frac": frac_b})
@@ -1091,6 +1124,8 @@ class DualMarmosetWorld:
                     else:
                         da_b += 0.75
                         prag_rpe_b += 0.75
+                    self.agent_a.apply_option_ring_credit("DOOR_UNLOCK", t, 0.75)
+                    self.agent_b.apply_option_ring_credit("DOOR_UNLOCK", t, 0.75)
                     self.milestones.append({"step": t, "text": f"{br.name} ACTIVATED COOP SWITCH -> GATES OPEN"})
                     if len(self.milestones) > 100:
                         self.milestones = self.milestones[-100:]
@@ -1128,6 +1163,8 @@ class DualMarmosetWorld:
                         else:
                             da_b += 0.90
                             prag_rpe_b += 0.85
+                        self.agent_a.apply_option_ring_credit("DOOR_UNLOCK", t, 0.90)
+                        self.agent_b.apply_option_ring_credit("DOOR_UNLOCK", t, 0.90)
                         if self.enable_rule_flips and self.doors_opened > 0 and self.doors_opened % 4 == 0:
                             self.flip_lever_rule()
                     else:
@@ -1175,6 +1212,8 @@ class DualMarmosetWorld:
                     prag_rpe_a += 0.70
                     prag_rpe_b += 0.70
                     event = "COOP_BARTER"
+                    self.agent_a.apply_option_ring_credit("COOP_BARTER", t, 0.55)
+                    self.agent_b.apply_option_ring_credit("COOP_BARTER", t, 0.55)
                 elif partner_dist < 2.2:
                     self.agent_a.belief.partner_needs_food = False
             if self.agent_b.belief.partner_needs_drink:
@@ -1189,6 +1228,8 @@ class DualMarmosetWorld:
                     prag_rpe_a += 0.70
                     prag_rpe_b += 0.70
                     event = "COOP_BARTER"
+                    self.agent_a.apply_option_ring_credit("COOP_BARTER", t, 0.55)
+                    self.agent_b.apply_option_ring_credit("COOP_BARTER", t, 0.55)
                 elif partner_dist < 2.2:
                     self.agent_b.belief.partner_needs_drink = False
 
@@ -1306,6 +1347,33 @@ class DualMarmosetWorld:
         actual_vb = [self.brain_b.position[0] - prev_pos_b[0], self.brain_b.position[1] - prev_pos_b[1]]
         self.brain_a.torus.step_velocity(actual_va)
         self.brain_b.torus.step_velocity(actual_vb)
+        # Update belief-space SF&GPI, 4-neuromodulator quadrant & episodic SWR ring
+        for ag_i, br_i, phi_p, act_i, da_i, ctx_i in (
+            (self.agent_a, self.brain_a, phi_prev_a, act_a, da_a, ctx_a),
+            (self.agent_b, self.brain_b, phi_prev_b, act_b, da_b, ctx_b),
+        ):
+            phi_n = ag_i.encode_belief_phi(ctx_i)
+            v_c = ag_i.sf.value(phi_p)
+            br_i.neuromod.update(
+                pred_err=ag_i.last_cb_err_norm,
+                value_now=v_c,
+                drive_cost=br_i.drives.drive_cost(),
+            )
+            ag_i.sf.td_update(phi_p, phi_n, r_imm=da_i, gamma_rl=br_i.neuromod.gamma_rl)
+            if abs(da_i) > 0.02 or (t % 4 == 0):
+                br_i.sleep.record_transition(
+                    EpisodicTransition(
+                        step=t,
+                        tap_name="dorsal_where",
+                        phi_s=phi_p,
+                        action=act_i,
+                        r_imm=da_i,
+                        phi_next=phi_n,
+                        da_rpe=da_i,
+                        source_tag="SELF_PERCEPT",
+                    )
+                )
+
         self.brain_a.step_brain(saliences=sal_a, velocity=None, wm_hold=wm_hold_a)
         self.brain_b.step_brain(saliences=sal_b, velocity=None, wm_hold=wm_hold_b)
         self.brain_a.last_da_rpe = da_a
@@ -1434,6 +1502,12 @@ class DualMarmosetWorld:
         """Legacy scripted 24-tick verification choreography (explicit opt-in only)."""
         self.step_num += 1
         t = self.step_num
+        self.agent_a._last_step_seen = t
+        self.agent_b._last_step_seen = t
+        phi_prev_a = self.agent_a.last_belief_phi.clone()
+        phi_prev_b = self.agent_b.last_belief_phi.clone()
+        prev_known_door_a = self.agent_a.belief.known_door_color
+        prev_known_door_b = self.agent_b.belief.known_door_color
         self.brain_a.drives.step_metabolism(dh=0.014, dt=0.018)
         self.brain_b.drives.step_metabolism(dh=0.018, dt=0.013)
         self.brain_a.sleep.astro.accumulate_wake(bus_energy=0.45, cf_err_sq=0.18, r_sync=0.65, dt=1.0)

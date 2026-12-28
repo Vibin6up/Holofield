@@ -38,7 +38,7 @@ from holofield.evidence_ledger import EvidenceLedger
 from holofield.hemispheres import DualHemisphereController
 from holofield.holon import Holon
 from holofield.holosphere import Holosphere, HolosphereConfig, ManifoldKind
-from holofield.neuromodulation import HomeostaticDrives, OpALStarGate
+from holofield.neuromodulation import HomeostaticDrives, NeuromodulatorQuadrant, OpALStarGate
 from holofield.sleep_controller import HomeostaticSleepController
 from holofield.spinor_math import poincare_to_su2_cayley, quat_conj, quat_mul
 from holofield.vision import VISION_CLASSES, BinocularS2VisualCortex, encode_rgb_b64
@@ -227,6 +227,7 @@ class MarmosetBrain:
         self.last_wave_samples: List[float] = [0.0] * 64
         self.last_wave_energy: float = 0.0
         self.drives = HomeostaticDrives()
+        self.neuromod = NeuromodulatorQuadrant()
         self.opal = OpALStarGate(n_actions=8)
         self.torus = ToroidalGridAttractor(spatial_dim=spatial_dim)
 
@@ -304,7 +305,12 @@ class MarmosetBrain:
 
     @property
     def active_core_bytes(self) -> int:
-        total = self.wave_bus.fast_bus_bytes + self.sleep.astro.nbytes
+        total = (
+            self.wave_bus.fast_bus_bytes
+            + self.sleep.astro.nbytes
+            + self.sleep.astro.metaplasticity_nbytes
+            + self.neuromod.nbytes
+        )
         for g in self.ganglia.values():
             total += g.core_bytes
         for h in self.holons.values():
@@ -492,11 +498,17 @@ class MarmosetBrain:
         # Run lightweight single damped update per ganglion modulated by late-Wake A1R adenosine
         # and optional Gao (2020) task-adaptive timescale stretching on rich_club_core ganglia
         # Strictly torch.no_grad(): live closed-loop stepping must NEVER chain autograd graphs.
+        ne_now = self.neuromod.ne
+        ach_now = self.neuromod.ach
+        if ne_now > 0.55:
+            self.wave_bus.flush_slow_on_ne(ne_now)
         tens_acc = 0.0
         with torch.no_grad():
             for idx, spec in enumerate(self.specs):
                 g = self.ganglia[spec.name]
                 j_mult, gamma_mult = self.sleep.astro.a1r_modulation(idx)
+                if spec.name == "granular_pfc_planner" and ne_now > 0.55:
+                    gamma_mult *= (1.0 + 1.25 * ne_now)
                 s_val = float(sal.get(spec.name, 0.15))
                 if g.cp_state != "PNN_LOCKED":
                     if wm_hold is not None and spec.role_tier == "rich_club_core":
@@ -575,6 +587,7 @@ class MarmosetBrain:
                 saliences=sal,
                 ganglion_indices=self.ganglion_index,
                 precomputed_winners=(winners, gains),
+                ach_level=ach_now,
             )
             self.last_phase = wb_stats.phase
             self.last_order_r = wb_stats.order_parameter_r
@@ -666,6 +679,12 @@ class MarmosetBrain:
             "wave_energy": round(self.last_wave_energy, 4),
             "wave_samples": list(self.last_wave_samples),
             "da_rpe": round(self.last_da_rpe, 3),
+            "neuromod": {
+                "ach": round(self.neuromod.ach, 3),
+                "ne": round(self.neuromod.ne, 3),
+                "serotonin": round(self.neuromod.serotonin, 3),
+                "gamma_rl": round(self.neuromod.gamma_rl, 3),
+            },
             "drives": {
                 "hunger": round(self.drives.hunger, 3),
                 "thirst": round(self.drives.thirst, 3),

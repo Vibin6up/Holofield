@@ -45,6 +45,8 @@ from holofield.grounded_language import (
     rsa_select_utterance,
 )
 from holofield.neuromodulation import (
+    BeliefSuccessorFeatures,
+    OptionEligibilityRing,
     YagishitaEligibilityTrace,
     cerebello_striatal_precision,
     closed_form_efe,
@@ -185,6 +187,10 @@ class AutonomousMarmosetAgent:
         # Unscripted babble-to-grounded context->word policy weights (zero optimizer bloat)
         self.w_vocal = torch.randn((CTX_DIM, len(self.vocab)), generator=self.rng, dtype=torch.float32) * 0.02
         self.vocal_trace = YagishitaEligibilityTrace((CTX_DIM, len(self.vocab)), alpha_rise=0.25, alpha_slow=0.72)
+        self.sf = BeliefSuccessorFeatures(d_phi=32)
+        self.option_ring = OptionEligibilityRing(max_slots=4, feat_dim=CTX_DIM, max_age=36)
+        self.last_belief_phi: Tensor = torch.zeros((32,), dtype=torch.float32)
+        self._last_step_seen: int = 0
 
         # Neural readout from Holospheres (SU(2), h3) + all 3 Holons into spoken utterances
         self.w_neural_vocal = torch.zeros((NEURAL_VOCAL_DIM, len(self.vocab)), dtype=torch.float32)
@@ -437,6 +443,7 @@ class AutonomousMarmosetAgent:
         self.last_cb_pred = None
         self.vocal_trace.reset()
         self.neural_vocal_trace.reset()
+        self.option_ring.reset()
         self.vocal_habituation.zero_()
         self.recent_utterances.clear()
         self.last_spoken_ctx = None
@@ -455,6 +462,9 @@ class AutonomousMarmosetAgent:
         self.w_cb.zero_()
         self.vocal_trace = YagishitaEligibilityTrace((CTX_DIM, len(self.vocab)), alpha_rise=0.25, alpha_slow=0.72)
         self.neural_vocal_trace = YagishitaEligibilityTrace((NEURAL_VOCAL_DIM, len(self.vocab)), alpha_rise=0.25, alpha_slow=0.72)
+        self.sf.reset()
+        self.option_ring.reset()
+        self.last_belief_phi.zero_()
         self.last_neural_feat = torch.zeros((NEURAL_VOCAL_DIM,), dtype=torch.float32)
         self.human_reliability = SourceReliabilityTracker(alpha=4.0, beta=1.0)
         self.brain.human_reliability = self.human_reliability.reliability
@@ -922,6 +932,28 @@ class AutonomousMarmosetAgent:
             self.vocal_habituation[w_idx] += 1.7 if is_social_alias else 1.0
         self.vocal_trace.step(torch.outer(ctx, mask))
         self.neural_vocal_trace.step(torch.outer(self.last_neural_feat, mask))
+        # Register event-gated semi-MDP option slots for epistemic queries & cooperative commands
+        if any(w in ("where", "?") for w in chosen):
+            self.option_ring.open_option(
+                tag="EPISTEMIC_ANSWER",
+                step=self._last_step_seen,
+                ctx_feat=ctx,
+                word_indices=[self.word_to_idx[w] for w in chosen],
+            )
+        elif any(w in ("key", "door", "press") for w in chosen):
+            self.option_ring.open_option(
+                tag="DOOR_UNLOCK",
+                step=self._last_step_seen,
+                ctx_feat=ctx,
+                word_indices=[self.word_to_idx[w] for w in chosen],
+            )
+        elif any(w in ("food", "drink", "hungry", "thirsty") for w in chosen):
+            self.option_ring.open_option(
+                tag="COOP_BARTER",
+                step=self._last_step_seen,
+                ctx_feat=ctx,
+                word_indices=[self.word_to_idx[w] for w in chosen],
+            )
         self.last_emitted_mask = mask
         self.last_emitted_words = list(chosen)
         self.recent_utterances.append(text)
@@ -930,6 +962,57 @@ class AutonomousMarmosetAgent:
         self.last_spoken_ctx = ctx.clone()
 
         return text, chosen
+
+    def encode_belief_phi(self, ctx: Tensor | None = None) -> Tensor:
+        """Build deterministic 32-D normalized belief feature vector for SF&GPI."""
+        phi = torch.zeros((32,), dtype=torch.float32)
+        src = self.last_ctx if ctx is None else ctx
+        n_c = min(20, int(src.numel()))
+        if n_c > 0:
+            phi[:n_c] = src.detach().to(dtype=torch.float32).reshape(-1)[:n_c]
+        phi[20] = 1.0 if self.belief.known_door_color == "red" else 0.0
+        phi[21] = 1.0 if self.belief.known_door_color == "blue" else 0.0
+        phi[22] = 1.0 if self.target_key_color() is not None else 0.0
+        phi[23] = 1.0 if self.belief.partner_pos is not None else 0.0
+        phi[24] = float(self.brain.drives.hunger)
+        phi[25] = float(self.brain.drives.thirst)
+        phi[26] = 1.0 if self.belief.held_item == "food" else 0.0
+        phi[27] = 1.0 if self.belief.held_item == "drink" else 0.0
+        phi[28] = 1.0 if self.belief.partner_needs_food else 0.0
+        phi[29] = 1.0 if self.belief.partner_needs_drink else 0.0
+        phi[30] = 1.0 if self.belief.believed_lever_rule == "INVERT_COLOR" else 0.0
+        phi[31] = max(0.0, min(1.0, 1.0 - 0.25 * float(self.belief.partner_uncertainty)))
+        nrm = float(phi.norm().item())
+        if nrm > 1e-6:
+            phi = phi / nrm
+        self.last_belief_phi = phi.detach()
+        return self.last_belief_phi
+
+    def apply_option_ring_credit(self, tag: str, step: int, da_rpe: float) -> float:
+        """Release matching event-gated OptionEligibilityRing slots into w_vocal."""
+        released = self.option_ring.release_on_boundary(
+            tag=tag,
+            step=step,
+            da_rpe=da_rpe,
+            gamma_rl=self.brain.neuromod.gamma_rl,
+        )
+        if not released:
+            return 0.0
+        vp_idx = self.brain.ganglion_index.get("vocal_text_production", 0)
+        astro_scale = self.brain.sleep.astro.effective_lr_scale(vp_idx, ne_level=self.brain.neuromod.ne)
+        total_credit = 0.0
+        with torch.no_grad():
+            for item in released:
+                credit = float(item["credit"])
+                total_credit += abs(credit)
+                ctx_s = item["ctx"].to(dtype=self.w_vocal.dtype, device=self.w_vocal.device)
+                for w_idx in item["word_indices"]:
+                    if 0 <= int(w_idx) < self.w_vocal.shape[1]:
+                        self.w_vocal[:, int(w_idx)].add_((self.eta_vocal * astro_scale * credit) * ctx_s)
+            self.w_vocal.clamp_(-3.5, 3.5)
+            col_norms = self.w_vocal.norm(dim=0, keepdim=True).clamp_min(2.6)
+            self.w_vocal.mul_(2.6 / col_norms)
+        return total_credit
 
     def apply_delayed_vocal_feedback(
         self,
@@ -952,7 +1035,9 @@ class AutonomousMarmosetAgent:
         # Update vocal weights purely through delayed eligibility * signed RPE (zero autograd)
         with torch.no_grad():
             eff_rpe = da_rpe
-            self.w_vocal = (self.w_vocal + self.eta_vocal * eff_rpe * elig).detach()
+            vp_idx = self.brain.ganglion_index.get("vocal_text_production", 0)
+            astro_scale = self.brain.sleep.astro.effective_lr_scale(vp_idx, ne_level=self.brain.neuromod.ne)
+            self.w_vocal = (self.w_vocal + (self.eta_vocal * astro_scale * eff_rpe) * elig).detach()
             self.w_vocal.clamp_(-3.5, 3.5)
             col_norms = self.w_vocal.norm(dim=0, keepdim=True).clamp_min(2.6)
             self.w_vocal.mul_(2.6 / col_norms)
@@ -965,11 +1050,17 @@ class AutonomousMarmosetAgent:
                     if b_val > max_boost:
                         max_boost = b_val
             neural_vocal_mult = min(2.25, 1.0 + 0.5 * max_boost)
-            self.w_neural_vocal = (self.w_neural_vocal + (0.45 * self.eta_vocal * neural_vocal_mult * eff_rpe) * n_elig).detach()
+            self.w_neural_vocal = (self.w_neural_vocal + (0.45 * self.eta_vocal * astro_scale * neural_vocal_mult * eff_rpe) * n_elig).detach()
             self.w_neural_vocal.clamp_(-2.5, 2.5)
             n_col_norms = self.w_neural_vocal.norm(dim=0, keepdim=True).clamp_min(2.2)
             self.w_neural_vocal.mul_(2.2 / n_col_norms)
-            self.brain.opal.update(action_idx=0, da_rpe=eff_rpe, eligibility=min(1.0, elig_norm))
+            zeta_eff = max(0.25, self.brain.opal.zeta * (1.0 - 0.6 * self.brain.neuromod.ne))
+            self.brain.opal.update(action_idx=0, da_rpe=eff_rpe, eligibility=min(1.0, elig_norm), zeta_override=zeta_eff)
+            # Update slow astrocytic stability shield on rewarded activity
+            if not yoked and eff_rpe > 0.05:
+                self.brain.sleep.astro.update_metaplasticity(
+                    vp_idx, activity=min(1.0, elig_norm), da_pos=eff_rpe, ne_level=self.brain.neuromod.ne
+                )
             # Update 3-factor OMP-1 myelin & immature nursery NMDA survival on rewarded turns
             if not yoked and eff_rpe > 0.05:
                 self._episode_da_pos += eff_rpe
@@ -1276,16 +1367,35 @@ class AutonomousMarmosetAgent:
         prev_obs_id = self.belief.last_rule_obs_id
         self.belief.believed_lever_rule = new_rule
 
-        # Drive an executive state shift so Baldassano detector emits a genuine event boundary
+        # Autonomous NE-driven reset across WaveBus slow context, OpAL*, astrocyte shield,
+        # Yagishita eligibility traces, and PFC event boundary (zero hardcoded rule-shift vector!)
+        nm = self.brain.neuromod.update(
+            pred_err=1.6,
+            value_now=-0.5,
+            drive_cost=self.brain.drives.drive_cost(),
+            surprise_shock=2.0,
+        )
+        ne_val = float(nm["ne"])
+        self.brain.wave_bus.flush_slow_on_ne(ne_val)
+        self.brain.opal.apply_ne_reset(ne_val)
+        self.brain.sleep.astro.unlock_on_ne(ne_val)
+        self.vocal_trace.reset()
+        self.neural_vocal_trace.reset()
+
         pfc = self.brain.ganglia.get("granular_pfc_planner")
         if pfc is not None:
-            shift = torch.zeros_like(pfc.state)
-            if new_rule == "INVERT_COLOR":
-                shift[..., 0], shift[..., 1], shift[..., 2] = -0.55, 0.35, -0.35
+            cur_norm = float(pfc.state.norm(dim=-1).mean().item())
+            if cur_norm < 0.20:
+                reset_s = torch.zeros_like(pfc.state)
+                reset_s[..., 0] = 0.62 * ne_val
             else:
-                shift[..., 0], shift[..., 1], shift[..., 2] = 0.55, -0.35, 0.35
-            pfc.state.copy_(shift)
-            pfc.last_anchor.copy_(shift)
+                unit_s = pfc.state / pfc.state.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+                reset_s = (1.0 - 0.85 * ne_val) * pfc.state - (0.65 * ne_val) * unit_s
+                r_norm = reset_s.norm(dim=-1, keepdim=True)
+                scale = torch.clamp(0.78 / r_norm.clamp_min(1e-6), max=1.0)
+                reset_s = reset_s * scale
+            pfc.state.copy_(reset_s)
+            pfc.last_anchor.copy_(reset_s)
             b_stamp = self.brain.boundary_detector.observe(
                 pfc.state,
                 self.brain.wave_bus.clock,
@@ -1359,6 +1469,7 @@ class AutonomousMarmosetAgent:
             "revision_entry_id": rev_rec.entry_id,
             "boundary_id": b_id,
             "boundary_fired": bool(b_stamp and b_stamp.is_boundary),
+            "ne_level": round(ne_val, 4),
         }
 
     def select_action(

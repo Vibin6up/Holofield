@@ -330,10 +330,18 @@ class HolographicWaveBus(nn.Module):
         load_stretch: float = 1.0,
         force_phase: str | None = None,
         precomputed_winners: Tuple[List[str], Dict[str, float]] | None = None,
+        ach_level: float = 0.5,
     ) -> WaveBusStats:
-        """DIWD two-stage cycle: (1) unitary phase-split interference, (2) decoupled ZOH decay."""
+        """DIWD two-stage cycle: (1) unitary phase-split interference, (2) decoupled ZOH decay.
+
+        ACh modulation (Hasselmo 1999; Yu & Dayan 2005):
+          g_encode = 0.5 + ACh, g_retrieve = 1.5 - ACh (both == 1.0 at default ach_level=0.5).
+        """
         phase = force_phase or self.clock.phase_name
         self.clock.tick(load_stretch=load_stretch)
+        ach_c = max(0.0, min(1.0, float(ach_level)))
+        g_encode = 0.5 + ach_c
+        g_retrieve = 1.5 - ach_c
 
         # Stage 1: Unitary interference with strict biphasic Encode/Retrieve attenuation
         sal = saliences or {k: 1.0 for k in encode_packets}
@@ -353,6 +361,8 @@ class HolographicWaveBus(nn.Module):
                 idx = g_map.get(name, 0)
                 delayed = self.apply_omp1_delay(pkt, idx)
                 shifted = self.apply_traveling_shift(delayed, x_pos=float(idx) / max(1, self.n_ganglia))
+                if g_encode != 1.0:
+                    shifted = shifted * g_encode
                 self.field_fast = self.field_fast + shifted
                 self.field_slow = self.field_slow + 0.25 * shifted
             if holon_retrieve_packet is not None:
@@ -360,8 +370,9 @@ class HolographicWaveBus(nn.Module):
         else:
             # RETRIEVE half-cycle: Holon completions open; external sensory writes attenuated (0.0)
             if holon_retrieve_packet is not None:
-                self.field_fast = self.field_fast + holon_retrieve_packet
-                self.field_slow = self.field_slow + 0.15 * holon_retrieve_packet
+                ret_pkt = holon_retrieve_packet * g_retrieve if g_retrieve != 1.0 else holon_retrieve_packet
+                self.field_fast = self.field_fast + ret_pkt
+                self.field_slow = self.field_slow + 0.15 * ret_pkt
             echo_gain = 0.0
 
         self.last_echo_gain = echo_gain
@@ -387,6 +398,13 @@ class HolographicWaveBus(nn.Module):
             sleep_pressure_delta=p_delta,
             bus_energy=bus_energy,
         )
+
+    def flush_slow_on_ne(self, ne_level: float) -> float:
+        """Autonomous NE-driven flush of stale slow wave context during rule reversals."""
+        ne = max(0.0, min(1.0, float(ne_level)))
+        scale = max(0.0, 1.0 - 0.8 * ne)
+        self.field_slow.mul_(scale)
+        return float(self.field_slow.norm().item())
 
     def update_omp1_myelin(
         self,

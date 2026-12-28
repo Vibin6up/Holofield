@@ -447,13 +447,14 @@ class S2ConvStage(nn.Module):
         *,
         quantize: bool = False,
         k_override: Optional[int] = None,
+        s_init_bc3hw: Optional[Tensor] = None,
     ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
         """Return (settled_s_bc3hw, tens_per_sample, eq_loss, fp_loss, wk_edef_ps)."""
         qf = _q_sym_int8 if quantize else (lambda t: t)
         qs2 = _q_s2_fixed if quantize else (lambda t: t)
         B, C, _, H, W = h_ext_bc3hw.shape
         h_ext = qs2(h_ext_bc3hw)
-        s = h_ext
+        s = h_ext if s_init_bc3hw is None else qs2(s_init_bc3hw)
         dt = self.dt
         damp = math.exp(-(2.0 * self.alpha + 0.5) * dt)
         k_ticks = self.k_ticks if k_override is None else int(k_override)
@@ -483,6 +484,7 @@ class S2ConvStage(nn.Module):
         use_mono = (
             self.use_mono_kernel
             and use_cuda
+            and (s_init_bc3hw is None)
             and C <= 6
             and (H * W) <= 144
             and (C * H * W) <= 768
@@ -585,6 +587,40 @@ class S2ConvStage(nn.Module):
 KadanoffS2Stage = S2ConvStage
 
 
+class S2iPCJFBAdapter(nn.Module):
+    """Lightweight top-down vMF predictive-coding adapter for single-phase S2-iPC-JFB (~1.85 KiB FP16).
+
+    Predicts lower-stage S^2 spin fields from detached higher-stage equilibria:
+      stage2 (d1, 6x6) --1x1 conv--> stage1 (d1, 6x6)
+      stage1 (d1, 6x6) --2x2 deconv-> stage0 (d0, 12x12)
+    """
+
+    def __init__(self, d0: int = 12, d1: int = 15) -> None:
+        super().__init__()
+        self.d0 = int(d0)
+        self.d1 = int(d1)
+        self.pred_2to1 = nn.Conv2d(self.d1, self.d1, kernel_size=1, bias=False)
+        self.pred_1to0 = nn.ConvTranspose2d(self.d1, self.d0, kernel_size=2, stride=2, bias=False)
+        with torch.no_grad():
+            nn.init.eye_(self.pred_2to1.weight.view(self.d1, self.d1))
+            self.pred_2to1.weight.mul_(0.5)
+            nn.init.normal_(self.pred_1to0.weight, mean=0.0, std=0.08)
+
+    @property
+    def fp16_bytes(self) -> int:
+        return int(sum(p.numel() * 2 for p in self.parameters()))
+
+    @staticmethod
+    def tangent_error(pred_nchw: Tensor, target_bc3hw: Tensor) -> Tuple[Tensor, Tensor]:
+        """Project S^2 top-down prediction error onto tangent space T_{s*} S^2."""
+        s_hat = _norm_s2_bc3hw(pred_nchw)
+        s_tgt = target_bc3hw
+        dot = (s_hat * s_tgt).sum(dim=2, keepdim=True)
+        eps = s_hat - dot * s_tgt
+        err_mean = (eps * eps).sum(dim=2).mean()
+        return eps, err_mean
+
+
 class BinocularS2VisualCortex(nn.Module):
     """Native BC3HW pure-physics binocular S^2 visual cortex (S^2-V2.1, 5,656 params default).
 
@@ -610,6 +646,7 @@ class BinocularS2VisualCortex(nn.Module):
         use_mono_kernel: bool = False,
         use_cl30_stereo: bool = False,
         use_boundary_ste: bool = False,
+        enable_ipc_jfb: bool = False,
         seed: int = 37,
     ) -> None:
         super().__init__()
@@ -626,6 +663,7 @@ class BinocularS2VisualCortex(nn.Module):
         self.use_mono_kernel = bool(use_mono_kernel)
         self.use_cl30_stereo = bool(use_cl30_stereo)
         self.use_boundary_ste = bool(use_boundary_ste)
+        self.enable_ipc_jfb = bool(enable_ipc_jfb)
         d0 = self.c0 * 3
         d1 = self.c1 * 3
 
@@ -700,6 +738,9 @@ class BinocularS2VisualCortex(nn.Module):
             self.switch_locked_head.bias.fill_(0.5)
             self.loc_head.weight.normal_(0.0, 0.05)
             self.loc_head.bias.zero_()
+        self.ipc_adapter: Optional[S2iPCJFBAdapter] = (
+            S2iPCJFBAdapter(d0=d0, d1=d1) if self.enable_ipc_jfb else None
+        )
 
     @property
     def core_bytes(self) -> int:
@@ -958,6 +999,150 @@ class BinocularS2VisualCortex(nn.Module):
                     head.bias.add_(lr * 0.25 * e)
                     head.weight.clamp_(-3.0, 3.0)
                     head.bias.clamp_(-3.0, 3.0)
+
+    def online_ipc_jfb_step(
+        self,
+        eye_left: Tensor,
+        eye_right: Tensor,
+        target_vec: Tensor,
+        *,
+        lr: float = 3e-3,
+        lr_pred: float = 5e-3,
+        beta_pc: float = 0.02,
+        ach_level: float = 0.5,
+        astro_scale: float = 1.0,
+        shuffle_trace: bool = False,
+        generator: Optional[torch.Generator] = None,
+    ) -> Dict[str, float]:
+        """Single-phase 1x-forward-cost S2-iPC-JFB online Wake plasticity (no BPTT across K ticks).
+
+        Runs K-1 ticks under no_grad() to obtain detached pre-equilibrium spin fields, then executes
+        1 differentiable tangent-Cayley JFB step per stage with local top-down vMF predictive-coding
+        errors on T_{s*} S^2. Updates parameters in-place without leaving persistent .grad buffers.
+        """
+        if self.ipc_adapter is None:
+            dev = next(self.parameters()).device
+            self.ipc_adapter = S2iPCJFBAdapter(d0=self.c0 * 3, d1=self.c1 * 3).to(device=dev)
+        adapter = self.ipc_adapter
+        B = eye_left.shape[0]
+        d0 = self.c0 * 3
+        d1 = self.c1 * 3
+        k_pre = max(0, self.k_ticks - 1)
+        tgt = target_vec.detach().to(dtype=torch.float32, device=eye_left.device)
+        if tgt.ndim == 1:
+            tgt = tgt.unsqueeze(0).expand(B, -1)
+        if shuffle_trace:
+            # Anti-slop TimeShuffledTrace control: break target-feature correspondence
+            g_dev = generator.device if generator is not None else tgt.device
+            perm = torch.randperm(tgt.numel(), generator=generator, device=g_dev).to(tgt.device)
+            tgt = tgt.reshape(-1)[perm].view_as(tgt)
+
+        # Phase A: detached K-1 forward prefix (zero loop graph retention)
+        with torch.no_grad():
+            eyes_cat = torch.cat([eye_left, eye_right], dim=0).permute(0, 3, 1, 2).contiguous()
+            h0_det = F.conv2d(eyes_cat, self.proj0.weight, self.proj0.bias, stride=2, padding=1)
+            s0_pre = _norm_s2_bc3hw(h0_det)
+            if k_pre > 0:
+                s0_pre, _, _, _, _ = self.stage0(s0_pre, k_override=k_pre)
+            s0_pre = s0_pre.detach()
+
+            m0_pre = 0.5 * (s0_pre[:B] + s0_pre[B:])
+            st_pre = torch.linalg.cross(s0_pre[:B], s0_pre[B:], dim=2)
+            fuse_pre = torch.cat([m0_pre, st_pre], dim=1).view(B, 2 * d0, 12, 12)
+            if self.use_cl30_stereo:
+                dot_pre = (s0_pre[:B] * s0_pre[B:]).sum(dim=2)
+                fuse_pre = torch.cat([fuse_pre, dot_pre], dim=1)
+            h1_det = F.conv2d(fuse_pre, self.proj1.weight, self.proj1.bias, stride=2, padding=1)
+            s1_pre = _norm_s2_bc3hw(h1_det)
+            if k_pre > 0:
+                s1_pre, _, _, _, _ = self.stage1(s1_pre, k_override=k_pre)
+            s1_pre = s1_pre.detach()
+
+            h2_pre_d = F.conv2d(s1_pre.view(B, d1, 6, 6), self.proj2_dw.weight, padding=1, groups=d1)
+            h2_pre = F.conv2d(h2_pre_d, self.proj2_pw.weight, self.proj2_pw.bias)
+            s2_pre = _norm_s2_bc3hw(h2_pre)
+            if k_pre > 0:
+                s2_pre, _, _, _, _ = self.stage2(s2_pre, k_override=k_pre)
+            s2_pre = s2_pre.detach()
+
+        # Phase B: 1-step differentiable tangent-Cayley JFB per stage with spherical anchor blend
+        # (prevents dt^2 attenuation of proj0/1/2 while keeping K-1 ticks strictly detached)
+        with torch.enable_grad():
+            h0_jfb = F.conv2d(eyes_cat, self.proj0.weight, self.proj0.bias, stride=2, padding=1)
+            s0_in = 0.5 * s0_pre + 0.5 * _norm_s2_bc3hw(h0_jfb)
+            s0_in = s0_in / s0_in.norm(dim=2, keepdim=True).clamp_min(1e-6)
+            s0_all, _, _, _, _ = self.stage0(s0_in, k_override=1)
+            s0_l, s0_r = s0_all[:B], s0_all[B:]
+
+            m0 = 0.5 * (s0_l + s0_r)
+            m0_unit = m0 / m0.norm(dim=2, keepdim=True).clamp_min(1e-6)
+            st_vec = torch.linalg.cross(s0_l, s0_r, dim=2)
+            fuse0 = torch.cat([m0, st_vec], dim=1).view(B, 2 * d0, 12, 12)
+            if self.use_cl30_stereo:
+                fuse0 = torch.cat([fuse0, (s0_l * s0_r).sum(dim=2)], dim=1)
+
+            h1_jfb = F.conv2d(fuse0, self.proj1.weight, self.proj1.bias, stride=2, padding=1)
+            s1_in = 0.5 * s1_pre + 0.5 * _norm_s2_bc3hw(h1_jfb)
+            s1_in = s1_in / s1_in.norm(dim=2, keepdim=True).clamp_min(1e-6)
+            s1, _, _, _, _ = self.stage1(s1_in, k_override=1)
+            s1_nchw = s1.view(B, d1, 6, 6)
+
+            h2_d = F.conv2d(s1_nchw, self.proj2_dw.weight, padding=1, groups=d1)
+            h2_jfb = F.conv2d(h2_d, self.proj2_pw.weight, self.proj2_pw.bias)
+            s2_in = 0.5 * s2_pre + 0.5 * _norm_s2_bc3hw(h2_jfb)
+            s2_in = s2_in / s2_in.norm(dim=2, keepdim=True).clamp_min(1e-6)
+            s2, _, _, _, _ = self.stage2(s2_in, k_override=1)
+            s2_nchw = s2.view(B, d1, 6, 6)
+
+            # Local top-down vMF predictive-coding tangent errors (detached targets -> strictly local)
+            pred_1 = adapter.pred_2to1(s2.detach().view(B, d1, 6, 6))
+            _, pc_err1 = adapter.tangent_error(pred_1, s1)
+            pred_0 = adapter.pred_1to0(s1.detach().view(B, d1, 6, 6))
+            _, pc_err0 = adapter.tangent_error(pred_0, m0_unit)
+
+            feat = torch.cat(
+                [s2_nchw.mean(dim=(2, 3)), s2_nchw.amax(dim=(2, 3)), -s2_nchw.amin(dim=(2, 3))],
+                dim=-1,
+            )
+            logits = self.readout(feat)
+            bce = F.binary_cross_entropy_with_logits(logits, tgt)
+            loss = bce + float(beta_pc) * (pc_err0 + pc_err1)
+
+            pred_params = list(adapter.parameters())
+            core_params = [
+                p for p in (
+                    list(self.proj0.parameters())
+                    + list(self.stage0.parameters())
+                    + list(self.proj1.parameters())
+                    + list(self.stage1.parameters())
+                    + list(self.proj2_dw.parameters())
+                    + list(self.proj2_pw.parameters())
+                    + list(self.stage2.parameters())
+                    + list(self.readout.parameters())
+                )
+            ]
+            all_params = core_params + pred_params
+            grads = torch.autograd.grad(loss, all_params, allow_unused=True)
+
+        eff_lr = float(lr) * (0.5 + max(0.0, min(1.0, float(ach_level)))) * max(0.05, float(astro_scale))
+        eff_lr_pred = float(lr_pred) * (0.5 + max(0.0, min(1.0, float(ach_level))))
+        n_core = len(core_params)
+        with torch.no_grad():
+            for i, (p, g) in enumerate(zip(all_params, grads)):
+                if g is None or not torch.isfinite(g).all():
+                    continue
+                g_clip = g.clamp(-5.0, 5.0)
+                step_sz = eff_lr if i < n_core else eff_lr_pred
+                p.add_(-step_sz * g_clip)
+                p.clamp_(-3.0, 3.0)
+
+        return {
+            "loss": float(loss.detach().item()),
+            "bce": float(bce.detach().item()),
+            "pc_err0": float(pc_err0.detach().item()),
+            "pc_err1": float(pc_err1.detach().item()),
+            "eff_lr": eff_lr,
+        }
 
     def decode_pixel_percepts(
         self,
@@ -1237,5 +1422,6 @@ __all__ = [
     "quantize_visual_cortex_w8a8",
     "S2ConvStage",
     "KadanoffS2Stage",
+    "S2iPCJFBAdapter",
     "BinocularS2VisualCortex",
 ]

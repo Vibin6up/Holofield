@@ -116,3 +116,26 @@ Grounded in **Murray (*eLife* 2019 `RFLO`)**, **Bellec, Scherr, et al. (*Nat. Co
 - Yoshida, N., Arikawa, E., Kanazawa, H., & Kuniyoshi, Y. (2024). *PNAS Nexus*, 3(12), pgae540. DOI: `10.1093/pnasnexus/pgae540`.
 - Yoshida, N., Sprekeler, H., & Gutkin, B. (2025). *Curr. Opin. Behav. Sci.*, 66, 101611 (`arXiv:2507.04998`).
 - Zucchet, N., Meier, R., Schug, S., Mujika, A., & Sacramento, J. (2023). *NeurIPS 2023*, 36 (`arXiv:2305.15947`).
+
+---
+
+## 6. Phase 1 Upgrades (`v2.10.0`): Neuromodulator Quadrant, `SF&GPI`, Active Sleep & `S2-iPC-JFB`
+
+1. **4-Neuromodulator Quadrant + Astrocytic Metaplasticity (`+88 B` @ 14 ganglia):**
+   - `NeuromodulatorQuadrant` (`32 B`, FP32[8]) in `holofield/neuromodulation.py` tracks `ACh` (expected uncertainty gating `HolographicWaveBus` `g_encode = 0.5 + ACh`, `g_retrieve = 1.5 - ACh`; neutral `1.0/1.0` at default `0.5`), `NE` (Bayesian hazard ratio driving `flush_slow_on_ne()`, `OpALStarGate.apply_ne_reset()`, `astro.unlock_on_ne()`, `Yagishita` trace reset, and autonomous rule-flip resets in `observe_key_mismatch()` with zero hardcoded rule shift vectors), and `5-HT` (Harkin et al., *Nature* 2025 prospective value modulating `gamma_rl ∈ [0.65, 0.97]` and `beta_n_scale`).
+   - `AstrocytePurinergicState.m_astro` (`56 B` @ 14 ganglia; existing `buf` stays strictly `96 B` @ 12 ganglia) stabilizes rewarded tracts until unlocked by `NE`.
+2. **Belief-Space `SF&GPI` (`4 KiB`) + 4-Slot Event-Gated Option Ring (`448 B < 1 KiB`):**
+   - `BeliefSuccessorFeatures(d_phi=32)` (`M_SR`: `32×32` FP32 = `4,096 B`) supplies `v_curr, v_next` to `compute_vta_rpe()` so epistemic partner answers fire positive TD dopamine at the `Δt = 2` Yagishita peak (`> 0.40`).
+   - `OptionEligibilityRing(max_slots=4, feat_dim=24)` protects delayed communicative intents (`EPISTEMIC_ANSWER`, `DOOR_UNLOCK`, `COOP_BARTER`) from eviction until their matching event boundary releases discounted `γ^(t-t0)` credit.
+3. **Active Bidirectional NREM-SWR + Tag-Selective SHY + 1-Hop Counterfactual REM:**
+   - `HomeostaticSleepController` records detached FP32 CPU transitions in a bounded `256`-entry `episodic_ring`, executes `EVB = Gain × Need` prioritized `REVERSE_SWR` / `FORWARD_SWR` replay (`run_nrem_evb_replay()`), applies `tag_selective_shy_downscale()` with `<= 1e-12` protected drift, and runs 1-hop GHRR Resonator counterfactual REM (`run_active_counterfactual_rem()`) under all **4 hard guards**:
+     1. Depth-1 Grounded Parent Rule (`source_tag == "SELF_PERCEPT"` only),
+     2. `NE == 0` & strict `DREAM_SYNTHETIC` quarantine in `Holon.quarantine_episodes`,
+     3. Resonator cycle-consistency `>= 0.85` + glial plausibility rejector,
+     4. `PythagoreanDriftTracker` (`κ_T <= 2.2`) + `<= 1e-12` anchor non-regression.
+4. **Single-Phase `S2-iPC-JFB` Online Wake Plasticity (`~1.85 KiB` FP16):**
+   - `S2iPCJFBAdapter` (`pred_2to1` `1×1` conv + `pred_1to0` `2×2` deconv; `default` `BinocularS2VisualCortex` stays untouched at `5,656` params) + `online_ipc_jfb_step()` executes a detached `K-1` forward prefix followed by 1 differentiable tangent-Cayley JFB step with spherical midpoint anchor blending and top-down vMF tangent errors (`beta_pc = 0.02` default).
+   - **Verified Shifted-Visual Control (`500` batches, `bs=64`, CUDA, non-zero readout warm-start, `beta_pc=0.01`):**
+     - `S2-iPC-JFB`: **`BCE = 0.4975`, `acc = 75.56%`**
+     - `FrozenBackbone + Adam` (`lr=4e-3`): `BCE = 0.5304`, `acc = 74.32%` (`-0.0329` BCE, **`+1.24 pp`**)
+     - `TimeShuffledTrace`: `BCE = 0.5710`, `acc = 74.29%` (`-0.0735` BCE, **`+1.27 pp`**)

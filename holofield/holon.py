@@ -41,7 +41,7 @@ from torch import Tensor
 
 from holofield.spinor_math import mobius_retraction_sd
 
-SourceTag = Literal["SELF_PERCEPT", "PARTNER_TESTIMONY", "HUMAN_TEACHER", "LLM_PROPOSAL"]
+SourceTag = Literal["SELF_PERCEPT", "PARTNER_TESTIMONY", "HUMAN_TEACHER", "LLM_PROPOSAL", "DREAM_SYNTHETIC"]
 ChannelMaturity = Literal["IMMATURE_NURSERY", "MATURE_ANCHOR"]
 
 
@@ -408,8 +408,8 @@ class Holon:
         )
         v = value.to(dtype=torch.float64).reshape(self.d_out)
 
-        # Sperber epistemic vigilance quarantine: PARTNER_TESTIMONY / LLM_PROPOSAL never write MATURE_ANCHOR
-        if source_tag in ("PARTNER_TESTIMONY", "LLM_PROPOSAL"):
+        # Sperber epistemic vigilance quarantine: untrusted/synthetic tags never write MATURE_ANCHOR
+        if source_tag in ("PARTNER_TESTIMONY", "LLM_PROPOSAL", "DREAM_SYNTHETIC"):
             pid = self._next_proposal_id
             self._next_proposal_id += 1
             rec = {

@@ -27,6 +27,7 @@ import torch
 from torch import Tensor
 
 from holofield.holon import Holon
+from holofield.neuromodulation import BeliefSuccessorFeatures
 from holofield.verify import (
     AnchorEvidenceGate,
     OracleMutationTester,
@@ -62,14 +63,56 @@ class AstrocytePurinergicState:
         self.eta_shy = eta_shy
         self.kappa_a1 = kappa_a1
         self.kappa_gamma = kappa_gamma
-        # Single packed FP32 buffer: 2 * 12 * 4 = 96 bytes exact
+        # Single packed FP32 buffer: 2 * 12 * 4 = 96 bytes exact (MUST stay 96 B!)
         self.buf = np.zeros((n_ganglia, 2), dtype=np.float32)
         self.buf[:, 0] = 1.0  # z_astro initial = 1.0
         self.buf[:, 1] = 0.05  # A(0) baseline adenosine = 0.05
+        # Slow astrocytic metaplasticity stability shield m_astro (+56 B @ 14 ganglia, NE-unlocked)
+        self.m_astro = np.zeros((n_ganglia,), dtype=np.float32)
 
     @property
     def nbytes(self) -> int:
         return int(self.buf.nbytes)
+
+    @property
+    def metaplasticity_nbytes(self) -> int:
+        return int(self.m_astro.nbytes)
+
+    def update_metaplasticity(
+        self,
+        ganglion_idx: int,
+        activity: float,
+        da_pos: float,
+        ne_level: float = 0.0,
+        eta_up: float = 0.08,
+        eta_decay: float = 0.002,
+        ne_unlock: float = 0.75,
+    ) -> float:
+        """Update slow per-ganglion stability shield m_astro in [0, 1] (unlocked by NE)."""
+        idx = int(max(0, min(self.n_ganglia - 1, ganglion_idx)))
+        m = float(self.m_astro[idx])
+        gain = eta_up * max(0.0, float(activity)) * max(0.0, float(da_pos))
+        m_next = m + gain - eta_decay * m
+        ne = max(0.0, min(1.0, float(ne_level)))
+        if ne > 0.0:
+            m_next *= max(0.0, 1.0 - ne_unlock * ne)
+        m_next = max(0.0, min(1.0, m_next))
+        self.m_astro[idx] = np.float32(m_next)
+        return m_next
+
+    def unlock_on_ne(self, ne_level: float, ne_unlock: float = 0.75) -> None:
+        """Globally unlock astrocytic stability shields on unexpected-uncertainty NE spike."""
+        ne = max(0.0, min(1.0, float(ne_level)))
+        if ne <= 0.0:
+            return
+        self.m_astro *= np.float32(max(0.0, 1.0 - ne_unlock * ne))
+
+    def effective_lr_scale(self, ganglion_idx: int, ne_level: float = 0.0) -> float:
+        """Return effective learning-rate multiplier in [0.05, 1.0] (high m_astro shields until NE rises)."""
+        idx = int(max(0, min(self.n_ganglia - 1, ganglion_idx)))
+        m = float(self.m_astro[idx])
+        ne = max(0.0, min(1.0, float(ne_level)))
+        return max(0.05, min(1.0, (1.0 - 0.85 * m) + 0.85 * m * ne))
 
     @property
     def z_astro(self) -> np.ndarray:
@@ -127,6 +170,41 @@ class BufferedEpisode:
     residual: float
     source: str = "ENVIRONMENT_ORACLE"
     gloss: str = ""
+
+
+@dataclass
+class EpisodicTransition:
+    """Compact wake transition entry for bidirectional EVB SWR & 1-hop counterfactual REM."""
+
+    step: int
+    tap_name: str
+    phi_s: Tensor
+    action: int
+    r_imm: float
+    phi_next: Tensor
+    da_rpe: float
+    source_tag: str = "SELF_PERCEPT"
+    raw_key: Tensor | None = None
+    value: Tensor | None = None
+    gloss: str = ""
+
+
+def tag_selective_shy_downscale(
+    weight: Tensor,
+    protected_mask: Tensor | None = None,
+    m_astro_val: float = 0.0,
+    gamma_down: float = 0.04,
+) -> Tuple[Tensor, float]:
+    """Tag-selective SHY downscaling leaving tagged/protected entries bit-exact (<= 1e-12 drift)."""
+    w = weight.detach().clone()
+    m = max(0.0, min(1.0, float(m_astro_val)))
+    scale = 1.0 - max(0.0, min(0.5, float(gamma_down))) * (1.0 - m)
+    if protected_mask is None:
+        return w * scale, 0.0
+    pm = protected_mask.to(dtype=torch.bool, device=w.device)
+    out = torch.where(pm, w, w * scale)
+    drift = float((out[pm] - w[pm]).abs().max().item()) if bool(pm.any().item()) else 0.0
+    return out, drift
 
 
 @dataclass
@@ -220,9 +298,272 @@ class HomeostaticSleepController:
         self.drift_tracker = PythagoreanDriftTracker(max_window=max_drift_window, max_kappa=max_drift_kappa)
         self.receipt_dir = Path(receipt_dir) if receipt_dir is not None else None
         self.inbox: List[BufferedEpisode] = []
+        self.episodic_ring: Deque[EpisodicTransition] = deque(maxlen=256)
+        self.need_sr = BeliefSuccessorFeatures(d_phi=32)
+        self.dream_quarantine: List[Dict[str, object]] = []
         self.cycle_id: int = 0
         self.mode: str = "WAKE"
         self.receipts: List[SleepReceipt] = []
+
+    def record_transition(self, trans: EpisodicTransition) -> None:
+        """Append a detached FP32 CPU transition into the bounded 256-entry episodic ring."""
+        self.episodic_ring.append(
+            EpisodicTransition(
+                step=int(trans.step),
+                tap_name=str(trans.tap_name),
+                phi_s=trans.phi_s.detach().to(dtype=torch.float32, device="cpu").clone(),
+                action=int(trans.action),
+                r_imm=float(trans.r_imm),
+                phi_next=trans.phi_next.detach().to(dtype=torch.float32, device="cpu").clone(),
+                da_rpe=float(trans.da_rpe),
+                source_tag=str(trans.source_tag),
+                raw_key=(
+                    trans.raw_key.detach().to(dtype=torch.float32, device="cpu").clone()
+                    if trans.raw_key is not None
+                    else None
+                ),
+                value=(
+                    trans.value.detach().to(dtype=torch.float32, device="cpu").clone()
+                    if trans.value is not None
+                    else None
+                ),
+                gloss=str(trans.gloss),
+            )
+        )
+
+    def run_nrem_evb_replay(
+        self,
+        current_phi: Tensor | None = None,
+        w_drive: Tensor | None = None,
+        max_sweeps: int = 16,
+        gamma_rl: float = 0.90,
+    ) -> SleepReceipt:
+        """Active bidirectional NREM-SWR replay scored by EVB = Gain x Need (Mattar & Daw 2018)."""
+        self.mode = "NREM"
+        self.cycle_id += 1
+        a_before = self.astro.mean_adenosine
+        if not self.episodic_ring:
+            self.mode = "WAKE"
+            rec = SleepReceipt(
+                cycle_id=self.cycle_id,
+                mode="NREM_EVB",
+                accepted=False,
+                reason="EMPTY_EPISODIC_RING",
+                compaction_ratio=0.0,
+                spawns=0,
+                adenosine_before=a_before,
+                adenosine_after=a_before,
+                extra={"direction": "NONE", "replayed": 0, "mean_evb": 0.0},
+            )
+            return self._record_receipt(rec)
+
+        transitions = list(self.episodic_ring)
+        if current_phi is not None:
+            psi_curr = self.need_sr.predict_psi(current_phi)
+        else:
+            psi_curr = torch.stack([t.phi_s for t in transitions], dim=0).mean(dim=0)
+
+        scored: List[Tuple[float, float, float, int, EpisodicTransition]] = []
+        max_gain = 0.0
+        for idx, tr in enumerate(transitions):
+            gain_k = abs(tr.da_rpe) + abs(tr.r_imm)
+            if gain_k > max_gain:
+                max_gain = gain_k
+            p_s = tr.phi_s
+            if p_s.numel() != psi_curr.numel():
+                buf = torch.zeros_like(psi_curr)
+                n = min(buf.numel(), p_s.numel())
+                buf[:n] = p_s.reshape(-1)[:n]
+                p_s = buf
+            need_k = max(0.05, float(torch.dot(psi_curr, p_s.reshape(-1)).abs().item()))
+            evb_k = gain_k * need_k
+            scored.append((evb_k, gain_k, need_k, idx, tr))
+
+        if max_gain >= 0.35:
+            direction = "REVERSE_SWR"
+            # Prioritize highest EVB, breaking ties backward from recent goal states
+            scored.sort(key=lambda x: (x[0], x[3]), reverse=True)
+        else:
+            direction = "FORWARD_SWR"
+            # Prioritize highest Need, progressing forward temporally
+            scored.sort(key=lambda x: (x[2], -x[3]), reverse=True)
+
+        selected = scored[: max(1, int(max_sweeps))]
+        if direction == "REVERSE_SWR":
+            selected.sort(key=lambda x: x[3], reverse=True)
+        else:
+            selected.sort(key=lambda x: x[3])
+
+        td_err_before = 0.0
+        td_err_after = 0.0
+        evb_sum = 0.0
+        with torch.no_grad():
+            for evb_k, _, _, _, tr in selected:
+                evb_sum += evb_k
+                v_c = self.need_sr.value(tr.phi_s, w_drive=w_drive)
+                v_n = self.need_sr.value(tr.phi_next, w_drive=w_drive)
+                td_err_before += abs(tr.r_imm + gamma_rl * v_n - v_c)
+                self.need_sr.td_update(
+                    tr.phi_s,
+                    tr.phi_next,
+                    r_imm=tr.r_imm,
+                    gamma_rl=gamma_rl,
+                    w_drive=w_drive,
+                )
+                v_c2 = self.need_sr.value(tr.phi_s, w_drive=w_drive)
+                v_n2 = self.need_sr.value(tr.phi_next, w_drive=w_drive)
+                td_err_after += abs(tr.r_imm + gamma_rl * v_n2 - v_c2)
+
+        n_rep = len(selected)
+        mean_evb = evb_sum / float(max(1, n_rep))
+        a_after = self.astro.clear_nrem(dt_nrem=1.2, rho_compacted=min(0.6, 0.04 * n_rep))
+        self.mode = "WAKE"
+        extra: Dict[str, object] = {
+            "direction": direction,
+            "replayed": n_rep,
+            "mean_evb": round(mean_evb, 4),
+            "max_gain": round(max_gain, 4),
+            "td_err_before": round(td_err_before, 4),
+            "td_err_after": round(td_err_after, 4),
+        }
+        rec = SleepReceipt(
+            cycle_id=self.cycle_id,
+            mode="NREM_EVB",
+            accepted=True,
+            reason=f"EVB_{direction}_COMMITTED",
+            compaction_ratio=min(1.0, float(n_rep) / float(max(1, len(transitions)))),
+            spawns=0,
+            adenosine_before=a_before,
+            adenosine_after=a_after,
+            extra=extra,
+        )
+        return self._record_receipt(rec)
+
+    def run_active_counterfactual_rem(
+        self,
+        tap_name: str,
+        parent_a: EpisodicTransition,
+        parent_b: EpisodicTransition,
+        raw_key: Tensor,
+        proposed_value: Tensor,
+        codebook_a: Tensor,
+        codebook_b: Tensor,
+        candidate_composite: Tensor,
+        glial_tension: float,
+        ne_level: float = 0.0,
+        max_glial_tension: float = 0.45,
+        min_cycle_cos: float = 0.85,
+    ) -> SleepReceipt:
+        """1-hop counterfactual PAD/Resonator REM with all 4 hard anti-hallucination guards."""
+        self.mode = "REM"
+        self.cycle_id += 1
+        a_before = self.astro.mean_adenosine
+        snap = self.holon.snapshot()
+
+        def _reject(reason: str, extra: Dict[str, object] | None = None) -> SleepReceipt:
+            self.holon.restore(snap)
+            self.mode = "WAKE"
+            rec = SleepReceipt(
+                cycle_id=self.cycle_id,
+                mode="REM_CF",
+                accepted=False,
+                reason=reason,
+                compaction_ratio=0.0,
+                spawns=0,
+                adenosine_before=a_before,
+                adenosine_after=self.astro.mean_adenosine,
+                extra=extra or {},
+            )
+            return self._record_receipt(rec)
+
+        # Guard 1: Depth-1 Grounded Parent Rule (forbids dream-of-dream recursion)
+        if parent_a.source_tag != "SELF_PERCEPT" or parent_b.source_tag != "SELF_PERCEPT":
+            return _reject(
+                "UNGROUNDED_PARENT_REJECTED",
+                {"parent_a_src": parent_a.source_tag, "parent_b_src": parent_b.source_tag},
+            )
+
+        # Guard 2: Zero-NE REM requirement
+        if float(ne_level) > 0.05:
+            return _reject("REM_REQUIRES_ZERO_NE", {"ne_level": round(float(ne_level), 4)})
+
+        # Guard 3: Resonator cycle-consistency >= min_cycle_cos + glial plausibility rejector
+        _, _, recon_cos = resonator_factorize(candidate_composite, codebook_a, codebook_b, max_iters=5)
+        if recon_cos < min_cycle_cos:
+            return _reject("CYCLE_CONSISTENCY_FAILED", {"cycle_cos": round(float(recon_cos), 4)})
+        if float(glial_tension) > float(max_glial_tension):
+            return _reject(
+                "GLIAL_IMPLAUSIBLE_CHIMERA",
+                {"glial_tension": round(float(glial_tension), 4), "max_glial_tension": float(max_glial_tension)},
+            )
+
+        # Guard 4: Pythagorean drift coherence + bit-exact anchor non-regression
+        pre_anchors: List[Tuple[str, Tensor, Tensor]] = []
+        for t_n, t_obj in self.holon.taps.items():
+            for pk, pv in zip(t_obj.protected_keys, t_obj.protected_vals):
+                pre_anchors.append((t_n, pk.clone(), pv.clone()))
+        w_before = self.holon.channels[0].weight.detach().clone()
+
+        cand_delta = proposed_value.detach().reshape(-1).to(dtype=torch.float32, device="cpu")
+        ok_drift, kappa_t = self.drift_tracker.preview_kappa(cand_delta)
+        if not ok_drift:
+            self.drift_tracker.record_rejection(kappa_t)
+            return _reject("PYTHAGOREAN_DRIFT_POISON", {"kappa_t": round(kappa_t, 4)})
+
+        # Store strictly in quarantine as DREAM_SYNTHETIC (NEVER as SELF_PERCEPT or MATURE_ANCHOR!)
+        w_res = self.holon.write_episode(
+            tap_name=tap_name,
+            raw_key=raw_key,
+            value=proposed_value,
+            source_tag="DREAM_SYNTHETIC",
+            gloss=f"rem_cf_{parent_a.step}_{parent_b.step}",
+        )
+        max_anchor_drift = 0.0
+        for _, pk, _ in pre_anchors:
+            drift = float(((self.holon.channels[0].weight @ pk) - (w_before @ pk)).abs().max().item())
+            if drift > max_anchor_drift:
+                max_anchor_drift = drift
+        if max_anchor_drift > 1e-12:
+            return _reject("NON_REGRESSION_DRIFT", {"max_anchor_drift": max_anchor_drift})
+
+        kappa_committed = self.drift_tracker.commit_delta(cand_delta)
+        self.dream_quarantine.append(
+            {
+                "cycle_id": self.cycle_id,
+                "tap": tap_name,
+                "parent_steps": (parent_a.step, parent_b.step),
+                "source_tag": "DREAM_SYNTHETIC",
+                "proposal_id": w_res.get("proposal_id"),
+                "cycle_cos": round(float(recon_cos), 4),
+                "glial_tension": round(float(glial_tension), 4),
+            }
+        )
+        if len(self.dream_quarantine) > 64:
+            self.dream_quarantine = self.dream_quarantine[-64:]
+
+        a_after = self.astro.clear_nrem(dt_nrem=0.8, rho_compacted=0.15)
+        self.mode = "WAKE"
+        extra = {
+            "source_tag": "DREAM_SYNTHETIC",
+            "quarantine_status": w_res.get("status"),
+            "proposal_id": w_res.get("proposal_id"),
+            "cycle_cos": round(float(recon_cos), 4),
+            "glial_tension": round(float(glial_tension), 4),
+            "kappa_t": round(kappa_committed, 4),
+            "max_anchor_drift": max_anchor_drift,
+        }
+        rec = SleepReceipt(
+            cycle_id=self.cycle_id,
+            mode="REM_CF",
+            accepted=True,
+            reason="REM_COUNTERFACTUAL_QUARANTINED",
+            compaction_ratio=0.0,
+            spawns=0,
+            adenosine_before=a_before,
+            adenosine_after=a_after,
+            extra=extra,
+        )
+        return self._record_receipt(rec)
 
     def _record_receipt(self, rec: SleepReceipt) -> SleepReceipt:
         self.receipts.append(rec)
@@ -503,6 +844,8 @@ class HomeostaticSleepController:
 __all__ = [
     "AstrocytePurinergicState",
     "BufferedEpisode",
+    "EpisodicTransition",
+    "tag_selective_shy_downscale",
     "SleepReceipt",
     "PythagoreanDriftTracker",
     "HomeostaticSleepController",
