@@ -575,12 +575,19 @@ class DualMarmosetWorld:
         if self.llm_bridge.cfg.enabled and len(clean.split()) == 1:
             cand = clean.strip(".,!?").lower()
             if cand and cand not in self.agent_a.word_to_idx and cand not in self.custom_aliases:
-                self.llm_bridge.maybe_consult(
+                adv_res = self.llm_bridge.maybe_consult(
                     step=self.step_num,
                     agent=self.agent_a,
                     world=self,
                     unknown_word=cand,
                 )
+                if adv_res.get("called"):
+                    prop = str(adv_res.get("filtered_text") or self.llm_bridge.last_proposal or "")[:48]
+                    self.milestones.append(
+                        {"step": self.step_num, "text": f'ADVISOR TEACH ({cand}): "{prop}" [{adv_res.get("verdict")}]'}
+                    )
+                    if len(self.milestones) > 100:
+                        self.milestones = self.milestones[-100:]
         alias_map = {"hungry": "need food", "thirsty": "need drink", **self.custom_aliases}
         expanded = " ".join(alias_map.get(tok.lower(), tok.lower()) for tok in clean.split())
         self.channel.send(self.step_num, "Human", clean, provenance="Human", src_tag="HUMAN_TEACHER", vigilance=1.0)
@@ -1105,19 +1112,29 @@ class DualMarmosetWorld:
             if self.llm_bridge.cfg.enabled:
                 lex_h = self.brain_a.holons.get("LexicalSemanticHolon")
                 if lex_h is not None:
-                    self.llm_bridge.verify_and_certify_latest(
+                    cert_res = self.llm_bridge.verify_and_certify_latest(
                         lex_h, delta_surprise=0.85, step=t, ledger=self.brain_a.evidence_ledger
                     )
+                    if cert_res.get("certified"):
+                        self.milestones.append({"step": t, "text": "ADVISOR PROPOSAL CERTIFIED -> MATURE_ANCHOR"})
+                        if len(self.milestones) > 100:
+                            self.milestones = self.milestones[-100:]
         else:
             self._ticks_since_progress += 1
         if self.llm_bridge.cfg.enabled:
             active_ag = self.agent_a if a_speaks else self.agent_b
-            self.llm_bridge.maybe_consult(
+            adv_res = self.llm_bridge.maybe_consult(
                 step=t,
                 agent=active_ag,
                 world=self,
                 deadlock_ticks=self._ticks_since_progress,
             )
+            if adv_res.get("called"):
+                prop = str(adv_res.get("filtered_text") or self.llm_bridge.last_proposal or "")[:48]
+                verd = str(adv_res.get("verdict") or "")
+                self.milestones.append({"step": t, "text": f'ADVISOR -> {active_ag.brain.name}: "{prop}" [{verd}]'})
+                if len(self.milestones) > 100:
+                    self.milestones = self.milestones[-100:]
 
         # Check developmental stage promotion D0 -> D1 -> ... -> D5
         promo = self._maybe_advance_stage()

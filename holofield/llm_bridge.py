@@ -177,7 +177,8 @@ class OpenAICompatibleAdvisor:
             headers["Authorization"] = f"Bearer {self.cfg.api_key}"
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=max(0.5, float(self.cfg.timeout_sec))) as resp:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(req, timeout=max(0.5, float(self.cfg.timeout_sec))) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             choices = data.get("choices") or []
             if choices and isinstance(choices[0], dict):
