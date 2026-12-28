@@ -313,52 +313,53 @@ class AutonomousMarmosetAgent:
 
     def extract_neural_vocal_features(self) -> Tensor:
         """Build 16-D vocal readout directly from SU(2)/h3 Holospheres and all 3 Holons."""
-        feat = torch.zeros((NEURAL_VOCAL_DIM,), dtype=torch.float32)
+        with torch.no_grad():
+            feat = torch.zeros((NEURAL_VOCAL_DIM,), dtype=torch.float32)
 
-        vp = self.brain.ganglia.get("vocal_text_production")
-        if vp is not None:
-            mask = (vp.slot_state > 0).to(dtype=vp.state.dtype)
-            denom = mask.sum().clamp_min(1.0)
-            mean_q = (vp.state * mask.unsqueeze(-1)).sum(dim=0) / denom
-            feat[0:4] = mean_q.to(dtype=torch.float32)[:4]
+            vp = self.brain.ganglia.get("vocal_text_production")
+            if vp is not None:
+                mask = (vp.slot_state > 0).to(dtype=vp.state.dtype)
+                denom = mask.sum().clamp_min(1.0)
+                mean_q = (vp.state * mask.unsqueeze(-1)).sum(dim=0) / denom
+                feat[0:4] = mean_q.detach().to(dtype=torch.float32)[:4]
 
-        pfc = self.brain.ganglia.get("granular_pfc_planner")
-        if pfc is not None:
-            mask = (pfc.slot_state > 0).to(dtype=pfc.state.dtype)
-            denom = mask.sum().clamp_min(1.0)
-            mean_h = (pfc.state * mask.unsqueeze(-1)).sum(dim=0) / denom
-            feat[4:7] = mean_h.to(dtype=torch.float32)[:3]
-            feat[7] = float(mean_h.norm().item())
+            pfc = self.brain.ganglia.get("granular_pfc_planner")
+            if pfc is not None:
+                mask = (pfc.slot_state > 0).to(dtype=pfc.state.dtype)
+                denom = mask.sum().clamp_min(1.0)
+                mean_h = (pfc.state * mask.unsqueeze(-1)).sum(dim=0) / denom
+                feat[4:7] = mean_h.detach().to(dtype=torch.float32)[:3]
+                feat[7] = float(mean_h.norm().item())
 
-        hip = self.brain.holons.get("HippocampalHolon")
-        if hip is not None and hip.protected_rank() > 0:
-            k_rule, _, _ = self._rule_vectors()
-            r_vec = hip.read("dorsal_where", k_rule)
-            feat[8:11] = r_vec[:3].to(dtype=torch.float32)
+            hip = self.brain.holons.get("HippocampalHolon")
+            if hip is not None and hip.protected_rank() > 0:
+                k_rule, _, _ = self._rule_vectors()
+                r_vec = hip.read("dorsal_where", k_rule)
+                feat[8:11] = r_vec[:3].detach().to(dtype=torch.float32)
 
-        sub = self.brain.holons.get("SubcorticalHolon")
-        ax, ay = self.brain.position[0], self.brain.position[1]
-        feat[11] = self.query_subcortical_hazard(int(ax), int(ay))
-        feat[12] = 1.0 if (sub is not None and sub.protected_rank() > 0) else 0.0
+            sub = self.brain.holons.get("SubcorticalHolon")
+            ax, ay = self.brain.position[0], self.brain.position[1]
+            feat[11] = self.query_subcortical_hazard(int(ax), int(ay))
+            feat[12] = 1.0 if (sub is not None and sub.protected_rank() > 0) else 0.0
 
-        lex_h = self.brain.holons.get("LexicalSemanticHolon")
-        if lex_h is not None and lex_h.protected_rank() > 0:
-            cue_words = list(self.custom_word_defs.keys())
-            if self.brain.drives.hunger >= 0.55 and "hungry" in self._recorded_lexical_words:
-                cue_words.append("hungry")
-            if self.brain.drives.thirst >= 0.55 and "thirsty" in self._recorded_lexical_words:
-                cue_words.append("thirsty")
-            if cue_words:
-                cue = torch.stack([self._word_holon_key(cw) for cw in cue_words], dim=0).mean(dim=0)
-                cue = cue / cue.norm().clamp_min(1e-12)
-                l_vec = lex_h.read("vocal_text_production", cue)
-                feat[13:16] = l_vec[:3].to(dtype=torch.float32)
+            lex_h = self.brain.holons.get("LexicalSemanticHolon")
+            if lex_h is not None and lex_h.protected_rank() > 0:
+                cue_words = list(self.custom_word_defs.keys())
+                if self.brain.drives.hunger >= 0.55 and "hungry" in self._recorded_lexical_words:
+                    cue_words.append("hungry")
+                if self.brain.drives.thirst >= 0.55 and "thirsty" in self._recorded_lexical_words:
+                    cue_words.append("thirsty")
+                if cue_words:
+                    cue = torch.stack([self._word_holon_key(cw) for cw in cue_words], dim=0).mean(dim=0)
+                    cue = cue / cue.norm().clamp_min(1e-12)
+                    l_vec = lex_h.read("vocal_text_production", cue)
+                    feat[13:16] = l_vec[:3].detach().to(dtype=torch.float32)
 
-        nrm = float(feat.norm().item())
-        if nrm > 1e-6:
-            feat = feat / nrm
-        self.last_neural_feat = feat
-        return feat
+            nrm = float(feat.norm().item())
+            if nrm > 1e-6:
+                feat = feat / nrm
+            self.last_neural_feat = feat.detach()
+            return self.last_neural_feat
 
     def teach_spoken_word(self, word: str, parts: Sequence[str]) -> int:
         """Dynamically append a human-taught word column to w_vocal, w_neural_vocal and LexicalSemanticHolon."""
@@ -922,41 +923,41 @@ class AutonomousMarmosetAgent:
         elig_norm = float(elig.abs().sum().item()) + float(n_elig.abs().sum().item())
         if elig_norm <= 1e-8 or da_rpe == 0.0:
             return 0.0
-        # Update vocal weights purely through delayed eligibility * signed RPE
-        eff_rpe = da_rpe
-        self.w_vocal = self.w_vocal + self.eta_vocal * eff_rpe * elig
-        self.w_vocal.clamp_(-3.5, 3.5)
-        col_norms = self.w_vocal.norm(dim=0, keepdim=True).clamp_min(2.6)
-        self.w_vocal.mul_(2.6 / col_norms)
-        # Trap-5 fresh peak plasticity boost for newly graduated nursery spinors
-        max_boost = 0.0
-        for gn in ("vocal_text_production", "granular_pfc_planner"):
-            g = self.brain.ganglia.get(gn)
-            if g is not None:
-                b_val = float(g.grad_plasticity_boost.max().item())
-                if b_val > max_boost:
-                    max_boost = b_val
-        neural_vocal_mult = min(2.25, 1.0 + 0.5 * max_boost)
-        self.w_neural_vocal = self.w_neural_vocal + (0.45 * self.eta_vocal * neural_vocal_mult * eff_rpe) * n_elig
-        self.w_neural_vocal.clamp_(-2.5, 2.5)
-        n_col_norms = self.w_neural_vocal.norm(dim=0, keepdim=True).clamp_min(2.2)
-        self.w_neural_vocal.mul_(2.2 / n_col_norms)
-        self.brain.opal.update(action_idx=0, da_rpe=eff_rpe, eligibility=min(1.0, elig_norm))
-        # Update 3-factor OMP-1 myelin & immature nursery NMDA survival on rewarded turns
-        if not yoked and eff_rpe > 0.05:
-            self._episode_da_pos += eff_rpe
-            for gn in ("vocal_text_production", "auditory_text_comprehension", "social_other_tracker"):
-                idx = self.brain.ganglion_index[gn]
-                self.brain.wave_bus.update_omp1_myelin(idx, phase_lag_sin=-0.85, da_rpe=eff_rpe, in_coalition=True)
+        # Update vocal weights purely through delayed eligibility * signed RPE (zero autograd)
+        with torch.no_grad():
+            eff_rpe = da_rpe
+            self.w_vocal = (self.w_vocal + self.eta_vocal * eff_rpe * elig).detach()
+            self.w_vocal.clamp_(-3.5, 3.5)
+            col_norms = self.w_vocal.norm(dim=0, keepdim=True).clamp_min(2.6)
+            self.w_vocal.mul_(2.6 / col_norms)
+            # Trap-5 fresh peak plasticity boost for newly graduated nursery spinors
+            max_boost = 0.0
             for gn in ("vocal_text_production", "granular_pfc_planner"):
                 g = self.brain.ganglia.get(gn)
                 if g is not None:
-                    imm = g.slot_state == 1
-                    if bool(imm.any().item()):
-                        with torch.no_grad():
+                    b_val = float(g.grad_plasticity_boost.max().item())
+                    if b_val > max_boost:
+                        max_boost = b_val
+            neural_vocal_mult = min(2.25, 1.0 + 0.5 * max_boost)
+            self.w_neural_vocal = (self.w_neural_vocal + (0.45 * self.eta_vocal * neural_vocal_mult * eff_rpe) * n_elig).detach()
+            self.w_neural_vocal.clamp_(-2.5, 2.5)
+            n_col_norms = self.w_neural_vocal.norm(dim=0, keepdim=True).clamp_min(2.2)
+            self.w_neural_vocal.mul_(2.2 / n_col_norms)
+            self.brain.opal.update(action_idx=0, da_rpe=eff_rpe, eligibility=min(1.0, elig_norm))
+            # Update 3-factor OMP-1 myelin & immature nursery NMDA survival on rewarded turns
+            if not yoked and eff_rpe > 0.05:
+                self._episode_da_pos += eff_rpe
+                for gn in ("vocal_text_production", "auditory_text_comprehension", "social_other_tracker"):
+                    idx = self.brain.ganglion_index[gn]
+                    self.brain.wave_bus.update_omp1_myelin(idx, phase_lag_sin=-0.85, da_rpe=eff_rpe, in_coalition=True)
+                for gn in ("vocal_text_production", "granular_pfc_planner"):
+                    g = self.brain.ganglia.get(gn)
+                    if g is not None:
+                        imm = g.slot_state == 1
+                        if bool(imm.any().item()):
                             g.nmda_survival[imm] += 0.06 * eff_rpe
-                    if float(g.grad_plasticity_boost.max().item()) > 0.0:
-                        g.decay_graduated_plasticity(decay=0.92)
+                        if float(g.grad_plasticity_boost.max().item()) > 0.0:
+                            g.decay_graduated_plasticity(decay=0.92)
         return elig_norm
 
     def decode_partner_utterance(

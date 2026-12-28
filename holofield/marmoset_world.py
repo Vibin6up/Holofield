@@ -24,10 +24,22 @@ learning plain UTF-8 Micro-English from babble via:
 from __future__ import annotations
 
 import math
+import os
 import re
+import resource
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Literal, Sequence, Tuple
+
+
+def _process_rss_mib() -> float:
+    """Return current process resident set size (MiB) via /proc/self/statm with rusage fallback."""
+    try:
+        with open("/proc/self/statm", "r", encoding="utf-8") as fh:
+            rss_pages = int(fh.read().split()[1])
+        return (rss_pages * os.sysconf("SC_PAGE_SIZE")) / (1024.0 * 1024.0)
+    except Exception:
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
 
 import torch
 
@@ -1116,6 +1128,7 @@ class DualMarmosetWorld:
                 "glial_tension_b": round(self.brain_b.mean_glial_tension, 3),
                 "glial_ood_a": round(self.brain_a.glial_ood_score, 3),
                 "glial_ood_b": round(self.brain_b.glial_ood_score, 3),
+                "rss_mib": round(_process_rss_mib(), 1),
             },
             "milestones": list(self.milestones[-16:]),
             "room": {
@@ -1144,8 +1157,8 @@ class DualMarmosetWorld:
         }
         self.history.append(frame)
         # O(1) overnight-safe ring buffers
-        if len(self.history) > 512:
-            self.history = self.history[-512:]
+        if len(self.history) > 256:
+            self.history = self.history[-256:]
         if len(self.dialogue_log) > 1000:
             self.dialogue_log = self.dialogue_log[-1000:]
         if len(self.milestones) > 100:
@@ -1232,6 +1245,10 @@ class DualMarmosetWorld:
             "overlap_count": self.channel.turn_ctrl.overlap_count,
         }
         self.history.append(frame)
+        if len(self.history) > 256:
+            self.history = self.history[-256:]
+        if len(self.dialogue_log) > 1000:
+            self.dialogue_log = self.dialogue_log[-1000:]
         return frame
 
     def run_4d_hyper_room_check(self, path_steps: Sequence[Tuple[float, float, float, float]] | None = None) -> Dict[str, float]:

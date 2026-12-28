@@ -277,6 +277,8 @@ class AntiphaseTurnController:
             return False
         self.last_speaker = speaker
         self.history.append((step, speaker, text))
+        if len(self.history) > 1000:
+            self.history = self.history[-1000:]
         return True
 
 
@@ -313,6 +315,8 @@ class SharedTextChannel:
                     "vigilance": round(float(vigilance), 3),
                 }
             )
+            if len(self.transcript) > 1000:
+                self.transcript = self.transcript[-1000:]
         return ok
 
 

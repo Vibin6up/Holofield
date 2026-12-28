@@ -455,6 +455,33 @@ class TestHolofieldPhase3DSpinorFlow(unittest.TestCase):
                 self.assertLess(float((st_c.cpu() - states_seq).abs().max().item()), 1e-4)
                 self.assertLess(float((ro_c.cpu() - ro_seq).abs().max().item()), 1e-4)
 
+    def test_p3d_09_live_world_zero_autograd_graph_leak_and_bounded_history(self) -> None:
+        from holofield.marmoset_world import _process_rss_mib
+
+        world = DualMarmosetWorld(seed=3409, layout="4room")
+        for _ in range(100):
+            world.step()
+        rss_100 = _process_rss_mib()
+        for _ in range(300):
+            world.step()
+        rss_400 = _process_rss_mib()
+
+        for br in (world.brain_a, world.brain_b):
+            for gname, g in br.ganglia.items():
+                self.assertFalse(g.state.requires_grad, f"{br.name}.{gname}.state retained grad")
+                self.assertFalse(g.velocity.requires_grad, f"{br.name}.{gname}.velocity retained grad")
+        for ag in (world.agent_a, world.agent_b):
+            self.assertFalse(ag.w_vocal.requires_grad)
+            self.assertFalse(ag.w_neural_vocal.requires_grad)
+            self.assertFalse(ag.w_cb.requires_grad)
+            self.assertFalse(ag.last_neural_feat.requires_grad)
+
+        self.assertLessEqual(len(world.history), 256)
+        self.assertLessEqual(len(world.dialogue_log), 1000)
+        self.assertLessEqual(len(world.channel.transcript), 1000)
+        self.assertLessEqual(len(world.channel.turn_ctrl.history), 1000)
+        self.assertLess(rss_400 - rss_100, 25.0, f"RSS grew too fast: {rss_100:.1f} -> {rss_400:.1f} MiB")
+
 
 if __name__ == "__main__":
     unittest.main()

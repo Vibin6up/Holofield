@@ -316,52 +316,55 @@ class MarmosetBrain:
 
         # Run lightweight single damped update per ganglion modulated by late-Wake A1R adenosine
         # and optional Gao (2020) task-adaptive timescale stretching on rich_club_core ganglia
+        # Strictly torch.no_grad(): live closed-loop stepping must NEVER chain autograd graphs.
         tens_acc = 0.0
-        for idx, spec in enumerate(self.specs):
-            g = self.ganglia[spec.name]
-            j_mult, gamma_mult = self.sleep.astro.a1r_modulation(idx)
-            s_val = float(sal.get(spec.name, 0.15))
-            if g.cp_state != "PNN_LOCKED":
-                if wm_hold is not None and spec.role_tier == "rich_club_core":
-                    gamma_val: float = float(g.dynamic_gamma(wm_hold, a1r_gamma_mult=gamma_mult).item())
-                else:
-                    gamma_val = g.cfg.gamma * gamma_mult
-                v_in = g.velocity if (g.cfg.integrator == "baoab" and g.cfg.manifold in ("su2", "s2")) else None
-                next_s, _ = g.step(
-                    state=g.state,
-                    anchor=g.last_anchor,
-                    gamma_override=gamma_val,
-                    j_scale=j_mult,
-                    velocity=v_in,
-                )
-                g.state.copy_(next_s)
-                if v_in is not None and g._last_step_velocity is not None:
-                    g.velocity.copy_(g._last_step_velocity)
-            tens_acc += g.last_glial_tension
-            # Combine TRN winner gain + salience for visual firing intensity in [0.05, 1.0]
-            boost = 0.45 if spec.name in winners else 0.0
-            fire = max(0.05, min(1.0, 0.25 + 0.55 * s_val + boost * min(1.0, gains.get(spec.name, 0.5))))
-            self.last_firing[spec.name] = fire
+        with torch.no_grad():
+            for idx, spec in enumerate(self.specs):
+                g = self.ganglia[spec.name]
+                j_mult, gamma_mult = self.sleep.astro.a1r_modulation(idx)
+                s_val = float(sal.get(spec.name, 0.15))
+                if g.cp_state != "PNN_LOCKED":
+                    if wm_hold is not None and spec.role_tier == "rich_club_core":
+                        gamma_val: float = float(g.dynamic_gamma(wm_hold, a1r_gamma_mult=gamma_mult).item())
+                    else:
+                        gamma_val = g.cfg.gamma * gamma_mult
+                    v_in = g.velocity if (g.cfg.integrator == "baoab" and g.cfg.manifold in ("su2", "s2")) else None
+                    next_s, _ = g.step(
+                        state=g.state,
+                        anchor=g.last_anchor,
+                        gamma_override=gamma_val,
+                        j_scale=j_mult,
+                        velocity=v_in,
+                    )
+                    g.state.copy_(next_s.detach())
+                    if v_in is not None and g._last_step_velocity is not None:
+                        g._last_step_velocity = g._last_step_velocity.detach()
+                        g.velocity.copy_(g._last_step_velocity)
+                tens_acc += g.last_glial_tension
+                # Combine TRN winner gain + salience for visual firing intensity in [0.05, 1.0]
+                boost = 0.45 if spec.name in winners else 0.0
+                fire = max(0.05, min(1.0, 0.25 + 0.55 * s_val + boost * min(1.0, gains.get(spec.name, 0.5))))
+                self.last_firing[spec.name] = fire
 
-        # Two-sided Glial Tension OOD/contradiction sensor (zero extra parameters)
-        mean_tens = tens_acc / float(max(1, len(self.specs)))
-        self.mean_glial_tension = mean_tens
-        if not self._glial_init:
-            self.glial_baseline = mean_tens
-            self._glial_init = True
-        else:
-            self.glial_baseline = 0.95 * self.glial_baseline + 0.05 * mean_tens
-        self.glial_ood_score = abs(mean_tens - self.glial_baseline)
+            # Two-sided Glial Tension OOD/contradiction sensor (zero extra parameters)
+            mean_tens = tens_acc / float(max(1, len(self.specs)))
+            self.mean_glial_tension = mean_tens
+            if not self._glial_init:
+                self.glial_baseline = mean_tens
+                self._glial_init = True
+            else:
+                self.glial_baseline = 0.95 * self.glial_baseline + 0.05 * mean_tens
+            self.glial_ood_score = abs(mean_tens - self.glial_baseline)
 
-        # Baldassano (2017) executive event-boundary monitoring stamped with RNS wave phase
-        exec_name = "granular_pfc_planner" if "granular_pfc_planner" in self.ganglia else "trn_thalamic_gate"
-        exec_g = self.ganglia[exec_name]
-        self.last_boundary_stamp = self.boundary_detector.observe(
-            exec_g.state,
-            self.wave_bus.clock,
-            manifold=exec_g.cfg.manifold,
-            curvature_c=exec_g.cfg.curvature_c,
-        )
+            # Baldassano (2017) executive event-boundary monitoring stamped with RNS wave phase
+            exec_name = "granular_pfc_planner" if "granular_pfc_planner" in self.ganglia else "trn_thalamic_gate"
+            exec_g = self.ganglia[exec_name]
+            self.last_boundary_stamp = self.boundary_detector.observe(
+                exec_g.state,
+                self.wave_bus.clock,
+                manifold=exec_g.cfg.manifold,
+                curvature_c=exec_g.cfg.curvature_c,
+            )
 
         # Update drives & adenosine smoothly
         self.drives.sleep_pressure = self.sleep.astro.mean_adenosine
