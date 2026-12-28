@@ -423,37 +423,83 @@ if _HAS_WARP:
         hp_pos = ro + rd * best_t
         hn = wp.vec3(bnx, bny, bnz)
 
-        # Procedural 3D textures + partner eyes on PARTNER_HEAD
+        # Procedural 3D textures + crisp marmoset/partner face shader on PARTNER_HEAD
         if tex_id == 1:
             ck = (int(wp.floor(hp_pos[0] * 1.5)) + int(wp.floor(hp_pos[2] * 1.5))) & 1
-            mult = wp.where(ck == 0, 0.78, 1.12)
+            mult = wp.where(ck == 0, 0.84, 1.04)
             alb_r = alb_r * mult
             alb_g = alb_g * mult
             alb_b = alb_b * mult
         elif tex_id == 2:
-            grain = 0.90 + 0.14 * wp.sin(hp_pos[1] * 18.0 + hp_pos[0] * 5.0)
+            grain = 0.92 + 0.10 * wp.sin(hp_pos[1] * 18.0 + hp_pos[0] * 5.0)
             alb_r = alb_r * grain
             alb_g = alb_g * grain
             alb_b = alb_b * grain
         elif tex_id == 3:
-            sp = 0.92 + 0.10 * wp.sin(hp_pos[0] * 9.0) * wp.cos(hp_pos[1] * 9.0 + hp_pos[2] * 9.0)
+            sp = 0.96 + 0.04 * wp.sin(hp_pos[0] * 5.0) * wp.cos(hp_pos[1] * 5.0 + hp_pos[2] * 5.0)
             alb_r = alb_r * sp
             alb_g = alb_g * sp
             alb_b = alb_b * sp
+        elif tex_id == 4:
+            # Banded marmoset tail rings
+            ring = wp.where(wp.sin(hp_pos[1] * 36.0) > 0.0, 0.62, 1.18)
+            alb_r = alb_r * ring
+            alb_g = alb_g * ring
+            alb_b = alb_b * ring
+        elif tex_id == 5:
+            # Soft two-tone agouti fur micro-grain
+            fur = 0.90 + 0.10 * wp.sin(hp_pos[1] * 28.0 + hp_pos[0] * 11.0 + hp_pos[2] * 7.0)
+            alb_r = alb_r * fur
+            alb_g = alb_g * fur
+            alb_b = alb_b * fur
 
         if hit_kind == 6 and hit_p >= 0:
-            # Draw distinct dark eye patches pointing along partner's gaze (yaw, pitch)
             pc = wp.vec3(prim_data[b, hit_p, 1], prim_data[b, hit_p, 2], prim_data[b, hit_p, 3])
             pr = prim_data[b, hit_p, 4]
             pyaw = prim_data[b, hit_p, 12]
             ppitch = prim_data[b, hit_p, 13]
             ld = wp.normalize(hp_pos - pc)
+            sy = wp.sin(pyaw)
+            cy = wp.cos(pyaw)
+            sp_p = wp.sin(ppitch)
             cp = wp.cos(ppitch)
-            gaze_dir = wp.vec3(wp.sin(pyaw) * cp, wp.sin(ppitch), wp.cos(pyaw) * cp)
-            if wp.dot(ld, gaze_dir) > 0.86 and pr > 0.01:
-                alb_r = 0.08
-                alb_g = 0.10
-                alb_b = 0.12
+            g_fwd = wp.vec3(sy * cp, sp_p, cy * cp)
+            g_right = wp.vec3(cy, 0.0, -sy)
+            g_up = wp.cross(g_right, g_fwd)
+            f_ = wp.dot(ld, g_fwd)
+            u_ = wp.dot(ld, g_right)
+            v_ = wp.dot(ld, g_up)
+            if f_ < 0.15:
+                # Subtle darker crown/back-of-head for unambiguous head orientation
+                alb_r = alb_r * 0.68
+                alb_g = alb_g * 0.68
+                alb_b = alb_b * 0.68
+            elif pr > 0.01:
+                if f_ > 0.65 and wp.abs(u_) < 0.13 and v_ > 0.30 and v_ < 0.52:
+                    # White forehead blaze
+                    alb_r = 0.96
+                    alb_g = 0.95
+                    alb_b = 0.92
+                elif f_ > 0.72 and wp.abs(u_) < 0.11 and v_ > -0.24 and v_ < -0.06:
+                    # Cute muzzle/dark nose
+                    alb_r = 0.16
+                    alb_g = 0.12
+                    alb_b = 0.12
+                elif f_ > 0.45:
+                    du_l = u_ + 0.30
+                    du_r = u_ - 0.30
+                    dv_e = v_ - 0.14
+                    d_l = wp.sqrt(du_l * du_l + dv_e * dv_e)
+                    d_r = wp.sqrt(du_r * du_r + dv_e * dv_e)
+                    d_eye = wp.min(d_l, d_r)
+                    if d_eye < 0.12:
+                        alb_r = 0.06
+                        alb_g = 0.07
+                        alb_b = 0.09
+                    elif d_eye < 0.19:
+                        alb_r = 0.95
+                        alb_g = 0.95
+                        alb_b = 0.93
 
         # 1 hard shadow ray toward primary light
         lpos = wp.vec3(lights[b, 0], lights[b, 1], lights[b, 2])
@@ -473,11 +519,15 @@ if _HAS_WARP:
 
         amb = lights[b, 6]
         illum = amb + shadow * ndotl
+        spec = float(0.0)
+        if tex_id == 0 and emissive == 0 and ndotl > 0.0:
+            hvec = wp.normalize(ldir - rd)
+            spec = 0.22 * shadow * wp.pow(wp.max(0.0, wp.dot(hn, hvec)), 24.0)
         if emissive != 0:
             illum = 1.15
-        out_r = wp.clamp(alb_r * lights[b, 3] * illum, 0.0, 1.0)
-        out_g = wp.clamp(alb_g * lights[b, 4] * illum, 0.0, 1.0)
-        out_b = wp.clamp(alb_b * lights[b, 5] * illum, 0.0, 1.0)
+        out_r = wp.clamp((alb_r * illum + spec) * lights[b, 3], 0.0, 1.0)
+        out_g = wp.clamp((alb_g * illum + spec) * lights[b, 4], 0.0, 1.0)
+        out_b = wp.clamp((alb_b * illum + spec) * lights[b, 5], 0.0, 1.0)
 
         rgb_base = tid * 3
         out_rgb[rgb_base + 0] = out_r
@@ -613,20 +663,30 @@ if _HAS_WARP:
 
         if tex_id == 1:
             ck = (int(wp.floor(hp_pos[0] * 1.5)) + int(wp.floor(hp_pos[2] * 1.5))) & 1
-            mult = wp.where(ck == 0, 0.78, 1.12)
+            mult = wp.where(ck == 0, 0.84, 1.04)
             alb_r = alb_r * mult
             alb_g = alb_g * mult
             alb_b = alb_b * mult
         elif tex_id == 2:
-            grain = 0.90 + 0.14 * wp.sin(hp_pos[1] * 18.0 + hp_pos[0] * 5.0)
+            grain = 0.92 + 0.10 * wp.sin(hp_pos[1] * 18.0 + hp_pos[0] * 5.0)
             alb_r = alb_r * grain
             alb_g = alb_g * grain
             alb_b = alb_b * grain
         elif tex_id == 3:
-            sp = 0.92 + 0.10 * wp.sin(hp_pos[0] * 9.0) * wp.cos(hp_pos[1] * 9.0 + hp_pos[2] * 9.0)
+            sp = 0.96 + 0.04 * wp.sin(hp_pos[0] * 5.0) * wp.cos(hp_pos[1] * 5.0 + hp_pos[2] * 5.0)
             alb_r = alb_r * sp
             alb_g = alb_g * sp
             alb_b = alb_b * sp
+        elif tex_id == 4:
+            ring = wp.where(wp.sin(hp_pos[1] * 36.0) > 0.0, 0.62, 1.18)
+            alb_r = alb_r * ring
+            alb_g = alb_g * ring
+            alb_b = alb_b * ring
+        elif tex_id == 5:
+            fur = 0.90 + 0.10 * wp.sin(hp_pos[1] * 28.0 + hp_pos[0] * 11.0 + hp_pos[2] * 7.0)
+            alb_r = alb_r * fur
+            alb_g = alb_g * fur
+            alb_b = alb_b * fur
 
         if hit_kind == 6 and hit_p >= 0:
             pc = wp.vec3(prim_data[b, hit_p, 1], prim_data[b, hit_p, 2], prim_data[b, hit_p, 3])
@@ -634,12 +694,44 @@ if _HAS_WARP:
             pyaw = prim_data[b, hit_p, 12]
             ppitch = prim_data[b, hit_p, 13]
             ld = wp.normalize(hp_pos - pc)
+            sy = wp.sin(pyaw)
+            cy = wp.cos(pyaw)
+            sp_p = wp.sin(ppitch)
             cp = wp.cos(ppitch)
-            gaze_dir = wp.vec3(wp.sin(pyaw) * cp, wp.sin(ppitch), wp.cos(pyaw) * cp)
-            if wp.dot(ld, gaze_dir) > 0.86 and pr > 0.01:
-                alb_r = 0.08
-                alb_g = 0.10
-                alb_b = 0.12
+            g_fwd = wp.vec3(sy * cp, sp_p, cy * cp)
+            g_right = wp.vec3(cy, 0.0, -sy)
+            g_up = wp.cross(g_right, g_fwd)
+            f_ = wp.dot(ld, g_fwd)
+            u_ = wp.dot(ld, g_right)
+            v_ = wp.dot(ld, g_up)
+            if f_ < 0.15:
+                alb_r = alb_r * 0.68
+                alb_g = alb_g * 0.68
+                alb_b = alb_b * 0.68
+            elif pr > 0.01:
+                if f_ > 0.65 and wp.abs(u_) < 0.13 and v_ > 0.30 and v_ < 0.52:
+                    alb_r = 0.96
+                    alb_g = 0.95
+                    alb_b = 0.92
+                elif f_ > 0.72 and wp.abs(u_) < 0.11 and v_ > -0.24 and v_ < -0.06:
+                    alb_r = 0.16
+                    alb_g = 0.12
+                    alb_b = 0.12
+                elif f_ > 0.45:
+                    du_l = u_ + 0.30
+                    du_r = u_ - 0.30
+                    dv_e = v_ - 0.14
+                    d_l = wp.sqrt(du_l * du_l + dv_e * dv_e)
+                    d_r = wp.sqrt(du_r * du_r + dv_e * dv_e)
+                    d_eye = wp.min(d_l, d_r)
+                    if d_eye < 0.12:
+                        alb_r = 0.06
+                        alb_g = 0.07
+                        alb_b = 0.09
+                    elif d_eye < 0.19:
+                        alb_r = 0.95
+                        alb_g = 0.95
+                        alb_b = 0.93
 
         lpos = wp.vec3(lights[b, 0], lights[b, 1], lights[b, 2])
         to_l = lpos - hp_pos
@@ -658,12 +750,16 @@ if _HAS_WARP:
 
         amb = lights[b, 6]
         illum = amb + shadow * ndotl
+        spec = float(0.0)
+        if tex_id == 0 and emissive == 0 and ndotl > 0.0:
+            hvec = wp.normalize(ldir - rd)
+            spec = 0.22 * shadow * wp.pow(wp.max(0.0, wp.dot(hn, hvec)), 24.0)
         if emissive != 0:
             illum = 1.15
         rgb_base = tid * 3
-        out_rgb[rgb_base + 0] = wp.clamp(alb_r * lights[b, 3] * illum, 0.0, 1.0)
-        out_rgb[rgb_base + 1] = wp.clamp(alb_g * lights[b, 4] * illum, 0.0, 1.0)
-        out_rgb[rgb_base + 2] = wp.clamp(alb_b * lights[b, 5] * illum, 0.0, 1.0)
+        out_rgb[rgb_base + 0] = wp.clamp((alb_r * illum + spec) * lights[b, 3], 0.0, 1.0)
+        out_rgb[rgb_base + 1] = wp.clamp((alb_g * illum + spec) * lights[b, 4], 0.0, 1.0)
+        out_rgb[rgb_base + 2] = wp.clamp((alb_b * illum + spec) * lights[b, 5], 0.0, 1.0)
 
     @wp.kernel
     def step_3d_physics_warp_kernel(
@@ -1006,13 +1102,21 @@ def _render_stereo_3d_torch(
 
         hp_pos = ro + rd * best_t[..., None]
         ck = (torch.floor(hp_pos[..., 0] * 1.5).long() + torch.floor(hp_pos[..., 2] * 1.5).long()) & 1
-        m1 = torch.where(ck == 0, 0.78, 1.12)
-        m2 = 0.90 + 0.14 * torch.sin(hp_pos[..., 1] * 18.0 + hp_pos[..., 0] * 5.0)
-        m3 = 0.92 + 0.10 * torch.sin(hp_pos[..., 0] * 9.0) * torch.cos(hp_pos[..., 1] * 9.0 + hp_pos[..., 2] * 9.0)
-        tex_m = torch.where(best_tex == 1, m1, torch.where(best_tex == 2, m2, torch.where(best_tex == 3, m3, torch.ones_like(m1))))
+        m1 = torch.where(ck == 0, 0.84, 1.04)
+        m2 = 0.92 + 0.10 * torch.sin(hp_pos[..., 1] * 18.0 + hp_pos[..., 0] * 5.0)
+        m3 = 0.96 + 0.04 * torch.sin(hp_pos[..., 0] * 5.0) * torch.cos(hp_pos[..., 1] * 5.0 + hp_pos[..., 2] * 5.0)
+        m4 = torch.where(torch.sin(hp_pos[..., 1] * 36.0) > 0.0, 0.62, 1.18)
+        m5 = 0.90 + 0.10 * torch.sin(hp_pos[..., 1] * 28.0 + hp_pos[..., 0] * 11.0 + hp_pos[..., 2] * 7.0)
+        tex_m = torch.where(
+            best_tex == 1, m1,
+            torch.where(best_tex == 2, m2,
+            torch.where(best_tex == 3, m3,
+            torch.where(best_tex == 4, m4,
+            torch.where(best_tex == 5, m5, torch.ones_like(m1)))))
+        )
         best_alb = best_alb * tex_m[..., None]
 
-        # Partner head eye patches for P4 gaze cues
+        # Crisp marmoset/partner face shader for P4 gaze cues & visual clarity
         is_ph = best_kind == PRIM_PARTNER_HEAD
         if bool(is_ph.any()):
             idx = best_p.clamp_min(0)
@@ -1023,11 +1127,28 @@ def _render_stereo_3d_torch(
             ld = ld / ld.norm(dim=-1, keepdim=True).clamp_min(1e-6)
             pyaw = p_gather[..., 12]
             ppitch = p_gather[..., 13]
-            cp = torch.cos(ppitch)
-            gaze_dir = torch.stack([torch.sin(pyaw) * cp, torch.sin(ppitch), torch.cos(pyaw) * cp], dim=-1)
-            dot_g = (ld * gaze_dir).sum(dim=-1)
-            eye_patch = is_ph & (dot_g > 0.86)
-            best_alb = torch.where(eye_patch[..., None], torch.tensor([0.08, 0.10, 0.12], device=dev, dtype=dt), best_alb)
+            sy, cy = torch.sin(pyaw), torch.cos(pyaw)
+            sp_p, cp = torch.sin(ppitch), torch.cos(ppitch)
+            g_fwd = torch.stack([sy * cp, sp_p, cy * cp], dim=-1)
+            g_right = torch.stack([cy, torch.zeros_like(cy), -sy], dim=-1)
+            g_up = torch.linalg.cross(g_right, g_fwd, dim=-1)
+            f_ = (ld * g_fwd).sum(dim=-1)
+            u_ = (ld * g_right).sum(dim=-1)
+            v_ = (ld * g_up).sum(dim=-1)
+            back = is_ph & (f_ < 0.15)
+            best_alb = torch.where(back[..., None], best_alb * 0.68, best_alb)
+            front = is_ph & (~back)
+            blaze = front & (f_ > 0.65) & (u_.abs() < 0.13) & (v_ > 0.30) & (v_ < 0.52)
+            nose = front & (f_ > 0.72) & (u_.abs() < 0.11) & (v_ > -0.24) & (v_ < -0.06)
+            d_l = torch.sqrt((u_ + 0.30) ** 2 + (v_ - 0.14) ** 2)
+            d_r = torch.sqrt((u_ - 0.30) ** 2 + (v_ - 0.14) ** 2)
+            d_eye = torch.minimum(d_l, d_r)
+            sclera = front & (f_ > 0.45) & (d_eye < 0.19) & (~blaze) & (~nose)
+            pupil = front & (f_ > 0.45) & (d_eye < 0.12) & (~blaze) & (~nose)
+            best_alb = torch.where(blaze[..., None], torch.tensor([0.96, 0.95, 0.92], device=dev, dtype=dt), best_alb)
+            best_alb = torch.where(nose[..., None], torch.tensor([0.16, 0.12, 0.12], device=dev, dtype=dt), best_alb)
+            best_alb = torch.where(sclera[..., None], torch.tensor([0.95, 0.95, 0.93], device=dev, dtype=dt), best_alb)
+            best_alb = torch.where(pupil[..., None], torch.tensor([0.06, 0.07, 0.09], device=dev, dtype=dt), best_alb)
 
         # Lambertian + 1 hard shadow ray (CPU fallback checks sphere/box occlusion)
         lpos = lights[:, 0:3][:, None, None, :]
@@ -1100,8 +1221,15 @@ def _render_stereo_3d_torch(
 
         amb = lights[:, 6][:, None, None]
         illum = torch.where(best_emissive, torch.full_like(ndotl, 1.15), amb + shadow * ndotl)
+        hvec = ldir - rd
+        hvec = hvec / hvec.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        spec = torch.where(
+            (best_tex == 0) & (~best_emissive) & (ndotl > 0.0),
+            0.22 * shadow * (best_n * hvec).sum(dim=-1).clamp_min(0.0).pow(24.0),
+            torch.zeros_like(ndotl),
+        )
         lrgb = lights[:, 3:6][:, None, None, :]
-        rgb = (best_alb * lrgb * illum[..., None]).clamp(0.0, 1.0)
+        rgb = ((best_alb * illum[..., None] + spec[..., None]) * lrgb).clamp(0.0, 1.0)
         out_rgb_list.append(rgb)
         out_depth_list.append(best_t)
 
@@ -1581,10 +1709,18 @@ class WarpWorld3D:
 
         hp_pos = ro + rd * best_t[..., None]
         ck = (torch.floor(hp_pos[..., 0] * 1.5).long() + torch.floor(hp_pos[..., 2] * 1.5).long()) & 1
-        m1 = torch.where(ck == 0, 0.78, 1.12)
-        m2 = 0.90 + 0.14 * torch.sin(hp_pos[..., 1] * 18.0 + hp_pos[..., 0] * 5.0)
-        m3 = 0.92 + 0.10 * torch.sin(hp_pos[..., 0] * 9.0) * torch.cos(hp_pos[..., 1] * 9.0 + hp_pos[..., 2] * 9.0)
-        tex_m = torch.where(best_tex == 1, m1, torch.where(best_tex == 2, m2, torch.where(best_tex == 3, m3, torch.ones_like(m1))))
+        m1 = torch.where(ck == 0, 0.84, 1.04)
+        m2 = 0.92 + 0.10 * torch.sin(hp_pos[..., 1] * 18.0 + hp_pos[..., 0] * 5.0)
+        m3 = 0.96 + 0.04 * torch.sin(hp_pos[..., 0] * 5.0) * torch.cos(hp_pos[..., 1] * 5.0 + hp_pos[..., 2] * 5.0)
+        m4 = torch.where(torch.sin(hp_pos[..., 1] * 36.0) > 0.0, 0.62, 1.18)
+        m5 = 0.90 + 0.10 * torch.sin(hp_pos[..., 1] * 28.0 + hp_pos[..., 0] * 11.0 + hp_pos[..., 2] * 7.0)
+        tex_m = torch.where(
+            best_tex == 1, m1,
+            torch.where(best_tex == 2, m2,
+            torch.where(best_tex == 3, m3,
+            torch.where(best_tex == 4, m4,
+            torch.where(best_tex == 5, m5, torch.ones_like(m1)))))
+        )
         best_alb = best_alb * tex_m[..., None]
 
         is_ph = best_kind == PRIM_PARTNER_HEAD
@@ -1593,9 +1729,28 @@ class WarpWorld3D:
             ld = hp_pos - p_g[..., 1:4]
             ld = ld / ld.norm(dim=-1, keepdim=True).clamp_min(1e-6)
             pyaw, ppitch = p_g[..., 12], p_g[..., 13]
-            cp = torch.cos(ppitch)
-            gaze_dir = torch.stack([torch.sin(pyaw) * cp, torch.sin(ppitch), torch.cos(pyaw) * cp], dim=-1)
-            best_alb = torch.where((is_ph & ((ld * gaze_dir).sum(dim=-1) > 0.86))[..., None], torch.tensor([0.08, 0.10, 0.12], device=dev, dtype=dt), best_alb)
+            sy, cy = torch.sin(pyaw), torch.cos(pyaw)
+            sp_p, cp = torch.sin(ppitch), torch.cos(ppitch)
+            g_fwd = torch.stack([sy * cp, sp_p, cy * cp], dim=-1)
+            g_right = torch.stack([cy, torch.zeros_like(cy), -sy], dim=-1)
+            g_up = torch.linalg.cross(g_right, g_fwd, dim=-1)
+            f_ = (ld * g_fwd).sum(dim=-1)
+            u_ = (ld * g_right).sum(dim=-1)
+            v_ = (ld * g_up).sum(dim=-1)
+            back = is_ph & (f_ < 0.15)
+            best_alb = torch.where(back[..., None], best_alb * 0.68, best_alb)
+            front = is_ph & (~back)
+            blaze = front & (f_ > 0.65) & (u_.abs() < 0.13) & (v_ > 0.30) & (v_ < 0.52)
+            nose = front & (f_ > 0.72) & (u_.abs() < 0.11) & (v_ > -0.24) & (v_ < -0.06)
+            d_l = torch.sqrt((u_ + 0.30) ** 2 + (v_ - 0.14) ** 2)
+            d_r = torch.sqrt((u_ - 0.30) ** 2 + (v_ - 0.14) ** 2)
+            d_eye = torch.minimum(d_l, d_r)
+            sclera = front & (f_ > 0.45) & (d_eye < 0.19) & (~blaze) & (~nose)
+            pupil = front & (f_ > 0.45) & (d_eye < 0.12) & (~blaze) & (~nose)
+            best_alb = torch.where(blaze[..., None], torch.tensor([0.96, 0.95, 0.92], device=dev, dtype=dt), best_alb)
+            best_alb = torch.where(nose[..., None], torch.tensor([0.16, 0.12, 0.12], device=dev, dtype=dt), best_alb)
+            best_alb = torch.where(sclera[..., None], torch.tensor([0.95, 0.95, 0.93], device=dev, dtype=dt), best_alb)
+            best_alb = torch.where(pupil[..., None], torch.tensor([0.06, 0.07, 0.09], device=dev, dtype=dt), best_alb)
 
         lpos = lt_b[0, 0:3].view(1, 1, 3)
         to_l = lpos - hp_pos
@@ -1603,7 +1758,10 @@ class WarpWorld3D:
         ldir = to_l / dist_l[..., None]
         ndotl = (best_n * ldir).sum(dim=-1).clamp_min(0.0)
         illum = torch.where(best_emissive, torch.full_like(ndotl, 1.15), float(lt_b[0, 6].item()) + ndotl)
-        return (best_alb * lt_b[0, 3:6].view(1, 1, 3) * illum[..., None]).clamp(0.0, 1.0)
+        hvec = ldir - rd
+        hvec = hvec / hvec.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        spec = torch.where((best_tex == 0) & (~best_emissive) & (ndotl > 0.0), 0.22 * (best_n * hvec).sum(dim=-1).clamp_min(0.0).pow(24.0), torch.zeros_like(ndotl))
+        return ((best_alb * illum[..., None] + spec[..., None]) * lt_b[0, 3:6].view(1, 1, 3)).clamp(0.0, 1.0)
 
     def as_pixel_proxy(self) -> StrictPixelProxy:
         """Return a read-only `StrictPixelProxy` blocking all symbolic/oracle/depth access."""

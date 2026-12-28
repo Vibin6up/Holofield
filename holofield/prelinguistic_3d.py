@@ -590,9 +590,9 @@ def run_p4_animacy_and_3d_social_gaze(seed: int = 202601, device: str = "cpu") -
         if float(dark_mask.sum().item()) > 0.5 and float(face_mask.sum().item()) > 0.5:
             face_cx = float((face_mask * xs).sum().item() / float(face_mask.sum().item()))
             eye_cx = float((dark_mask * xs).sum().item() / float(dark_mask.sum().item())) - face_cx
-            if eye_cx < -0.12:
+            if eye_cx < -0.05:
                 pred_idx = 0
-            elif eye_cx > 0.12:
+            elif eye_cx > 0.05:
                 pred_idx = 2
             else:
                 pred_idx = 1

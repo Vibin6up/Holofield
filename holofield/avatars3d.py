@@ -134,34 +134,34 @@ class MarmosetAvatar3D:
         grp = int(self.owner_group)
         world_yaw = self.body_yaw + self.head_yaw
 
-        # 1. Torso (upright fur-textured cylinder, owner_group masked in self-view)
-        torso_c = (self.pos[0], self.pos[1] + 0.22, self.pos[2])
+        # 1. Torso (sleek fur-textured cylinder, owner_group masked in self-view)
+        torso_c = (self.pos[0], self.pos[1] + 0.20, self.pos[2])
         _set_prim(
             prim_data, b, s + 0, PRIM_CYLINDER,
-            torso_c, (0.14, 0.20, 0.0), self.fur_rgb,
-            tex_id=2, flags=FLAG_SOLID | FLAG_VISIBLE, owner_group=grp,
+            torso_c, (0.125, 0.18, 0.0), self.fur_rgb,
+            tex_id=5, flags=FLAG_SOLID | FLAG_VISIBLE, owner_group=grp,
         )
 
-        # 2. Head + gaze eyes (PRIM_PARTNER_HEAD oriented by body_yaw + head_yaw, head_pitch)
-        head_c = (self.pos[0], self.pos[1] + 0.52, self.pos[2])
+        # 2. Head + two-eye face shader (PRIM_PARTNER_HEAD oriented by body_yaw + head_yaw, head_pitch)
+        head_c = (self.pos[0], self.pos[1] + 0.50, self.pos[2])
         _set_prim(
             prim_data, b, s + 1, PRIM_PARTNER_HEAD,
-            head_c, (0.15, 0.15, 0.15), self.face_rgb,
+            head_c, (0.155, 0.155, 0.155), self.face_rgb,
             tex_id=0, flags=FLAG_SOLID | FLAG_VISIBLE,
             yaw=world_yaw, pitch=self.head_pitch, owner_group=grp,
         )
 
-        # 3 & 4. Distinctive white marmoset ear-tufts (improve pixel-level head-pose readability)
-        tuft_l = _local_to_world(head_c, world_yaw, (-0.14, 0.04, -0.01), pitch=self.head_pitch)
-        tuft_r = _local_to_world(head_c, world_yaw, (0.14, 0.04, -0.01), pitch=self.head_pitch)
+        # 3 & 4. Wider iconic white marmoset ear-tufts (improve pixel-level head-pose readability)
+        tuft_l = _local_to_world(head_c, world_yaw, (-0.155, 0.035, -0.01), pitch=self.head_pitch)
+        tuft_r = _local_to_world(head_c, world_yaw, (0.155, 0.035, -0.01), pitch=self.head_pitch)
         _set_prim(
             prim_data, b, s + 2, PRIM_SPHERE,
-            tuft_l, (0.068, 0.068, 0.068), self.tuft_rgb,
+            tuft_l, (0.072, 0.072, 0.072), self.tuft_rgb,
             tex_id=0, flags=FLAG_VISIBLE, owner_group=grp,
         )
         _set_prim(
             prim_data, b, s + 3, PRIM_SPHERE,
-            tuft_r, (0.068, 0.068, 0.068), self.tuft_rgb,
+            tuft_r, (0.072, 0.072, 0.072), self.tuft_rgb,
             tex_id=0, flags=FLAG_VISIBLE, owner_group=grp,
         )
 
@@ -186,13 +186,13 @@ class MarmosetAvatar3D:
             tex_id=0, flags=FLAG_VISIBLE, owner_group=0,
         )
 
-        # 7. Banded tail with subtle sinusoidal sway behind torso
+        # 7. Banded marmoset tail with subtle sinusoidal sway behind torso
         sway = 0.09 * math.sin(self.tail_phase)
-        tail_c = _local_to_world(self.pos, self.body_yaw, (sway, 0.14, -0.22))
+        tail_c = _local_to_world(self.pos, self.body_yaw, (sway, 0.15, -0.21))
         _set_prim(
             prim_data, b, s + 6, PRIM_CYLINDER,
-            tail_c, (0.042, 0.13, 0.0), self.tail_rgb,
-            tex_id=2, flags=FLAG_VISIBLE, owner_group=grp,
+            tail_c, (0.040, 0.15, 0.0), self.tail_rgb,
+            tex_id=4, flags=FLAG_VISIBLE, owner_group=grp,
         )
         return s + MARMOSET_PRIM_COUNT
 

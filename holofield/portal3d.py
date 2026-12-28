@@ -197,7 +197,7 @@ class InteractiveWorld3D:
         )
         _set_prim(
             self.world.prim_data, 0, SLOT_OBJECTS + 2, PRIM_SLATTED_FENCE,
-            (0.0, 0.36, -0.20), (0.78, 0.36, 0.04), (0.64, 0.46, 0.28),
+            (-1.15, 0.36, -0.15), (0.68, 0.36, 0.04), (0.64, 0.46, 0.28),
             tex_id=2, flags=FLAG_SOLID | FLAG_VISIBLE, aux14=0.22, owner_group=0,
         )
         _set_prim(
@@ -389,7 +389,7 @@ class InteractiveWorld3D:
             self.trigger_wave(duration=1.6)
         return res
 
-    def render_view_png(self, width: int = 320, height: int = 200) -> bytes:
+    def render_view_png(self, width: int = 512, height: int = 320) -> bytes:
         if self.camera_mode == "eye_a":
             bar = torch.full((32, 2, 3), 0.12, dtype=torch.float32)
             pair = torch.cat([self._eye_a_l, bar, self._eye_a_r], dim=1)
@@ -424,7 +424,7 @@ class InteractiveWorld3D:
         strip = torch.cat(
             [self._eye_a_l, bar, self._eye_a_r, mid, self._eye_b_l, bar, self._eye_b_r], dim=1
         )
-        return encode_rgb_png(_upscale_nearest(strip, scale=3))
+        return encode_rgb_png(_upscale_nearest(strip, scale=4))
 
     def state_dict(self) -> Dict[str, object]:
         return {
@@ -762,7 +762,7 @@ def create_3d_portal_server(
                 return
             if path == "/api/3d/frame":
                 with world_lock:
-                    png = portal.render_view_png(width=320, height=200)
+                    png = portal.render_view_png(width=512, height=320)
                 self._send_png(png)
                 return
             if path == "/api/3d/eyes":
