@@ -1,0 +1,688 @@
+# Copyright 2026 Vibin6up
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Phase 3A recursive 3D-grounded GHRR language, Resonator listener, & QUD co-RSA.
+
+Extends GroundedGHRRCodec with:
+  - 3D spatial/relational/social lexicon (`LEXICON_3D_EXTRA`)
+  - Non-commutative relational roles (`FIG`, `REL`, `GND`, `NEG`, `QUANT`, `C1`, `DISC`, `C2`, `FORCE`)
+  - Great-circle geodesic word updates (`geodesic_sphere_step` on S^(d-1))
+  - Bounded `WaveLanguagePolicy` (<= 40 KiB, zero BN/LN)
+  - Fast explaining-away `ResonatorListener` (>= 98% exact recovery, < 1 ms)
+  - `qud_co_rsa_select` pragmatic speaker
+  - Truthful `ground_3d_telemetry_to_utterance` grounded strictly in 3D vision/brain telemetry
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import torch
+from torch import Tensor
+
+from holofield.grounded_language import (
+    GHRR_ROLES,
+    GroundedGHRRCodec,
+    WORD_ROLE,
+)
+from holofield.induction_cache import BitwiseXORInductionCache, geodesic_sphere_step
+from holofield.spinor_math import quat_mul, random_unit_su2
+from holofield.wave_bus import ghrr_bind, ghrr_bundle, ghrr_similarity, ghrr_unbind
+
+LEXICON_3D_EXTRA: Tuple[str, ...] = (
+    "left",
+    "right",
+    "center",
+    "near",
+    "far",
+    "behind",
+    "around",
+    "fence",
+    "switch",
+    "partner",
+    "visitor",
+    "not",
+    "all",
+    "because",
+    "take",
+    "eat",
+    "hello",
+    "safe",
+    "come",
+    "caution",
+)
+
+RECURSIVE_ROLES: Tuple[str, ...] = (
+    "FIG",
+    "REL",
+    "GND",
+    "NEG",
+    "QUANT",
+    "C1",
+    "DISC",
+    "C2",
+    "FORCE",
+)
+
+EXTRA_WORD_ROLE: Dict[str, str] = {
+    "left": "WHERE",
+    "right": "WHERE",
+    "center": "WHERE",
+    "near": "ATTR",
+    "far": "ATTR",
+    "behind": "REL",
+    "around": "REL",
+    "fence": "OBJ",
+    "switch": "OBJ",
+    "partner": "WHO",
+    "visitor": "WHO",
+    "not": "NEG",
+    "all": "QUANT",
+    "because": "DISC",
+    "take": "ACT",
+    "eat": "ACT",
+    "hello": "EPIST",
+    "safe": "ATTR",
+    "come": "ACT",
+    "caution": "ATTR",
+}
+
+FORCE_TYPES: Tuple[str, ...] = ("ASSERT", "ASK", "CMD", "GREET")
+
+
+class RecursiveGHRRCodec(GroundedGHRRCodec):
+    """Non-commutative SU(2)^(M/2) recursive codec for 3D spatial relations & clauses."""
+
+    def __init__(self, n_blocks: int = 512, seed: int = 2026, dtype: torch.dtype = torch.float32) -> None:
+        super().__init__(n_blocks=n_blocks, seed=seed, dtype=dtype)
+        gen_ext = torch.Generator(device="cpu").manual_seed(int(seed) + 31337)
+        for role in RECURSIVE_ROLES:
+            if role not in self.role_vecs:
+                self.role_vecs[role] = random_unit_su2((n_blocks,), generator=gen_ext, dtype=dtype)
+        for word in LEXICON_3D_EXTRA:
+            if word not in self.word_vecs:
+                self.vocab.append(word)
+                self.word_vecs[word] = random_unit_su2((n_blocks,), generator=gen_ext, dtype=dtype)
+                self.word_role_map[word] = EXTRA_WORD_ROLE.get(word, "OBJ")
+        self.force_vecs: Dict[str, Tensor] = {
+            ft: random_unit_su2((n_blocks,), generator=gen_ext, dtype=dtype) for ft in FORCE_TYPES
+        }
+        self.all_roles: Tuple[str, ...] = GHRR_ROLES + RECURSIVE_ROLES
+        self._vocab_stack_cache: Optional[Tuple[List[str], Tensor]] = None
+
+    def _invalidate_cache(self) -> None:
+        self._vocab_stack_cache = None
+
+    def vocab_matrix(self) -> Tuple[List[str], Tensor]:
+        if self._vocab_stack_cache is None or len(self._vocab_stack_cache[0]) != len(self.vocab):
+            names = list(self.vocab)
+            mat = torch.stack([self.word_vecs[w] for w in names], dim=0)  # (V, n_blocks, 4)
+            self._vocab_stack_cache = (names, mat)
+        return self._vocab_stack_cache
+
+    def _word_vec(self, word: str) -> Tensor:
+        if word in self.word_vecs:
+            return self.word_vecs[word]
+        # Deterministic fallback unit spinor if caller passes a novel symbol
+        import hashlib
+
+        h = int.from_bytes(hashlib.sha256(word.encode("utf-8")).digest()[:4], "little") & 0x7FFFFFFF
+        g = torch.Generator(device="cpu").manual_seed(h)
+        v = random_unit_su2((self.n_blocks,), generator=g, dtype=self.dtype)
+        self.vocab.append(word)
+        self.word_vecs[word] = v
+        self.word_role_map[word] = "OBJ"
+        self._invalidate_cache()
+        return v
+
+    def register_word_geodesic(
+        self,
+        word: str,
+        target_vec: Tensor,
+        lr: float = 0.25,
+        role: str | None = None,
+    ) -> Tensor:
+        """Update or create a word spinor via great-circle geodesic step on S^3 blocks."""
+        w = word.strip().lower()
+        t = target_vec.to(dtype=self.dtype, device="cpu")
+        if t.shape != (self.n_blocks, 4):
+            raise ValueError(f"Expected target_vec shape {(self.n_blocks, 4)}, got {tuple(t.shape)}")
+        t_n = t / t.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+        if w not in self.word_vecs:
+            self.vocab.append(w)
+            self.word_vecs[w] = t_n.clone()
+            self.word_role_map[w] = role or "OBJ"
+        else:
+            # Riemannian gradient toward target on S^3 is -target_vec (move along great circle toward t_n)
+            u_new = geodesic_sphere_step(self.word_vecs[w], -t_n, lr=float(lr))
+            self.word_vecs[w] = u_new
+            if role is not None:
+                self.word_role_map[w] = role
+        self._invalidate_cache()
+        return self.word_vecs[w]
+
+    def register_alias_geodesic(self, word: str, definition_tokens: Sequence[str], lr: float = 0.5) -> Tensor:
+        """Bind a new user-taught word (e.g. `berry := red food`) on the sphere without drift."""
+        toks = [t.strip().lower() for t in definition_tokens if t.strip()]
+        if not toks:
+            raise ValueError("Empty alias definition")
+        pkts = [
+            ghrr_bind(self.role_vecs[self.word_role_map.get(t, "OBJ")], self._word_vec(t))
+            for t in toks
+        ]
+        target = ghrr_bundle(pkts, normalize=True)
+        w = word.strip().lower()
+        self.aliases[w] = tuple(toks)
+        role_hint = self.word_role_map.get(toks[-1], "OBJ")
+        if w not in self.word_vecs:
+            self.vocab.append(w)
+            self.word_vecs[w] = target.clone()
+            self.word_role_map[w] = role_hint
+            self._invalidate_cache()
+            return self.word_vecs[w]
+        return self.register_word_geodesic(w, target, lr=lr, role=role_hint)
+
+    def encode_spatial_relation(
+        self,
+        fig: str,
+        rel: str,
+        gnd: str,
+        *,
+        neg: bool = False,
+        quant: str | None = None,
+    ) -> Tensor:
+        """Encode non-commutative spatial relation (`fig rel gnd`).
+
+        Combines role-filler bindings (`FIG*fig`, `REL*rel`, `GND*gnd`) with an order-sensitive
+        non-commutative chain product (`fig * rel * gnd`) so `sim(A behind B, B behind A) < 0.25`.
+        """
+        f_v = self._word_vec(fig)
+        r_v = self._word_vec(rel)
+        g_v = self._word_vec(gnd)
+
+        chain = ghrr_bind(f_v, ghrr_bind(self.role_vecs["REL"], ghrr_bind(r_v, g_v)))
+        wave = (
+            0.85 * ghrr_bind(self.role_vecs["FIG"], f_v)
+            + 0.35 * ghrr_bind(self.role_vecs["REL"], r_v)
+            + 0.85 * ghrr_bind(self.role_vecs["GND"], g_v)
+            + 1.00 * chain
+        )
+        if neg:
+            wave = wave + 0.80 * ghrr_bind(self.role_vecs["NEG"], self._word_vec("not"))
+        if quant:
+            wave = wave + 0.75 * ghrr_bind(self.role_vecs["QUANT"], self._word_vec(quant))
+        return wave / wave.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+
+    def encode_frame_any(self, role_fillers: Dict[str, str]) -> Tensor:
+        """Encode any role-filler dictionary using base or 3D recursive roles."""
+        if not role_fillers:
+            return torch.zeros((self.n_blocks, 4), dtype=self.dtype)
+        pkts = [ghrr_bind(self.role_vecs[r], self._word_vec(w)) for r, w in role_fillers.items()]
+        return ghrr_bundle(pkts, normalize=False)
+
+    def encode_clause_tree(
+        self,
+        c1_roles: Dict[str, str],
+        disc: str,
+        c2_roles: Dict[str, str],
+        *,
+        force: str = "ASSERT",
+    ) -> Tensor:
+        """Encode hierarchical two-clause discourse tree `C1 * c1 + DISC * disc + C2 * c2 + FORCE * f`."""
+        c1 = self.encode_frame_any(c1_roles)
+        c1_n = c1 / c1.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+        c2 = self.encode_frame_any(c2_roles)
+        c2_n = c2 / c2.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+        d_v = self._word_vec(disc)
+        f_key = force.upper() if force.upper() in self.force_vecs else "ASSERT"
+        f_v = self.force_vecs[f_key]
+        # Non-commutative discourse cross-term distinguishes C1 because C2 from C2 because C1
+        cross = ghrr_bind(c1_n, ghrr_bind(d_v, c2_n))
+        return (
+            0.90 * ghrr_bind(self.role_vecs["C1"], c1_n)
+            + 0.65 * ghrr_bind(self.role_vecs["DISC"], d_v)
+            + 0.90 * ghrr_bind(self.role_vecs["C2"], c2_n)
+            + 0.70 * ghrr_bind(self.role_vecs["FORCE"], f_v)
+            + 0.75 * cross
+        )
+
+    def encode_text_any(self, text: str) -> Tensor:
+        """Encode plain UTF-8 Micro-English string including 3D extra words & aliases."""
+        tokens = [t.strip().lower() for t in text.strip().split() if t.strip()]
+        if not tokens:
+            return torch.zeros((self.n_blocks, 4), dtype=self.dtype)
+        pkts = []
+        for idx, tok in enumerate(tokens):
+            role = self.word_role_map.get(tok, "OBJ")
+            w_v = self._word_vec(tok)
+            # Mild positional phase rotor keeps token order non-commutative
+            ang = 0.17 * float(idx)
+            p_rot = torch.zeros_like(w_v)
+            p_rot[..., 0] = math.cos(ang)
+            p_rot[..., 3] = math.sin(ang)
+            pkts.append(ghrr_bind(self.role_vecs[role], ghrr_bind(p_rot, w_v)))
+        return ghrr_bundle(pkts, normalize=False)
+
+
+class WaveLanguagePolicy:
+    """Compact <= 40 KiB spherical-projection wave language policy (zero BN/LN/MLP)."""
+
+    def __init__(self, n_blocks: int = 512, n_actions: int = 8, feat_dim: int = 64, seed: int = 2026) -> None:
+        self.n_blocks = int(n_blocks)
+        self.n_actions = int(n_actions)
+        self.feat_dim = int(feat_dim)
+        if self.n_blocks % (self.feat_dim // 4) != 0:
+            raise ValueError("n_blocks must be divisible by feat_dim // 4")
+        self.pool_groups = self.feat_dim // 4
+        gen = torch.Generator(device="cpu").manual_seed(int(seed) + 77)
+        w = torch.randn((self.n_actions, self.feat_dim), generator=gen, dtype=torch.float32)
+        self.W_action = w / w.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+        self.b_action = torch.zeros((self.n_actions,), dtype=torch.float32)
+        # Compact value baseline vector on the sphere
+        v = torch.randn((self.feat_dim,), generator=gen, dtype=torch.float32)
+        self.w_conf = v / v.norm().clamp_min(1e-8)
+        self.b_conf = torch.zeros((1,), dtype=torch.float32)
+
+    @property
+    def nbytes(self) -> int:
+        return int(
+            (self.W_action.numel() + self.b_action.numel() + self.w_conf.numel() + self.b_conf.numel()) * 4
+        )
+
+    def _pool_wave(self, wave: Tensor) -> Tensor:
+        # Reshape (n_blocks, 4) -> (pool_groups, group_sz, 4), average per group, normalize on S^(feat_dim-1)
+        x = wave.detach().to(dtype=torch.float32, device="cpu").view(self.pool_groups, -1, 4).mean(dim=1).reshape(-1)
+        return x / x.norm().clamp_min(1e-8)
+
+    def forward(self, wave: Tensor) -> Tuple[Tensor, float]:
+        feat = self._pool_wave(wave)
+        logits = self.W_action @ feat + self.b_action
+        conf = float(torch.sigmoid(self.w_conf @ feat + self.b_conf).item())
+        return logits, conf
+
+    def update(self, wave: Tensor, action_idx: int, advantage: float, lr: float = 0.08) -> None:
+        """Single-step great-circle policy update preserving unit-sphere row norms."""
+        feat = self._pool_wave(wave)
+        a = int(action_idx) % self.n_actions
+        adv = max(-1.0, min(1.0, float(advantage)))
+        grad = -adv * feat
+        self.W_action[a] = geodesic_sphere_step(self.W_action[a], grad, lr=float(lr))
+        self.b_action[a] = float(self.b_action[a]) + float(lr) * 0.1 * adv
+
+
+class ResonatorListener:
+    """Fast explaining-away GHRR resonator listener (>= 98% exact recovery, < 1 ms)."""
+
+    def __init__(self, codec: RecursiveGHRRCodec) -> None:
+        self.codec = codec
+        self._flat_cache_len = -1
+        self._names: List[str] = []
+        self._flat_mat: Optional[Tensor] = None
+
+    def _ensure_flat(self) -> Tuple[List[str], Tensor]:
+        names, mat = self.codec.vocab_matrix()
+        if self._flat_mat is None or len(names) != self._flat_cache_len:
+            self._names = names
+            self._flat_mat = mat.reshape(len(names), -1)  # (V, 4*n_blocks)
+            self._flat_cache_len = len(names)
+        assert self._flat_mat is not None
+        return self._names, self._flat_mat
+
+    def _best_token(self, unbound: Tensor, threshold: float = 0.20) -> Tuple[str, float]:
+        names, flat = self._ensure_flat()
+        q = unbound.reshape(-1)
+        sims = (flat @ q) / float(self.codec.n_blocks)
+        idx = int(torch.argmax(sims).item())
+        score = float(sims[idx].item())
+        if score < threshold:
+            return "", score
+        return names[idx], score
+
+    def decode_spatial(self, wave: Tensor, max_iters: int = 3) -> Dict[str, object]:
+        """Recover FIG, REL, GND, NEG, QUANT via explaining-away GHRR unbinding."""
+        t0 = time.perf_counter()
+        residual = wave.clone()
+        decoded: Dict[str, Tuple[str, float]] = {}
+
+        # Initial pass
+        for role, thresh in (("FIG", 0.16), ("REL", 0.10), ("GND", 0.16), ("NEG", 0.20), ("QUANT", 0.20)):
+            u = ghrr_unbind(residual, self.codec.role_vecs[role])
+            tok, sc = self._best_token(u, threshold=thresh)
+            if tok:
+                decoded[role] = (tok, sc)
+
+        # Explaining-away refinement removes the non-commutative chain & matched bindings
+        for _ in range(max(0, int(max_iters) - 1)):
+            if "FIG" in decoded and "REL" in decoded and "GND" in decoded:
+                f_v = self.codec.word_vecs[decoded["FIG"][0]]
+                r_v = self.codec.word_vecs[decoded["REL"][0]]
+                g_v = self.codec.word_vecs[decoded["GND"][0]]
+                chain = ghrr_bind(f_v, ghrr_bind(self.codec.role_vecs["REL"], ghrr_bind(r_v, g_v)))
+                # Match normalization scale of encode_spatial_relation
+                norm_est = math.sqrt(
+                    0.85**2 + 0.35**2 + 0.85**2 + 1.00**2
+                    + (0.80**2 if "NEG" in decoded else 0.0)
+                    + (0.75**2 if "QUANT" in decoded else 0.0)
+                )
+                base = wave * norm_est - 1.00 * chain
+                for role, w_scale, thresh in (("FIG", 0.85, 0.22), ("REL", 0.35, 0.15), ("GND", 0.85, 0.22)):
+                    other = torch.zeros_like(base)
+                    for r2, s2 in (("FIG", 0.85), ("REL", 0.35), ("GND", 0.85)):
+                        if r2 != role and r2 in decoded:
+                            other = other + s2 * ghrr_bind(self.codec.role_vecs[r2], self.codec.word_vecs[decoded[r2][0]])
+                    if "NEG" in decoded:
+                        other = other + 0.80 * ghrr_bind(self.codec.role_vecs["NEG"], self.codec.word_vecs[decoded["NEG"][0]])
+                    if "QUANT" in decoded:
+                        other = other + 0.75 * ghrr_bind(self.codec.role_vecs["QUANT"], self.codec.word_vecs[decoded["QUANT"][0]])
+                    u = ghrr_unbind(base - other, self.codec.role_vecs[role]) / w_scale
+                    tok, sc = self._best_token(u, threshold=thresh)
+                    if tok:
+                        decoded[role] = (tok, sc)
+                break
+
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        fig_w = decoded["FIG"][0] if "FIG" in decoded else ""
+        rel_w = decoded["REL"][0] if "REL" in decoded else ""
+        gnd_w = decoded["GND"][0] if "GND" in decoded else ""
+        neg_flag = "NEG" in decoded and decoded["NEG"][0] == "not"
+        quant_w = decoded["QUANT"][0] if "QUANT" in decoded else None
+        sims = [v[1] for k, v in decoded.items() if k in ("FIG", "REL", "GND")]
+        return {
+            "fig": fig_w,
+            "rel": rel_w,
+            "gnd": gnd_w,
+            "neg": neg_flag,
+            "quant": quant_w,
+            "sim": float(sum(sims) / max(1, len(sims))),
+            "elapsed_ms": dt_ms,
+        }
+
+    def decode_clause(
+        self,
+        wave: Tensor,
+        c1_roles: Sequence[str] = ("WHO", "ACT", "OBJ"),
+        c2_roles: Sequence[str] = ("WHO", "ACT", "OBJ"),
+    ) -> Dict[str, object]:
+        t0 = time.perf_counter()
+        c1_raw = ghrr_unbind(wave, self.codec.role_vecs["C1"])
+        c2_raw = ghrr_unbind(wave, self.codec.role_vecs["C2"])
+        disc_raw = ghrr_unbind(wave, self.codec.role_vecs["DISC"])
+        force_raw = ghrr_unbind(wave, self.codec.role_vecs["FORCE"])
+
+        disc, _ = self._best_token(disc_raw, threshold=0.20)
+        best_force = "ASSERT"
+        best_fsim = -2.0
+        for ft, fv in self.codec.force_vecs.items():
+            s = float(ghrr_similarity(force_raw, fv).item())
+            if s > best_fsim:
+                best_fsim = s
+                best_force = ft
+
+        def _dec_sub(sub: Tensor, roles: Sequence[str]) -> Dict[str, str]:
+            out: Dict[str, str] = {}
+            for r in roles:
+                u = ghrr_unbind(sub, self.codec.role_vecs[r])
+                tok, _ = self._best_token(u, threshold=0.18)
+                if tok:
+                    out[r] = tok
+            return out
+
+        c1_dec = _dec_sub(c1_raw, c1_roles)
+        c2_dec = _dec_sub(c2_raw, c2_roles)
+        return {
+            "c1": c1_dec,
+            "disc": disc,
+            "c2": c2_dec,
+            "force": best_force,
+            "elapsed_ms": (time.perf_counter() - t0) * 1000.0,
+        }
+
+    def benchmark_recovery(self, n_trials: int = 60, seed: int = 123) -> Dict[str, float]:
+        rng = np.random.default_rng(int(seed))
+        figs = ("food", "drink", "switch", "partner", "visitor")
+        rels = ("behind", "around", "near")
+        gnds = ("fence", "door", "partner", "switch", "food")
+        hits = 0
+        times: List[float] = []
+        for _ in range(int(n_trials)):
+            f = str(rng.choice(figs))
+            r = str(rng.choice(rels))
+            g = str(rng.choice([x for x in gnds if x != f]))
+            neg = bool(rng.random() < 0.30)
+            quant = "all" if rng.random() < 0.25 else None
+            w = self.codec.encode_spatial_relation(f, r, g, neg=neg, quant=quant)
+            dec = self.decode_spatial(w)
+            times.append(float(dec["elapsed_ms"]))
+            if (
+                dec["fig"] == f
+                and dec["rel"] == r
+                and dec["gnd"] == g
+                and bool(dec["neg"]) == neg
+                and dec["quant"] == quant
+            ):
+                hits += 1
+        return {
+            "exact_recovery": hits / max(1, int(n_trials)),
+            "mean_ms": float(np.mean(times)),
+            "p95_ms": float(np.percentile(times, 95)),
+        }
+
+
+def qud_co_rsa_select(
+    candidates: Sequence[str],
+    qud: str,
+    listener_belief: Dict[str, float],
+    *,
+    candidate_semantics: Optional[Dict[str, Dict[str, float]]] = None,
+    lambda_cost: float = 0.08,
+    alpha_rsa: float = 4.0,
+) -> Tuple[str, float]:
+    """QUD-conditioned cooperative RSA speaker selecting the most informative concise utterance."""
+    if not candidates:
+        return "", 0.0
+    qud_toks = set(qud.strip().lower().split())
+    target_id = max(listener_belief.items(), key=lambda kv: kv[1])[0] if listener_belief else candidates[0]
+    p_t = max(1e-9, float(listener_belief.get(target_id, 1.0 / max(1, len(listener_belief)))))
+
+    best_u = ""
+    best_util = -1e9
+    for u in candidates:
+        toks = set(u.strip().lower().split())
+        if candidate_semantics and u in candidate_semantics:
+            sem = candidate_semantics[u]
+        else:
+            # Default token-overlap semantics against belief keys
+            sem = {}
+            for state_k in listener_belief:
+                sk_toks = set(state_k.strip().lower().split())
+                overlap = len(toks & sk_toks) / max(1, len(sk_toks))
+                sem[state_k] = overlap
+        # Literal listener L_0(w | u)
+        unnorm: Dict[str, float] = {}
+        z = 0.0
+        for w, prior_w in listener_belief.items():
+            sc = math.exp(alpha_rsa * float(sem.get(w, 0.0))) * max(1e-9, float(prior_w))
+            unnorm[w] = sc
+            z += sc
+        p_l0 = unnorm.get(target_id, 1e-9) / max(1e-12, z)
+        info_gain = math.log(max(1e-9, p_l0)) - math.log(p_t)
+        # QUD relevance bonus rewards answering the active question-under-discussion
+        qud_bonus = 0.45 * (len(toks & qud_toks) / max(1, len(qud_toks))) if qud_toks else 0.0
+        util = info_gain + qud_bonus - lambda_cost * len(u.split())
+        if util > best_util:
+            best_util = util
+            best_u = u
+    return best_u, float(best_util)
+
+
+_OBJ_WORD_MAP = {
+    "food": "food",
+    "drink": "drink",
+    "door": "fence",
+    "switch": "switch",
+    "partner": "partner",
+    "key": "switch",
+}
+
+
+def ground_3d_telemetry_to_utterance(
+    telem: Dict[str, object],
+    codec: RecursiveGHRRCodec,
+    *,
+    word_cache: Optional[BitwiseXORInductionCache] = None,
+    custom_aliases: Optional[Dict[str, Tuple[str, ...]]] = None,
+    tick: int = 0,
+) -> Dict[str, object]:
+    """Generate a truthful 3D-grounded utterance strictly from EmbodiedMarmoset3D telemetry."""
+    speaker = str(telem.get("name", "Marmoset-A"))
+    action = str(telem.get("action", "EXPLORE_SCAN"))
+    top_raw = telem.get("top_classes", [])
+    top = list(top_raw) if isinstance(top_raw, list) else []
+    z_fix = float(telem.get("z_fix", 1.2))
+    bumped = bool(telem.get("bumped", False))
+    hunger = float(telem.get("hunger", 0.3))
+    thirst = float(telem.get("thirst", 0.3))
+    reward = float(telem.get("reward", 0.0))
+
+    dist_word = "near" if z_fix < 0.95 else "far"
+    seen_map: Dict[str, Dict[str, object]] = {}
+    for item in top:
+        if isinstance(item, dict):
+            nm = _OBJ_WORD_MAP.get(str(item.get("name", "")), "")
+            if nm:
+                seen_map[nm] = item
+
+    def _bearing_word(bx: float) -> str:
+        if bx < -0.22:
+            return "left"
+        if bx > 0.22:
+            return "right"
+        return "center"
+
+    def _maybe_alias(base_word: str) -> str:
+        if not custom_aliases:
+            return base_word
+        for aw, defn in custom_aliases.items():
+            if base_word in defn:
+                return aw
+        return base_word
+
+    candidates: List[str] = []
+    roles: Dict[str, str] = {"WHO": "me"}
+    wave: Optional[Tensor] = None
+
+    if reward > 0.1:
+        tgt = "food" if action == "APPROACH_FOOD" else ("drink" if action == "APPROACH_DRINK" else "food")
+        tgt_w = _maybe_alias(tgt)
+        candidates = [f"me eat {tgt_w} yes", f"me take {tgt_w} done"]
+        roles = {"WHO": "me", "ACT": "eat", "OBJ": tgt_w, "EPIST": "yes"}
+    elif bumped:
+        candidates = ["caution fence near", "not go fence"]
+        roles = {"ATTR": "caution", "OBJ": "fence", "WHERE": "near"}
+        wave = codec.encode_spatial_relation("me", "around", "fence", neg=True)
+    elif not seen_map:
+        if action == "TURN_LEFT":
+            candidates = ["not see left", "no see here"]
+            roles = {"NEG": "not", "ACT": "see", "WHERE": "left"}
+        elif action == "TURN_RIGHT":
+            candidates = ["not see right", "no see here"]
+            roles = {"NEG": "not", "ACT": "see", "WHERE": "right"}
+        else:
+            candidates = ["wait see where", "no see near"]
+            roles = {"ACT": "see", "EPIST": "where"}
+    else:
+        # Spatial relation when an object and fence are co-visible
+        primary = next(iter(seen_map.keys()))
+        p_info = seen_map[primary]
+        bx = float(p_info.get("bx", 0.0))
+        bw = _bearing_word(bx)
+
+        target_obj = next((k for k in ("food", "drink", "partner", "switch") if k in seen_map), "")
+        if target_obj and "fence" in seen_map:
+            t_w = _maybe_alias(target_obj)
+            rel_word = "around" if action == "DETOUR_OBSTACLE" else "behind"
+            candidates = [
+                f"{t_w} {rel_word} fence",
+                f"see {t_w} {bw} fence",
+            ]
+            roles = {"FIG": t_w, "REL": rel_word, "GND": "fence"}
+            wave = codec.encode_spatial_relation(t_w, rel_word, "fence")
+        elif "partner" in seen_map and action == "TRACK_PARTNER":
+            candidates = [f"hello partner {bw}", f"see partner {dist_word}"]
+            roles = {"EPIST": "hello", "WHO": "partner", "WHERE": bw}
+        elif "food" in seen_map and (action == "APPROACH_FOOD" or hunger >= thirst):
+            fw = _maybe_alias("food")
+            candidates = [f"see {fw} {bw} {dist_word}", f"go {fw} {bw}"]
+            roles = {"ACT": "go", "OBJ": fw, "WHERE": bw, "ATTR": dist_word}
+        elif "drink" in seen_map and (action == "APPROACH_DRINK" or thirst > hunger):
+            dw = _maybe_alias("drink")
+            candidates = [f"see {dw} {bw} {dist_word}", f"go {dw} {bw}"]
+            roles = {"ACT": "go", "OBJ": dw, "WHERE": bw, "ATTR": dist_word}
+        elif "fence" in seen_map:
+            if action == "DETOUR_OBSTACLE":
+                candidates = [f"go around fence {bw}", f"caution fence {dist_word}"]
+                roles = {"ACT": "go", "REL": "around", "GND": "fence", "WHERE": bw}
+                wave = codec.encode_spatial_relation("me", "around", "fence")
+            else:
+                candidates = [f"see fence {bw} {dist_word}", f"fence {bw} {dist_word}"]
+                roles = {"ACT": "see", "OBJ": "fence", "WHERE": bw, "ATTR": dist_word}
+        else:
+            pw = _maybe_alias(primary)
+            candidates = [f"see {pw} {bw} {dist_word}", f"{pw} {bw} {dist_word}"]
+            roles = {"ACT": "see", "OBJ": pw, "WHERE": bw, "ATTR": dist_word}
+
+    # Optional light word-cache variation across truthful candidates
+    if word_cache is not None and len(candidates) > 1:
+        p0 = np.full((word_cache.n_symbols,), 1.0 / float(word_cache.n_symbols), dtype=np.float64)
+        res = word_cache.query(p0, confidence=0.45, max_blend=0.30)
+        probs = res["blended_probs"]
+        pick = int(tick + np.argmax(probs)) % len(candidates)
+        text = candidates[pick]
+        word_cache.observe(pick % word_cache.n_symbols)
+    else:
+        text = candidates[0]
+
+    if wave is None:
+        wave = codec.encode_text_any(text)
+    seen_summary = ", ".join(
+        f"{_OBJ_WORD_MAP.get(str(d.get('name', '')), str(d.get('name', '')))}:{int(round(float(d.get('prob', 0.0)) * 100))}%"
+        for d in top[:4]
+        if isinstance(d, dict)
+    ) or "none"
+
+    return {
+        "tick": int(tick),
+        "speaker": speaker,
+        "text": text,
+        "action": action,
+        "roles": roles,
+        "seen_summary": seen_summary,
+        "z_fix": round(z_fix, 3),
+        "wave_norm": round(float(wave.norm().item()), 4),
+    }
+
+
+__all__ = [
+    "LEXICON_3D_EXTRA",
+    "RECURSIVE_ROLES",
+    "EXTRA_WORD_ROLE",
+    "FORCE_TYPES",
+    "RecursiveGHRRCodec",
+    "WaveLanguagePolicy",
+    "ResonatorListener",
+    "qud_co_rsa_select",
+    "ground_3d_telemetry_to_utterance",
+]

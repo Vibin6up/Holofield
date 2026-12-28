@@ -42,8 +42,15 @@ from holofield.avatars3d import (
     encode_rgb_png,
 )
 from holofield.brain3d import EmbodiedMarmoset3D
+from holofield.induction_cache import BitwiseXORInductionCache
 from holofield.locomotion3d import MarmosetMotorPolicy3D
 from holofield.marmoset_world import DualMarmosetWorld
+from holofield.moram import ProductKeyMoRAM
+from holofield.recursive_language import (
+    RecursiveGHRRCodec,
+    ground_3d_telemetry_to_utterance,
+)
+from holofield.schema_compiler import SchemaCompiler, encode_relational_situation_key
 from holofield.vision3d import BinocularS2VisualCortex3D
 from holofield.warp_world3d import (
     FLAG_CLIMBABLE,
@@ -171,6 +178,16 @@ class InteractiveWorld3D:
         self._reward_a: float = 0.0
         self._reward_b: float = 0.0
         self._spawn_rng = __import__("random").Random(self.seed + 707)
+        self.codec_3d = RecursiveGHRRCodec(n_blocks=512, seed=self.seed)
+        self.moram = ProductKeyMoRAM(n_half=128, slot_dim=32, max_slots_per_bucket=4, seed=self.seed)
+        self.schema_compiler = SchemaCompiler(self.moram, d_k=32)
+        self.word_cache_a = BitwiseXORInductionCache(window_size=256, n_symbols=8)
+        self.word_cache_b = BitwiseXORInductionCache(window_size=256, n_symbols=8)
+        self._dialogue_3d: List[Dict[str, object]] = []
+        self._attention_log: List[Dict[str, object]] = []
+        self._custom_aliases_3d: Dict[str, Tuple[str, ...]] = {}
+        self._last_action_a: str = ""
+        self._last_action_b: str = ""
         self.cct_kelvin: float = 5500.0
         self.camera_mode: CameraMode = "spectator"
         self.cam_pos: Tuple[float, float, float] = (0.0, 1.35, -2.55)
@@ -392,6 +409,76 @@ class InteractiveWorld3D:
             dr[3] = self._spawn_rng.uniform(0.35, 1.8)
         return reward
 
+    def _record_dialogue_3d(
+        self,
+        speaker: str,
+        text: str,
+        *,
+        tick: int | None = None,
+        roles: Optional[Dict[str, str]] = None,
+        seen: str = "",
+    ) -> None:
+        entry: Dict[str, object] = {
+            "tick": int(self._tick if tick is None else tick),
+            "speaker": str(speaker),
+            "text": str(text),
+        }
+        if roles:
+            entry["roles"] = dict(roles)
+        if seen:
+            entry["seen"] = str(seen)
+        self._dialogue_3d.append(entry)
+        if len(self._dialogue_3d) > 80:
+            self._dialogue_3d = self._dialogue_3d[-80:]
+
+    def _log_attention(self, telem: Dict[str, object], *, event: str = "") -> None:
+        top = telem.get("top_classes", [])
+        seen_list = []
+        if isinstance(top, list):
+            for c in top[:4]:
+                if isinstance(c, dict):
+                    nm = str(c.get("name", ""))
+                    if nm == "door":
+                        nm = "fence"
+                    seen_list.append(f"{nm}:{int(round(float(c.get('prob', 0.0)) * 100))}%")
+        entry: Dict[str, object] = {
+            "tick": int(self._tick),
+            "speaker": str(telem.get("name", "Marmoset")),
+            "action": str(telem.get("action", "")),
+            "seen": ", ".join(seen_list) if seen_list else "none",
+            "z_fix": float(telem.get("z_fix", 0.0)),
+            "ach": float(telem.get("ach", 0.0)),
+            "ne": float(telem.get("ne", 0.0)),
+            "serotonin": float(telem.get("serotonin", 0.0)),
+            "slots": int(telem.get("active_slots", 0)),
+            "cache_depth": int(telem.get("cache_depth", 0)),
+            "cache_w": float(telem.get("cache_w", 0.0)),
+            "bumped": bool(telem.get("bumped", False)),
+            "reward": float(telem.get("reward", 0.0)),
+            "event": str(event),
+        }
+        self._attention_log.append(entry)
+        if len(self._attention_log) > 80:
+            self._attention_log = self._attention_log[-80:]
+
+    def _emit_grounded_utterance(self, telem: Dict[str, object], word_cache: BitwiseXORInductionCache) -> None:
+        utt = ground_3d_telemetry_to_utterance(
+            telem,
+            self.codec_3d,
+            word_cache=word_cache,
+            custom_aliases=self._custom_aliases_3d,
+            tick=self._tick,
+        )
+        self._record_dialogue_3d(
+            str(utt["speaker"]),
+            str(utt["text"]),
+            tick=self._tick,
+            roles=utt.get("roles"),  # type: ignore[arg-type]
+            seen=str(utt.get("seen_summary", "")),
+        )
+        # Ensure matching tick entry exists in attention log for direct cross-reference
+        self._log_attention(telem, event="say")
+
     def step(self, dt: float = 0.08, step_brain: bool = True) -> Dict[str, object]:
         self._tick += 1
         t = self._tick * dt
@@ -423,6 +510,32 @@ class InteractiveWorld3D:
             self._reward_b = self._check_consume_reward(self.marm_b, self.brain_3d_b)
             self.marm_a.vergence = self.brain_3d_a.oculomotor.vergence
             self.marm_b.vergence = self.brain_3d_b.oculomotor.vergence
+
+            # Compile verified positive consumption episodes into ProductKeyMoRAM
+            for telem_x, rew_x in ((ta, self._reward_a), (tb, self._reward_b)):
+                if rew_x > 0.1:
+                    act_x = str(telem_x.get("action", "APPROACH_FOOD"))
+                    goal_x = "drink" if "DRINK" in act_x else "food"
+                    self.schema_compiler.compile_episode(goal_x, "center", False, "normal", act_x, True)
+
+            # Tick-aligned attention log (every 6 ticks, or immediately on action change / bump / reward)
+            act_a = str(ta.get("action", ""))
+            act_b = str(tb.get("action", ""))
+            if act_a != self._last_action_a or self._bumped_a or self._reward_a > 0.1 or (self._tick % 6 == 0):
+                ev = "eat" if self._reward_a > 0.1 else ("bump" if self._bumped_a else ("switch" if act_a != self._last_action_a else ""))
+                self._log_attention(ta, event=ev)
+            if act_b != self._last_action_b or self._bumped_b or self._reward_b > 0.1 or (self._tick % 6 == 0):
+                ev = "eat" if self._reward_b > 0.1 else ("bump" if self._bumped_b else ("switch" if act_b != self._last_action_b else ""))
+                self._log_attention(tb, event=ev)
+            self._last_action_a = act_a
+            self._last_action_b = act_b
+
+            # Grounded 3D Micro-English utterances synced to tick (never 2D room dialogue!)
+            if step_brain and not self.prelinguistic_only:
+                if self._tick % 24 == 1 or (self._reward_a > 0.1):
+                    self._emit_grounded_utterance(ta, self.word_cache_a)
+                elif self._tick % 24 == 13 or (self._reward_b > 0.1):
+                    self._emit_grounded_utterance(tb, self.word_cache_b)
         else:
             # Legacy scripted sway/gaze mode (kept for backward-compat Phase 2C tests)
             self.marm_a.pos = (-0.78 + 0.14 * math.sin(t * 0.45), 0.0, 0.72 + 0.10 * math.cos(t * 0.35))
@@ -448,7 +561,7 @@ class InteractiveWorld3D:
 
         self._sync_avatars()
         self._render_marmoset_eyes()
-        if step_brain and not self.prelinguistic_only:
+        if step_brain and not self.prelinguistic_only and not self.closed_loop_3d:
             self.brain_world.step()
         return self.state_dict()
 
@@ -538,13 +651,65 @@ class InteractiveWorld3D:
         self._last_object_kind = k
         self._sync_avatars()
         self._render_marmoset_eyes()
+        self._attention_log.append({
+            "tick": int(self._tick),
+            "speaker": "Visitor",
+            "action": "DROP",
+            "seen": k,
+            "z_fix": 1.15,
+            "ach": 0.0,
+            "ne": 0.0,
+            "serotonin": 0.0,
+            "slots": 0,
+            "cache_depth": 0,
+            "cache_w": 0.0,
+            "bumped": False,
+            "reward": 0.0,
+            "event": f"drop:{k}",
+        })
+        if len(self._attention_log) > 80:
+            self._attention_log = self._attention_log[-80:]
         return {"ok": True, "kind": k, "slot": slot, "pos": [round(bx, 3), 0.20, round(bz, 3)]}
 
     def human_say(self, text: str, target: str = "both") -> Dict[str, object]:
         if self.prelinguistic_only:
             return {"ok": False, "reason": "PRELINGUISTIC_MUTED"}
+        raw = str(text).strip()
+        if not raw:
+            return {"ok": False, "reason": "EMPTY"}
         tgt = target if target in ("both", "A", "B") else "both"
-        res = self.brain_world.human_say(text, target=tgt)  # type: ignore[arg-type]
+        if self.closed_loop_3d:
+            # Handle live alias teaching: `word := def1 def2`
+            if ":=" in raw:
+                lhs, rhs = raw.split(":=", 1)
+                word = lhs.strip().lower().split()[0] if lhs.strip() else ""
+                defn = tuple(t.strip().lower() for t in rhs.strip().split() if t.strip())
+                if not word or not defn:
+                    return {"ok": False, "reason": "BAD_ALIAS_SYNTAX"}
+                self.codec_3d.register_alias_geodesic(word, defn)
+                self._custom_aliases_3d[word] = defn
+                k_alias = encode_relational_situation_key("alias", word, False, "lex", d_k=32)
+                v_alias = encode_relational_situation_key("def", "_".join(defn), False, "lex", d_k=32)
+                self.moram.write(k_alias, v_alias, label=f"ALIAS:{word}:={' '.join(defn)}")
+                self._record_dialogue_3d("Human", raw, tick=self._tick)
+                if self.visitor.present:
+                    self.trigger_wave(duration=1.6)
+                return {
+                    "ok": True,
+                    "alias": word,
+                    "definition": list(defn),
+                    "moram_facts": self.moram.fact_count,
+                }
+            # Normal chat: log Human line + elicit immediate grounded reply from target marmoset(s)
+            self._record_dialogue_3d("Human", raw, tick=self._tick)
+            if tgt in ("both", "A") and self.brain_3d_a.last_telemetry:
+                self._emit_grounded_utterance(self.brain_3d_a.last_telemetry, self.word_cache_a)
+            if tgt in ("both", "B") and self.brain_3d_b.last_telemetry:
+                self._emit_grounded_utterance(self.brain_3d_b.last_telemetry, self.word_cache_b)
+            if self.visitor.present:
+                self.trigger_wave(duration=1.6)
+            return {"ok": True, "target": tgt, "tick": self._tick}
+        res = self.brain_world.human_say(raw, target=tgt)  # type: ignore[arg-type]
         if res.get("ok") and self.visitor.present:
             self.trigger_wave(duration=1.6)
         return res
@@ -619,7 +784,10 @@ class InteractiveWorld3D:
                 "pitch": round(self.visitor.pitch, 3),
                 "waving": self.visitor.wave_timer > 0.0,
             },
-            "dialogue": list(self.brain_world.dialogue_log[-18:]),
+            "dialogue": list(self._dialogue_3d[-40:]) if self.closed_loop_3d else list(self.brain_world.dialogue_log[-18:]),
+            "attention_log": list(self._attention_log[-50:]),
+            "moram_facts": int(self.moram.fact_count),
+            "aliases_3d": {k: list(v) for k, v in self._custom_aliases_3d.items()},
             "milestones": list(self.brain_world.milestones[-6:]),
         }
 
@@ -648,10 +816,13 @@ _PORTAL3D_HTML = """<!doctype html>
   button.active { background:#1f6feb; border-color:#388bfd; }
   input[type=text] { flex:1; cursor:text; min-width:120px; }
   .chat-log { height:250px; overflow-y:auto; background:#0d1117; border:1px solid var(--bd); border-radius:8px; padding:8px; font-size:13px; display:flex; flex-direction:column; gap:6px; }
+  .brain-log { height:220px; overflow-y:auto; background:#0d1117; border:1px solid var(--bd); border-radius:8px; padding:8px; font-size:12px; display:flex; flex-direction:column; gap:5px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
   .msg { padding:5px 8px; border-radius:6px; background:#1c2128; }
   .msg.human { border-left:3px solid var(--gr); }
+  .msg.visitor { border-left:3px solid var(--ac); }
   .msg.a { border-left:3px solid #d29922; }
   .msg.b { border-left:3px solid #a371f7; }
+  .tk { color:var(--mut); font-size:11px; margin-right:6px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
   .mut { color:var(--mut); font-size:12px; }
   .dpad { display:grid; grid-template-columns:repeat(3,44px); gap:4px; }
 </style>
@@ -725,7 +896,13 @@ _PORTAL3D_HTML = """<!doctype html>
       <button onclick="sendChat()">Send</button>
     </div>
     <div class="mut" id="pose-info"></div>
-    <div style="border-top:1px solid var(--bd); padding-top:8px; font-size:12px;" id="brain-telem"></div>
+    <div style="border-top:1px solid var(--bd); padding-top:8px; display:flex; flex-direction:column; gap:6px;">
+      <div class="row" style="justify-content:space-between;">
+        <span style="font-size:12px; color:var(--ac);" id="brain-hdr">Closed-Loop 3D Brains · Attention Log</span>
+        <button id="btn-brain-scroll" style="font-size:11px; padding:3px 8px;" onclick="toggleBrainScroll()">Auto-scroll: ON</button>
+      </div>
+      <div class="brain-log" id="brain-log"></div>
+    </div>
   </section>
 </main>
 <script>
@@ -784,6 +961,12 @@ view.addEventListener("pointermove", (e) => {
   drag = {x: e.clientX, y: e.clientY};
   mv(0, 0, 0, dx * 0.008, -dy * 0.006);
 });
+let brainAutoScroll = true;
+function toggleBrainScroll() {
+  brainAutoScroll = !brainAutoScroll;
+  document.getElementById("btn-brain-scroll").textContent = "Auto-scroll: " + (brainAutoScroll ? "ON" : "OFF");
+}
+function esc(x) { return String(x || "").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
 async function refresh() {
   const ts = Date.now();
   view.src = "/api/3d/frame?t=" + ts;
@@ -794,23 +977,33 @@ async function refresh() {
     document.getElementById("stat-tick").textContent = "tick: " + s.tick + " · step: " + s.step;
     document.getElementById("stat-warp").textContent = "warp: " + (s.warp_enabled ? "CUDA" : "CPU");
     const log = document.getElementById("chat-log");
+    const chatNearBottom = (log.scrollHeight - log.scrollTop - log.clientHeight) < 40;
     log.innerHTML = (s.dialogue || []).map(d => {
       const sp = String(d.speaker || "");
       const cls = sp === "Human" ? "human" : (sp.endsWith("A") ? "a" : "b");
-      return `<div class="msg ${cls}"><b>${sp}</b>: ${String(d.text || "").replace(/</g,"&lt;")}</div>`;
+      const tk = (d.tick !== undefined) ? `<span class="tk">[${d.tick}]</span>` : "";
+      return `<div class="msg ${cls}">${tk}<b>${esc(sp)}</b>: ${esc(d.text)}</div>`;
     }).join("");
-    log.scrollTop = log.scrollHeight;
+    if (chatNearBottom) log.scrollTop = log.scrollHeight;
     document.getElementById("pose-info").textContent =
       `A ${JSON.stringify(s.marm_a.pos)} | B ${JSON.stringify(s.marm_b.pos)} | Visitor present=${s.visitor.present} ${JSON.stringify(s.visitor.pos)}`;
     document.getElementById("btn-pre").textContent = s.prelinguistic_only ? "Mode: Pre-Ling (P0-P5)" : "Mode: Language";
-    const fmt = (b) => {
-      if (!b || !b.action) return "warming up...";
-      const det = (b.top_classes || []).map(c => `${c.name}:${Math.round(c.prob*100)}%`).join(", ") || "none";
-      return `<b>${b.name}</b> [${b.action}] · seen: ${det}<br/>Z_fix=${b.z_fix}m · ACh=${b.ach} NE=${b.ne} 5-HT=${b.serotonin} · slots=${b.active_slots} · XOR d=${b.cache_depth} w=${b.cache_w}`;
-    };
-    document.getElementById("brain-telem").innerHTML =
-      `<div style="margin-bottom:4px;color:var(--ac);">Closed-Loop 3D Brains (vision: ${s.vision3d_trained ? "trained" : "init"} · motor: ${s.motor3d_trained ? "trained" : "reflex"})</div>` +
-      `<div style="margin-bottom:6px;">${fmt(s.brain_3d_a)}</div><div>${fmt(s.brain_3d_b)}</div>`;
+    document.getElementById("brain-hdr").textContent =
+      `3D Brain Attention Log (vision: ${s.vision3d_trained ? "trained" : "init"} · motor: ${s.motor3d_trained ? "trained" : "reflex"} · MoRAM: ${s.moram_facts || 0})`;
+    const blog = document.getElementById("brain-log");
+    const prevScroll = blog.scrollTop;
+    blog.innerHTML = (s.attention_log || []).map(e => {
+      const sp = String(e.speaker || "");
+      const cls = sp === "Visitor" ? "visitor" : (sp.endsWith("A") ? "a" : "b");
+      const tk = (e.tick !== undefined) ? `<span class="tk">[${e.tick}]</span>` : "";
+      if (sp === "Visitor") {
+        return `<div class="msg ${cls}">${tk}<b>Visitor</b> [${esc(e.action)}] ${esc(e.event || e.seen)}</div>`;
+      }
+      const ev = e.event ? ` · <i>${esc(e.event)}</i>` : "";
+      return `<div class="msg ${cls}">${tk}<b>${esc(sp)}</b> [${esc(e.action)}] seen: ${esc(e.seen)}<br/>` +
+        `<span class="mut">Z=${e.z_fix}m · ACh=${e.ach} NE=${e.ne} 5-HT=${e.serotonin} · slots=${e.slots} · XOR d=${e.cache_depth} w=${e.cache_w}${ev}</span></div>`;
+    }).join("");
+    blog.scrollTop = brainAutoScroll ? blog.scrollHeight : prevScroll;
   } catch (_) {}
 }
 setInterval(refresh, 110);
