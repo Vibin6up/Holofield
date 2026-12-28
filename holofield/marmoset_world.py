@@ -343,7 +343,18 @@ class DualMarmosetWorld:
             sw_quad = erng.choice(occ)
             sw_cands = [t for t in quad_tiles[sw_quad] if t not in used]
             sw_pos = erng.choice(sw_cands) if sw_cands else quad_tiles[sw_quad][0]
-            self.required_key_color = "red" if self.effective_required_key_color == "blue" else "blue"
+            has_north = (self.brain_a.position[1] < self.wall_y) or (self.brain_b.position[1] < self.wall_y)
+            has_south = (self.brain_a.position[1] >= self.wall_y) or (self.brain_b.position[1] >= self.wall_y)
+            if has_north and not has_south:
+                target_eff = "red"
+            elif has_south and not has_north:
+                target_eff = "blue"
+            else:
+                target_eff = "red" if self.effective_required_key_color == "blue" else "blue"
+            if self.lever_rule == "MATCH_COLOR":
+                self.required_key_color = target_eff
+            else:
+                self.required_key_color = "red" if target_eff == "blue" else "blue"
             self.gates_locked = True
             self.objects = [
                 WorldObject("food", "red", nw_p[0], "food"),

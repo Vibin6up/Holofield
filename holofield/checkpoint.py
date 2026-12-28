@@ -573,6 +573,34 @@ def load_world_checkpoint(world: DualMarmosetWorld, path: str | Path) -> Dict[st
                         continue
                     break
 
+    # Ensure 4-room locked doors can always be opened by a key on an occupied North/South half
+    if world.layout == "4room" and all(o.locked for o in world.objects if o.kind == "door"):
+        occ_halves = {
+            "N" if world.brain_a.position[1] < world.wall_y else "S",
+            "N" if world.brain_b.position[1] < world.wall_y else "S",
+        }
+        keys = [o for o in world.objects if o.kind == "key"]
+        eff_key = world.effective_required_key_color
+        eff_reachable = any(
+            k.color == eff_key and (("N" if (k.pos[1] + 0.5) < world.wall_y else "S") in occ_halves)
+            for k in keys
+        )
+        if not eff_reachable:
+            reachable_key = next(
+                (k for k in keys if ("N" if (k.pos[1] + 0.5) < world.wall_y else "S") in occ_halves),
+                None,
+            )
+            if reachable_key is not None:
+                target_eff = reachable_key.color
+                world.required_key_color = (
+                    target_eff
+                    if world.lever_rule == "MATCH_COLOR"
+                    else ("red" if target_eff == "blue" else "blue")
+                )
+                for o in world.objects:
+                    if o.kind == "door" and o.locked:
+                        o.color = world.required_key_color
+
     return {"step_num": world.step_num, "stage": world.stage, "sha256": env["sha256"]}
 
 

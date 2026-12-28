@@ -319,6 +319,54 @@ class TestPhase3CFourRoomAndHemispheres(unittest.TestCase):
         k_cre = br.hemispheres.couple_hemispheres(pfc_g, soc_g)
         self.assertGreater(k_cre["k_c2l"], k_cre["k_l2c"])
 
+    def test_p3c_11_four_room_respawn_and_resume_always_keep_required_key_reachable(self) -> None:
+        for rule in ("MATCH_COLOR", "INVERT_COLOR"):
+            for pa, pb, expected_half in (
+                ([2.5, 2.5], [12.5, 3.0], "N"),
+                ([2.5, 9.0], [12.5, 9.5], "S"),
+            ):
+                w = DualMarmosetWorld(seed=3311, stage="D6", layout="4room")
+                w.lever_rule = rule
+                w.brain_a.position = list(pa)
+                w.brain_b.position = list(pb)
+                w._respawn_episode_objects()
+                eff_key = w.effective_required_key_color
+                matching = [
+                    o for o in w.objects
+                    if o.kind == "key"
+                    and o.color == eff_key
+                    and ("N" if (o.pos[1] + 0.5) < w.wall_y else "S") == expected_half
+                ]
+                self.assertTrue(matching, f"No reachable key for rule={rule}, half={expected_half}, eff={eff_key}")
+
+        # Deadlocked checkpoint rescue on load
+        from holofield.checkpoint import save_world_checkpoint
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "deadlocked.json"
+            w = DualMarmosetWorld(seed=3312, stage="D6", layout="4room")
+            w.lever_rule = "MATCH_COLOR"
+            w.brain_a.position = [5.35, 2.35]
+            w.brain_b.position = [7.50, 3.35]
+            w.required_key_color = "blue"
+            for o in w.objects:
+                if o.kind == "door":
+                    o.color = "blue"
+                    o.locked = True
+                elif o.kind == "key" and o.color == "red":
+                    o.pos = (9, 3)
+                elif o.kind == "key" and o.color == "blue":
+                    o.pos = (5, 7)
+            save_world_checkpoint(w, ckpt)
+
+            w2 = DualMarmosetWorld(seed=999, stage="D0", layout="4room")
+            load_world_checkpoint(w2, ckpt)
+            self.assertEqual(w2.effective_required_key_color, "red")
+            self.assertEqual(w2.required_key_color, "red")
+            for o in w2.objects:
+                if o.kind == "door":
+                    self.assertEqual(o.color, "red")
+
 
 if __name__ == "__main__":
     unittest.main()
