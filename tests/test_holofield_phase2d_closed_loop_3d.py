@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import math
 import tempfile
 import threading
 import unittest
@@ -167,6 +168,38 @@ class TestPhase2DClosedLoop3D(unittest.TestCase):
             srv.stop_event.set()  # type: ignore[attr-defined]
             srv.shutdown()
             srv.server_close()
+
+    def test_p2d_07_no_wall_staring_deadlock_and_bumper_recovery(self) -> None:
+        dev = "cuda" if has_warp_cuda() else "cpu"
+        pw = InteractiveWorld3D(seed=55, device=dev, closed_loop_3d=True, prelinguistic_only=True)
+        # Put both marmosets nose-first into walls staring down at floor (pitch=-0.55)
+        pw.marm_a.pos = (-1.69, 0.0, -2.75)
+        pw.marm_a.body_yaw = 3.14
+        pw.marm_a.head_pitch = -0.55
+        pw.marm_b.pos = (-2.75, 0.0, 2.75)
+        pw.marm_b.body_yaw = -1.57
+        pw.marm_b.head_pitch = -0.55
+        pw._sync_avatars()
+        pw._render_marmoset_eyes()
+        max_ne_a = max_ne_b = 0.0
+        max_esc_a = max_esc_b = 0.0
+        for _ in range(80):
+            st = pw.step(dt=0.08, step_brain=False)
+            max_ne_a = max(max_ne_a, float(st["brain_3d_a"]["ne"]))  # type: ignore[index]
+            max_ne_b = max(max_ne_b, float(st["brain_3d_b"]["ne"]))  # type: ignore[index]
+            max_esc_a = max(max_esc_a, math.hypot(pw.marm_a.pos[0] + 1.69, pw.marm_a.pos[2] + 2.75))
+            max_esc_b = max(max_esc_b, math.hypot(pw.marm_b.pos[0] + 2.75, pw.marm_b.pos[2] - 2.75))
+        # Both must spring head back up toward horizon & turn away from wall
+        self.assertGreater(pw.marm_a.head_pitch, -0.35)
+        self.assertGreater(pw.marm_b.head_pitch, -0.35)
+        self.assertGreater(max_esc_a, 0.25)
+        self.assertGreater(max_esc_b, 0.25)
+        # NE must fire autonomously when escaping empty-FOV/wall deadlock
+        self.assertGreater(max_ne_a, 0.55)
+        self.assertGreater(max_ne_b, 0.55)
+        # Must NOT remain self-locked in APPROACH_FOVEA with cache_w >= 0.80
+        self.assertLess(float(st["brain_3d_a"]["cache_w"]), 0.50)  # type: ignore[index]
+        self.assertLess(float(st["brain_3d_b"]["cache_w"]), 0.50)  # type: ignore[index]
 
 
 if __name__ == "__main__":

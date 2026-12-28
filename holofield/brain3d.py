@@ -395,6 +395,12 @@ class EmbodiedMarmoset3D:
         self._rng = np.random.default_rng(int(seed) + 555)
         self._last_telemetry: Dict[str, object] = {}
         self.step_count: int = 0
+        self._stuck_ticks: int = 0
+        self._empty_fov_ticks: int = 0
+        self._prev_bumped: bool = False
+        self._scan_dir: float = 1.0 if (int(seed) % 2 == 0) else -1.0
+        self._turn_commit_ticks: int = 0
+        self._forage_ticks: int = 0
 
     @property
     def last_telemetry(self) -> Dict[str, object]:
@@ -409,6 +415,10 @@ class EmbodiedMarmoset3D:
         *,
         dt: float = 0.08,
         prelinguistic_only: bool = False,
+        bumped: bool = False,
+        reward_signal: float = 0.0,
+        head_pitch_curr: float = 0.0,
+        head_yaw_curr: float = 0.0,
     ) -> Dict[str, object]:
         """Step closed-loop perception -> memory -> neuromod -> XOR cache -> 3D motor command."""
         self.step_count += 1
@@ -447,7 +457,7 @@ class EmbodiedMarmoset3D:
         top_classes: List[Dict[str, object]] = []
         for ci, cname in enumerate(VISION_CLASSES):
             p = float(probs[ci])
-            if p >= 0.45:
+            if p >= 0.55:
                 bx, by = float(bearing[ci, 0]), float(bearing[ci, 1])
                 ego_pos = (bx * z_fix * 0.72, max(0.05, 0.50 - by * z_fix * 0.5), z_fix)
                 voe = self.object_files.upsert(
@@ -456,48 +466,113 @@ class EmbodiedMarmoset3D:
                 voe_max = max(voe_max, voe)
                 top_classes.append({"name": cname, "prob": round(p, 3), "bx": round(bx, 3), "by": round(by, 3)})
         top_classes.sort(key=lambda d: float(d["prob"]), reverse=True)
+        has_detection = len(top_classes) > 0
         # Keep slots bound with AKOrN Hopf phase synchronization
         self.binder.bind_step(self.object_files.slots[:, :8], n_iters=3)
 
-        # Homeostatic drives + 4-neuromodulator quadrant + NE invalidation on XOR cache
-        self.brain.drives.step_metabolism(dh=0.002, dt=0.0025)
+        # Tactile bumper & empty-FOV stuck tracking (breaks wall-staring loops autonomously)
+        if not has_detection:
+            self._empty_fov_ticks += 1
+        else:
+            self._empty_fov_ticks = 0
+
+        if bumped:
+            self._stuck_ticks += 1
+            if not self._prev_bumped and self._turn_commit_ticks == 0:
+                self._scan_dir = -self._scan_dir
+            self._turn_commit_ticks = 11
+            self._forage_ticks = 0
+        elif not has_detection:
+            self._stuck_ticks = self._stuck_ticks + 1 if self._empty_fov_ticks >= 4 else self._stuck_ticks
+            if self._turn_commit_ticks > 0:
+                self._turn_commit_ticks -= 1
+                if self._turn_commit_ticks == 0:
+                    self._forage_ticks = 22
+            elif self._forage_ticks > 0:
+                self._forage_ticks -= 1
+            else:
+                self._turn_commit_ticks = 8
+        else:
+            self._stuck_ticks = max(0, self._stuck_ticks - 1)
+            self._turn_commit_ticks = 0
+            self._forage_ticks = 0
+        self._prev_bumped = bool(bumped)
+
+        # Homeostatic drives + 4-neuromodulator quadrant + NE invalidation on bump/stuck
+        self.brain.drives.step_metabolism(dh=0.0012, dt=0.0015)
         pred_err = max(glial_ps, min(1.5, voe_max * 0.35))
+        tactile_shock = 1.6 if (bumped or self._stuck_ticks >= 6) else 0.0
         nm = self.brain.neuromod.update(
             pred_err=pred_err,
-            value_now=-self.brain.drives.drive_cost(),
+            value_now=float(reward_signal) - self.brain.drives.drive_cost(),
             drive_cost=self.brain.drives.drive_cost(),
-            surprise_shock=max(0.0, voe_max - 1.2),
+            surprise_shock=max(tactile_shock, max(0.0, voe_max - 1.2)),
         )
-        self.induction_cache.apply_ne_discount(nm["ne"])
+        if nm["ne"] >= 0.55:
+            self.induction_cache.apply_ne_discount(nm["ne"])
+            self.brain.opal.apply_ne_reset(nm["ne"])
         lp_val = self.curiosity.update(int(np.argmax(probs)), pred_err)
         self._prev_err = pred_err
 
         # Build action preferences from OpAL* + homeostatic need + pure visual detections
+        # Gate APPROACH_FOVEA strictly on real detection & no tactile bumper!
+        foraging = bool(not bumped and not has_detection and self._turn_commit_ticks == 0 and self._forage_ticks > 0)
+        escaping = bool(bumped or self._turn_commit_ticks > 0 or not has_detection)
         logits = np.zeros((len(ACTIONS_3D),), dtype=np.float64)
-        logits[0] = 0.25 + 0.4 * float(probs.max())  # APPROACH_FOVEA
-        logits[1] = 0.18 + 0.25 * (1.0 - float(probs.max()))  # TURN_LEFT
-        logits[2] = 0.18 + 0.25 * (1.0 - float(probs.max()))  # TURN_RIGHT
-        logits[3] = 1.6 * float(probs[CLASS_FOOD]) * (0.4 + self.brain.drives.hunger)
-        logits[4] = 1.6 * float(probs[CLASS_DRINK]) * (0.4 + self.brain.drives.thirst)
-        logits[5] = 1.3 * float(probs[CLASS_PARTNER])
-        logits[6] = 1.5 * float(disp_mag > 0.28)
-        logits[7] = 0.30 + 1.2 * lp_val
-        # Mix in OpAL* learned D1-D2 preference
-        opal_g = self.brain.opal.go.detach().cpu().numpy().astype(np.float64)
-        opal_n = self.brain.opal.nogo.detach().cpu().numpy().astype(np.float64)
-        logits += 0.20 * (opal_g[: len(ACTIONS_3D)] - opal_n[: len(ACTIONS_3D)])
+        if foraging:
+            # Walk forward into the open room while gently scanning head left/right
+            logits[0] = -2.0
+            logits[1] = -0.5
+            logits[2] = -0.5
+            logits[3] = -1.0
+            logits[4] = -1.0
+            logits[5] = -1.0
+            logits[6] = -0.5
+            logits[7] = 2.6  # EXPLORE_SCAN (forward walk)
+        elif escaping:
+            # Suppress forward wall-ramming actions and bias decisive scan turn into open room
+            logits[0] = -2.5  # APPROACH_FOVEA blocked
+            logits[1] = 1.6 if self._scan_dir < 0.0 else -0.4  # TURN_LEFT
+            logits[2] = 1.6 if self._scan_dir > 0.0 else -0.4  # TURN_RIGHT
+            logits[3] = -2.0 if bumped else (0.5 * float(probs[CLASS_FOOD]))
+            logits[4] = -2.0 if bumped else (0.5 * float(probs[CLASS_DRINK]))
+            logits[5] = -1.5 if bumped else (0.6 * float(probs[CLASS_PARTNER]))
+            logits[6] = 1.9 if bumped else 0.4  # DETOUR_OBSTACLE
+            logits[7] = 0.8 + 0.5 * lp_val  # EXPLORE_SCAN
+        else:
+            logits[0] = 0.25 + 0.4 * float(probs.max())  # APPROACH_FOVEA
+            logits[1] = 0.15
+            logits[2] = 0.15
+            logits[3] = 1.8 * float(probs[CLASS_FOOD]) * (0.4 + self.brain.drives.hunger)
+            logits[4] = 1.8 * float(probs[CLASS_DRINK]) * (0.4 + self.brain.drives.thirst)
+            logits[5] = 1.3 * float(probs[CLASS_PARTNER])
+            logits[6] = 1.5 * float(disp_mag > 0.28)
+            logits[7] = 0.25 + 1.0 * lp_val
+            # Mix in OpAL* learned D1-D2 preference
+            opal_g = self.brain.opal.go.detach().cpu().numpy().astype(np.float64)
+            opal_n = self.brain.opal.nogo.detach().cpu().numpy().astype(np.float64)
+            logits += 0.20 * (opal_g[: len(ACTIONS_3D)] - opal_n[: len(ACTIONS_3D)])
         logits -= logits.max()
         p_model = np.exp(logits) / np.sum(np.exp(logits))
         conf = float(p_model.max())
 
-        ic = self.induction_cache.query(p_model, confidence=conf)
-        p_blend = ic["blended_probs"]
-        act_idx = int(np.argmax(p_blend)) if self._rng.random() > 0.10 else int(self._rng.choice(len(ACTIONS_3D), p=p_blend))
+        # Skip XOR cache query/record on bumped or empty-FOV wall ticks so 0,0,0... never self-locks
+        if has_detection and not bumped and self._stuck_ticks < 4:
+            ic = self.induction_cache.query(p_model, confidence=conf, max_blend=0.45)
+            p_blend = ic["blended_probs"]
+            act_idx = int(np.argmax(p_blend)) if self._rng.random() > 0.12 else int(self._rng.choice(len(ACTIONS_3D), p=p_blend))
+            self.induction_cache.observe(act_idx)
+            cache_depth = int(ic["max_depth"])
+            cache_w = float(ic["blend_w"])
+        else:
+            p_blend = p_model
+            act_idx = int(np.argmax(p_blend))
+            cache_depth = 0
+            cache_w = 0.0
         act_name = ACTIONS_3D[act_idx]
-        self.induction_cache.observe(act_idx)
 
-        # Mild OpAL* update using progress reward (drop in prediction error)
-        rpe = max(-0.4, min(0.4, self._prev_err - pred_err))
+        # OpAL* update using genuine homeostatic reward + mild progress drop
+        rpe = max(-0.5, min(0.8, float(reward_signal) + (self._prev_err - pred_err) - (0.15 if bumped else 0.0)))
         self.brain.opal.update(act_idx, rpe)
 
         # Map action + visual bearing into bounded 3D motor command
@@ -506,6 +581,7 @@ class EmbodiedMarmoset3D:
         fwd = 0.0
         strafe = 0.0
         hand_reach = 0.28
+        body_dyaw_override: Optional[float] = None
         if act_name == "APPROACH_FOOD":
             bx_target, by_target = float(bearing[CLASS_FOOD, 0]), float(bearing[CLASS_FOOD, 1])
             fwd = 0.45
@@ -516,26 +592,41 @@ class EmbodiedMarmoset3D:
             hand_reach = 0.40
         elif act_name == "TRACK_PARTNER":
             bx_target, by_target = float(bearing[CLASS_PARTNER, 0]), float(bearing[CLASS_PARTNER, 1])
-            fwd = 0.10
+            fwd = 0.12
             hand_reach = 0.36
         elif act_name == "DETOUR_OBSTACLE":
-            strafe = 0.55 if (self.step_count % 2 == 0) else -0.55
-            fwd = 0.15
+            strafe = 0.55 * self._scan_dir
+            fwd = -0.18 if bumped else 0.10
+            body_dyaw_override = 0.35 * self._scan_dir
         elif act_name == "TURN_LEFT":
-            bx_target = -0.35
+            body_dyaw_override = -0.35
+            fwd = -0.10 if bumped else 0.04
         elif act_name == "TURN_RIGHT":
-            bx_target = 0.35
+            body_dyaw_override = 0.35
+            fwd = -0.10 if bumped else 0.04
         elif act_name == "APPROACH_FOVEA":
             best_c = int(np.argmax(probs))
             bx_target, by_target = float(bearing[best_c, 0]), float(bearing[best_c, 1])
             fwd = 0.25
         else:  # EXPLORE_SCAN
-            bx_target = 0.28 * math.sin(self.step_count * 0.15)
-            fwd = 0.12
+            body_dyaw_override = 0.06 * math.sin(self.step_count * 0.20)
+            fwd = -0.08 if bumped else 0.42
 
-        body_dyaw = max(-0.22, min(0.22, 0.32 * bx_target))
-        head_dyaw = max(-0.28, min(0.28, 0.55 * bx_target))
-        head_dpitch = max(-0.18, min(0.18, -0.35 * by_target))
+        if body_dyaw_override is not None:
+            body_dyaw = body_dyaw_override
+        else:
+            body_dyaw = max(-0.26, min(0.26, 0.36 * bx_target))
+
+        if has_detection and not bumped:
+            head_dyaw = max(-0.28, min(0.28, 0.55 * bx_target - 0.12 * float(head_yaw_curr)))
+            head_dpitch = max(-0.18, min(0.18, -0.35 * by_target - 0.15 * float(head_pitch_curr)))
+        elif foraging:
+            head_dyaw = 0.24 * math.sin(self.step_count * 0.25) - 0.12 * float(head_yaw_curr)
+            head_dpitch = -0.35 * float(head_pitch_curr)
+        else:
+            # Spring head back toward level horizon & forward when staring at walls/floor
+            head_dyaw = -0.30 * float(head_yaw_curr)
+            head_dpitch = -0.35 * float(head_pitch_curr)
 
         active_slots = int((self.object_files.slots[:, 15] > 0.0).sum().item())
         telem = {
@@ -551,9 +642,12 @@ class EmbodiedMarmoset3D:
             "hunger": round(self.brain.drives.hunger, 3),
             "thirst": round(self.brain.drives.thirst, 3),
             "active_slots": active_slots,
-            "cache_depth": int(ic["max_depth"]),
-            "cache_w": round(float(ic["blend_w"]), 3),
+            "cache_depth": cache_depth,
+            "cache_w": round(cache_w, 3),
             "cache_bytes": self.induction_cache.nbytes,
+            "bumped": bool(bumped),
+            "stuck_ticks": int(self._stuck_ticks),
+            "reward": round(float(reward_signal), 3),
             "torus_norm_err": float(torus_err),
             "prelinguistic_only": bool(prelinguistic_only),
             "motor": {

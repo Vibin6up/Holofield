@@ -152,6 +152,11 @@ class InteractiveWorld3D:
             self.brain_3d_b.load_checkpoint(self.checkpoint_dir / "brain_3d_b.json")
         self._vel_a: Tuple[float, float, float] = (0.0, 0.0, 0.0)
         self._vel_b: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+        self._bumped_a: bool = False
+        self._bumped_b: bool = False
+        self._reward_a: float = 0.0
+        self._reward_b: float = 0.0
+        self._spawn_rng = __import__("random").Random(self.seed + 707)
         self.cct_kelvin: float = 5500.0
         self.camera_mode: CameraMode = "spectator"
         self.cam_pos: Tuple[float, float, float] = (0.0, 1.35, -2.55)
@@ -297,9 +302,10 @@ class InteractiveWorld3D:
     def _apply_motor(
         self,
         marm: MarmosetAvatar3D,
+        other_marm: MarmosetAvatar3D,
         motor: Dict[str, float],
         dt: float,
-    ) -> Tuple[float, float, float]:
+    ) -> Tuple[float, float, float, bool]:
         fwd = float(motor.get("fwd", 0.0))
         strafe = float(motor.get("strafe", 0.0))
         body_dyaw = float(motor.get("body_dyaw", 0.0))
@@ -311,16 +317,66 @@ class InteractiveWorld3D:
         marm.head_yaw = max(-0.85, min(0.85, marm.head_yaw + head_dyaw * dt * 4.0))
         marm.head_pitch = max(-0.55, min(0.55, marm.head_pitch + head_dpitch * dt * 4.0))
         sy, cy = math.sin(marm.body_yaw), math.cos(marm.body_yaw)
-        vx = fwd * sy + strafe * cy
-        vz = fwd * cy - strafe * sy
+        cmd_vx = fwd * sy + strafe * cy
+        cmd_vz = fwd * cy - strafe * sy
+        old_x, old_z = marm.pos[0], marm.pos[2]
         bx = self.world.room_half_w - 0.45
         bz = self.world.room_half_d - 0.45
-        nx = max(-bx, min(bx, marm.pos[0] + vx * dt))
-        nz = max(-bz, min(bz, marm.pos[2] + vz * dt))
+        nx = max(-bx, min(bx, old_x + cmd_vx * dt))
+        nz = max(-bz, min(bz, old_z + cmd_vz * dt))
+        hit_obs = False
+
+        # Collide gently against slatted fence (slot SLOT_OBJECTS + 2)
+        f_row = self.world.prim_data[0, SLOT_OBJECTS + 2]
+        if int(f_row[0].item() + 0.5) == PRIM_SLATTED_FENCE and (int(f_row[11].item() + 0.5) & FLAG_VISIBLE) != 0:
+            fx, fz = float(f_row[1].item()), float(f_row[3].item())
+            ex, ez = float(f_row[4].item()) + 0.24, float(f_row[6].item()) + 0.24
+            dx, dz = nx - fx, nz - fz
+            if abs(dx) < ex and abs(dz) < ez:
+                hit_obs = True
+                if (ex - abs(dx)) < (ez - abs(dz)):
+                    nx = fx + (ex if dx >= 0.0 else -ex)
+                else:
+                    nz = fz + (ez if dz >= 0.0 else -ez)
+
+        # Keep marmosets from clipping through each other
+        pdx, pdz = nx - other_marm.pos[0], nz - other_marm.pos[2]
+        pd = math.hypot(pdx, pdz)
+        if 1e-4 < pd < 0.48:
+            hit_obs = True
+            nx = other_marm.pos[0] + pdx * (0.48 / pd)
+            nz = other_marm.pos[2] + pdz * (0.48 / pd)
+
+        nx = max(-bx, min(bx, nx))
+        nz = max(-bz, min(bz, nz))
         marm.pos = (nx, 0.0, nz)
         marm.right_hand_reach = (reach, 0.31 + 0.03 * math.sin(self._tick * 0.4), 0.18)
         marm.left_hand_reach = (max(0.24, reach - 0.04), 0.30, -0.18)
-        return (vx, 0.0, vz)
+
+        act_vx = (nx - old_x) / max(1e-4, dt)
+        act_vz = (nz - old_z) / max(1e-4, dt)
+        cmd_spd = math.hypot(cmd_vx, cmd_vz)
+        act_spd = math.hypot(act_vx, act_vz)
+        bumped = bool(hit_obs or (cmd_spd > 0.05 and act_spd < 0.35 * cmd_spd))
+        return (act_vx, 0.0, act_vz, bumped)
+
+    def _check_consume_reward(self, marm: MarmosetAvatar3D, brain_3d: EmbodiedMarmoset3D) -> float:
+        reward = 0.0
+        # Fruit (slot 0)
+        fr = self.world.prim_data[0, SLOT_OBJECTS + 0]
+        if math.hypot(marm.pos[0] - float(fr[1].item()), marm.pos[2] - float(fr[3].item())) < 0.58:
+            brain_3d.brain.drives.hunger = max(0.0, brain_3d.brain.drives.hunger - 0.45)
+            reward += 0.50
+            fr[1] = self._spawn_rng.uniform(-1.6, 1.6)
+            fr[3] = self._spawn_rng.uniform(0.35, 1.8)
+        # Drink (slot 1)
+        dr = self.world.prim_data[0, SLOT_OBJECTS + 1]
+        if math.hypot(marm.pos[0] - float(dr[1].item()), marm.pos[2] - float(dr[3].item())) < 0.58:
+            brain_3d.brain.drives.thirst = max(0.0, brain_3d.brain.drives.thirst - 0.45)
+            reward += 0.50
+            dr[1] = self._spawn_rng.uniform(-1.6, 1.6)
+            dr[3] = self._spawn_rng.uniform(0.35, 1.8)
+        return reward
 
     def step(self, dt: float = 0.08, step_brain: bool = True) -> Dict[str, object]:
         self._tick += 1
@@ -332,17 +388,25 @@ class InteractiveWorld3D:
             self.visitor.wave_timer = max(0.0, self.visitor.wave_timer - dt)
 
         if self.closed_loop_3d:
-            # Strict pixel-only closed loop: eyes -> S^2 vision -> ObjectFileBank -> XOR cache -> motor
+            # Strict pixel-only closed loop + tactile bumper + genuine homeostatic reward
             ta = self.brain_3d_a.perceive_and_act(
                 self._eye_a_l, self._eye_a_r, self._vel_a,
                 dt=dt, prelinguistic_only=self.prelinguistic_only,
+                bumped=self._bumped_a, reward_signal=self._reward_a,
+                head_pitch_curr=self.marm_a.head_pitch, head_yaw_curr=self.marm_a.head_yaw,
             )
             tb = self.brain_3d_b.perceive_and_act(
                 self._eye_b_l, self._eye_b_r, self._vel_b,
                 dt=dt, prelinguistic_only=self.prelinguistic_only,
+                bumped=self._bumped_b, reward_signal=self._reward_b,
+                head_pitch_curr=self.marm_b.head_pitch, head_yaw_curr=self.marm_b.head_yaw,
             )
-            self._vel_a = self._apply_motor(self.marm_a, ta["motor"], dt)  # type: ignore[arg-type]
-            self._vel_b = self._apply_motor(self.marm_b, tb["motor"], dt)  # type: ignore[arg-type]
+            vax, vay, vaz, self._bumped_a = self._apply_motor(self.marm_a, self.marm_b, ta["motor"], dt)  # type: ignore[arg-type]
+            vbx, vby, vbz, self._bumped_b = self._apply_motor(self.marm_b, self.marm_a, tb["motor"], dt)  # type: ignore[arg-type]
+            self._vel_a = (vax, vay, vaz)
+            self._vel_b = (vbx, vby, vbz)
+            self._reward_a = self._check_consume_reward(self.marm_a, self.brain_3d_a)
+            self._reward_b = self._check_consume_reward(self.marm_b, self.brain_3d_b)
             self.marm_a.vergence = self.brain_3d_a.oculomotor.vergence
             self.marm_b.vergence = self.brain_3d_b.oculomotor.vergence
         else:
