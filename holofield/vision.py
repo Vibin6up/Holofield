@@ -11,15 +11,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Phase 5A Binocular S^2 Kadanoff Visual Cortex & Occluded 24x24 RGB Eye Renderer.
+"""Phase 5A-3 Binocular S^2 Visual Cortex (S^2-V2.1) & True-Occluded 24x24 RGB Renderer.
 
-Pure-physics visual front-end (zero LayerNorm, zero BatchNorm, zero buried MLPs):
-  - Renders slightly offset Left & Right 24x24 RGB egocentric views with true wall occlusion.
-  - Lifts 3x3 patches to unit-sphere spins s in S^2 (||s||_2 == 1.0).
-  - Runs critically damped BAOAB (mu=6.0) + 2D Woinowsky-Krieger stiffening (kappa=0.25)
-    + Glial unit-ball projection (built-in uncertainty/OOD sensor).
-  - Coarsens spatially via Kadanoff 2x2 block-spin pooling (24x24 -> 8x8 -> 4x4).
-  - Extracts geometric stereo disparity via s_L x s_R across left/right V1 hemispheres.
+Pure-physics visual front-end (zero LayerNorm, zero BatchNorm, zero GroupNorm, zero buried MLPs):
+  - Native BC3HW ((B, C, 3, H, W)) layout aliases NCHW ((B, C*3, H, W)) with zero transpose copies.
+  - Shared Siamese Left/Right V1 (24x24 -> 12x12) + early s_L x s_R binocular fusion (12x12 -> 6x6)
+    + factorized 6x6 refinement stage with alpha=2.2 critical damping & L_eq + L_fp.
+  - Singularity-free Rodrigues rotation with exact Taylor fallback matching fused SM_86 CUDA kernels.
+  - Antipodal S^2 readout [mean, amax, -amin] + unburied 1x1 linear vMF spatial softmax readout
+    + explicit door/switch lock-state heads.
+  - Distinct non-colliding RGB encodings across all classes, lock states, and both partner colors.
 """
 
 from __future__ import annotations
@@ -35,7 +36,6 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from holofield.s2_cuda import fused_s2_baoab_tick, fused_s2_wk_edef, s2_cuda_available
-from holofield.spinor_math import glial_unit_ball_project
 
 VISION_CLASSES: Tuple[str, ...] = (
     "food",
@@ -48,37 +48,94 @@ VISION_CLASSES: Tuple[str, ...] = (
     "partner",
 )
 
+# Distinct non-colliding RGB hues (no collision between unlocked doors/switches/gates and food/keys/danger)
+RGB_FLOOR: Tuple[float, float, float] = (0.05, 0.08, 0.14)
+RGB_OOB: Tuple[float, float, float] = (0.02, 0.03, 0.05)
+RGB_OCCLUDED: Tuple[float, float, float] = (0.025, 0.035, 0.06)
+RGB_WALL: Tuple[float, float, float] = (0.42, 0.50, 0.62)
+RGB_FOOD: Tuple[float, float, float] = (0.20, 0.88, 0.36)
+RGB_DRINK: Tuple[float, float, float] = (0.12, 0.82, 0.98)
+RGB_RED_KEY: Tuple[float, float, float] = (0.98, 0.46, 0.18)
+RGB_BLUE_KEY: Tuple[float, float, float] = (0.32, 0.42, 0.99)
+RGB_DOOR_RED_LOCKED: Tuple[float, float, float] = (0.84, 0.12, 0.62)
+RGB_DOOR_BLUE_LOCKED: Tuple[float, float, float] = (0.14, 0.16, 0.72)
+RGB_DOOR_UNLOCKED: Tuple[float, float, float] = (0.68, 0.98, 0.82)
+RGB_SWITCH_LOCKED: Tuple[float, float, float] = (0.98, 0.86, 0.10)
+RGB_SWITCH_UNLOCKED: Tuple[float, float, float] = (0.64, 0.92, 0.14)
+RGB_GATE_LOCKED: Tuple[float, float, float] = (0.62, 0.52, 0.36)
+RGB_GATE_UNLOCKED: Tuple[float, float, float] = (0.46, 0.64, 0.58)
+RGB_DANGER: Tuple[float, float, float] = (0.99, 0.04, 0.06)
+RGB_PARTNER_A: Tuple[float, float, float] = (0.08, 0.92, 0.72)
+RGB_PARTNER_B: Tuple[float, float, float] = (0.92, 0.44, 0.99)
 
-def _cayley_s2_rotate(s: Tensor, v_rot: Tensor) -> Tensor:
-    """Exact norm-preserving Cayley/Rodrigues rotation of unit S^2 spin s by tangent/axis v_rot."""
-    # R(theta) s for small vector w = v_rot: theta = ||w||, k = w / theta
-    ang = v_rot.norm(dim=-1, keepdim=True)
-    # Use s x w as tangent step if v_rot is angular velocity; avoid 0/0 with Taylor fallback
-    safe_ang = ang.clamp_min(1e-8)
-    k = v_rot / safe_ang
-    c = torch.cos(ang)
-    sn = torch.sin(ang)
-    # Rodrigues formula: exact SO(3) rotation preserving ||s||_2 = 1.0
-    s_rot = s * c + torch.cross(k, s, dim=-1) * sn + k * (k * s).sum(dim=-1, keepdim=True) * (1.0 - c)
-    # Second-order safeguard renormalization stays strictly on S^2 (< 1e-6 error)
-    return s_rot / s_rot.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+_EYE_GRID_CACHE: Dict[Tuple[int, float, str], Tuple[Tensor, Tensor]] = {}
+_SYNTH_CACHE: Dict[Tuple[str, int, float], Dict[str, Tensor]] = {}
 
 
-def _project_tangent_s2(s: Tensor, v: Tensor) -> Tensor:
-    return v - (s * v).sum(dim=-1, keepdim=True) * s
+def _get_eye_grid(size: int, view_radius: float, device: torch.device) -> Tuple[Tensor, Tensor]:
+    key = (int(size), float(view_radius), str(device))
+    cached = _EYE_GRID_CACHE.get(key)
+    if cached is not None:
+        return cached
+    lin = torch.linspace(-view_radius, view_radius, size, device=device, dtype=torch.float32)
+    gy, gx = torch.meshgrid(lin, lin, indexing="ij")
+    _EYE_GRID_CACHE[key] = (gx.contiguous(), gy.contiguous())
+    return _EYE_GRID_CACHE[key]
 
 
-def _parallel_transport_s2(s_old: Tensor, s_new: Tensor, v: Tensor) -> Tensor:
-    """Minimal Levi-Civita parallel transport approximation keeping v strictly in T_{s_new} S^2."""
-    v_t = _project_tangent_s2(s_new, v)
-    v_n = v.norm(dim=-1, keepdim=True)
-    vt_n = v_t.norm(dim=-1, keepdim=True)
+def _rodrigues_s2_rotate(s: Tensor, w: Tensor, dim: int = -1) -> Tensor:
+    """Singularity-free norm-preserving Rodrigues SO(3) rotation with exact Taylor fallback."""
+    a2 = (w * w).sum(dim=dim, keepdim=True)
+    small = a2 < 1e-6
+    safe_a2 = torch.where(small, torch.ones_like(a2), a2)
+    a = torch.sqrt(safe_a2)
+    sn = torch.sin(a)
+    cs = torch.cos(a)
+    a4 = a2 * a2
+    A = torch.where(small, 1.0 - a2 * (1.0 / 6.0) + a4 * (1.0 / 120.0), sn / a)
+    B = torch.where(small, 0.5 - a2 * (1.0 / 24.0) + a4 * (1.0 / 720.0), (1.0 - cs) / safe_a2)
+    C = torch.where(small, 1.0 - 0.5 * a2 + a4 * (1.0 / 24.0), cs)
+    ws = torch.linalg.cross(w, s, dim=dim)
+    dws = (w * s).sum(dim=dim, keepdim=True)
+    r = C * s + A * ws + (B * dws) * w
+    return r / r.norm(dim=dim, keepdim=True).clamp_min(1e-8)
+
+
+# Backward-compatible internal alias
+_cayley_s2_rotate = _rodrigues_s2_rotate
+
+
+def _project_tangent_s2(s: Tensor, v: Tensor, dim: int = -1) -> Tensor:
+    return v - (s * v).sum(dim=dim, keepdim=True) * s
+
+
+def _parallel_transport_s2(s_old: Tensor, s_new: Tensor, v: Tensor, dim: int = -1) -> Tensor:
+    """Tangential projection + norm preservation keeping v in T_{s_new} S^2."""
+    del s_old
+    v_t = _project_tangent_s2(s_new, v, dim=dim)
+    v_n = v.norm(dim=dim, keepdim=True)
+    vt_n = v_t.norm(dim=dim, keepdim=True)
     scale = torch.where(vt_n > 1e-8, v_n / vt_n.clamp_min(1e-8), torch.ones_like(v_n))
     return v_t * scale
 
 
+def _norm_s2_bc3hw(z_nchw: Tensor) -> Tensor:
+    """Normalize (B, C*3, H, W) tensor per spin channel into BC3HW (B, C, 3, H, W)."""
+    B, D, H, W = z_nchw.shape
+    s = z_nchw.view(B, D // 3, 3, H, W)
+    return s / torch.sqrt((s * s).sum(dim=2, keepdim=True) + 1e-8)
+
+
 def _norm_s2(z: Tensor) -> Tensor:
     return z / torch.sqrt((z * z).sum(dim=-1, keepdim=True) + 1e-8)
+
+
+def _glial_bc3hw(h_raw: Tensor) -> Tuple[Tensor, Tensor]:
+    """Open unit-ball Glial projection on BC3HW (B, C, 3, H, W)."""
+    h_sq = (h_raw * h_raw).sum(dim=2, keepdim=True)
+    h_eff = h_raw * torch.rsqrt(h_sq + 1.0)
+    tens = torch.sqrt(h_sq.clamp_min(1e-12)).squeeze(2)  # (B, C, H, W)
+    return h_eff, tens
 
 
 def encode_rgb_b64(img_hw3: Tensor) -> str:
@@ -89,22 +146,22 @@ def encode_rgb_b64(img_hw3: Tensor) -> str:
 
 def _object_rgb(kind: str, color: str, locked: bool) -> Tuple[float, float, float]:
     if kind == "food":
-        return (0.29, 0.87, 0.50)
+        return RGB_FOOD
     if kind == "drink":
-        return (0.22, 0.74, 0.97)
+        return RGB_DRINK
     if kind == "key":
-        return (0.97, 0.35, 0.35) if color == "red" else (0.38, 0.65, 0.98)
+        return RGB_RED_KEY if color == "red" else RGB_BLUE_KEY
     if kind == "door":
         if not locked:
-            return (0.29, 0.87, 0.50)
-        return (0.97, 0.35, 0.35) if color == "red" else (0.38, 0.65, 0.98)
+            return RGB_DOOR_UNLOCKED
+        return RGB_DOOR_RED_LOCKED if color == "red" else RGB_DOOR_BLUE_LOCKED
     if kind == "switch":
-        return (0.98, 0.75, 0.14) if locked else (0.29, 0.87, 0.50)
+        return RGB_SWITCH_LOCKED if locked else RGB_SWITCH_UNLOCKED
     if kind == "gate":
-        return (0.96, 0.62, 0.04) if locked else (0.29, 0.87, 0.50)
+        return RGB_GATE_LOCKED if locked else RGB_GATE_UNLOCKED
     if kind == "danger":
-        return (0.99, 0.18, 0.18)
-    return (0.92, 0.70, 0.08)
+        return RGB_DANGER
+    return RGB_PARTNER_B
 
 
 def _render_single_eye(
@@ -129,22 +186,17 @@ def _render_single_eye(
     door_locked = any(bool(getattr(o, "locked", False)) for o in objects if getattr(o, "kind", "") == "door")
     gates_locked = bool(getattr(world, "gates_locked", False))
 
-    lin = torch.linspace(-view_radius, view_radius, size, dtype=torch.float32)
-    gy, gx = torch.meshgrid(lin, lin, indexing="ij")
+    gx, gy = _get_eye_grid(size, view_radius, torch.device("cpu"))
     wx = ex + gx
     wy = ey + gy
 
-    # Floor & out-of-bounds exterior shading
     img = torch.zeros((size, size, 3), dtype=torch.float32)
-    img[..., 0] = 0.05
-    img[..., 1] = 0.08
-    img[..., 2] = 0.14
+    img[..., 0], img[..., 1], img[..., 2] = RGB_FLOOR
     oob = (wx < 0.0) | (wx > width) | (wy < 0.0) | (wy > height)
-    img[oob] = torch.tensor([0.02, 0.03, 0.05], dtype=torch.float32)
+    img[oob] = torch.tensor(RGB_OOB, dtype=torch.float32)
 
-    # Occlusion mask: pixels on opposite side of a locked wall are hidden
     occluded = torch.zeros((size, size), dtype=torch.bool)
-    wall_color = torch.tensor([0.42, 0.50, 0.62], dtype=torch.float32)
+    wall_color = torch.tensor(RGB_WALL, dtype=torch.float32)
 
     h_band = (wy - wall_y).abs() < 0.28
     in_h_gap = torch.zeros((size, size), dtype=torch.bool)
@@ -153,8 +205,7 @@ def _render_single_eye(
     h_solid = h_band & (door_locked | (~in_h_gap))
     img[h_solid] = wall_color
     if door_locked:
-        across_h = ((wy - wall_y) * (ey - wall_y)) < 0.0
-        occluded |= across_h
+        occluded |= ((wy - wall_y) * (ey - wall_y)) < 0.0
 
     if wall_x_f is not None:
         v_band = (wx - wall_x_f).abs() < 0.28
@@ -164,11 +215,9 @@ def _render_single_eye(
         v_solid = v_band & (gates_locked | (~in_v_gap))
         img[v_solid] = wall_color
         if gates_locked:
-            across_v = ((wx - wall_x_f) * (ex - wall_x_f)) < 0.0
-            occluded |= across_v
+            occluded |= ((wx - wall_x_f) * (ex - wall_x_f)) < 0.0
 
-    # Dim occluded regions cleanly so Eye View visually reflects line-of-sight blocking
-    img[occluded] = torch.tensor([0.025, 0.035, 0.06], dtype=torch.float32)
+    img[occluded] = torch.tensor(RGB_OCCLUDED, dtype=torch.float32)
 
     present: Dict[str, float] = {cls: 0.0 for cls in VISION_CLASSES}
     offsets: Dict[str, Tuple[float, float]] = {}
@@ -186,7 +235,6 @@ def _render_single_eye(
         if cls_name not in offsets or (dx * dx + dy * dy) < (offsets[cls_name][0] ** 2 + offsets[cls_name][1] ** 2):
             offsets[cls_name] = (dx, dy)
 
-    # Draw visible room objects
     for o in objects:
         kind = str(getattr(o, "kind", ""))
         color = str(getattr(o, "color", ""))
@@ -196,11 +244,10 @@ def _render_single_eye(
         if kind not in ("door", "gate") and _is_point_occluded(ox, oy):
             continue
         dist_sq = (wx - ox) ** 2 + (wy - oy) ** 2
-        rad = 0.62 if kind in ("door", "switch") else (0.55 if kind == "danger" else 0.50)
+        rad = 0.62 if kind in ("door", "switch") else (0.55 if kind == "danger" else 0.52)
         mask = (dist_sq <= rad * rad) & (~oob)
         if bool(mask.any().item()):
-            rgb = torch.tensor(_object_rgb(kind, color, locked), dtype=torch.float32)
-            img[mask] = rgb
+            img[mask] = torch.tensor(_object_rgb(kind, color, locked), dtype=torch.float32)
             if kind == "food":
                 present["food"] = 1.0
                 _set_off("food", ox, oy)
@@ -221,18 +268,15 @@ def _render_single_eye(
                 present["danger"] = 1.0
                 _set_off("danger", ox, oy)
 
-    # Draw partner if visible & unoccluded
     if partner_pos is not None:
         px, py = float(partner_pos[0]), float(partner_pos[1])
         if not _is_point_occluded(px, py):
             pmask = ((wx - px) ** 2 + (wy - py) ** 2 <= 0.60 * 0.60) & (~oob)
             if bool(pmask.any().item()):
-                p_rgb = [0.20, 0.83, 0.60] if partner_is_a else [0.91, 0.47, 0.98]
-                img[pmask] = torch.tensor(p_rgb, dtype=torch.float32)
+                img[pmask] = torch.tensor(RGB_PARTNER_A if partner_is_a else RGB_PARTNER_B, dtype=torch.float32)
                 present["partner"] = 1.0
                 _set_off("partner", px, py)
 
-    # Tiny center fovea crosshair pixel showing self center
     mid = size // 2
     img[mid, mid] = torch.tensor([0.92, 0.95, 0.98], dtype=torch.float32)
     return img, present, offsets
@@ -291,17 +335,10 @@ def _q_sym_int8(x: Tensor) -> Tensor:
     return torch.clamp(torch.round(xf / scale), -127.0, 127.0) * scale
 
 
-def _norm_s2_nchw(z: Tensor) -> Tensor:
-    """Normalize (B, C*3, H, W) tensor per spin channel along the 3D vector axis."""
-    B, D, H, W = z.shape
-    s = z.view(B, D // 3, 3, H, W).permute(0, 3, 4, 1, 2).contiguous()
-    return _norm_s2(s)
-
-
 class S2ConvStage(nn.Module):
-    """Pure-physics 2D S^2 stage: directional 3x3 spin exchange + WK + Glial + BAOAB (alpha=2.2).
+    """Native BC3HW pure-physics 2D S^2 stage: 3x3 directional spin exchange + WK + Glial + BAOAB.
 
-    Zero LayerNorm, zero BatchNorm, zero GroupNorm, zero buried MLPs.
+    Zero LayerNorm, zero BatchNorm, zero GroupNorm, zero buried MLPs, zero transpose copies.
     """
 
     def __init__(
@@ -331,21 +368,21 @@ class S2ConvStage(nn.Module):
                 self.d_spin, self.d_spin, kernel_size=3, padding=1, groups=self.d_spin, bias=False
             )
             self.ex_pw = nn.Conv2d(self.d_spin, self.d_spin, kernel_size=1, bias=False)
-        self.aniso = nn.Parameter(torch.full((1, 1, 1, self.n_channels, 3), 0.35))
-        self.bias_s = nn.Parameter(torch.zeros((1, 1, 1, self.n_channels, 3)))
+        self.aniso = nn.Parameter(torch.full((1, self.n_channels, 3, 1, 1), 0.35))
+        self.bias_s = nn.Parameter(torch.zeros((1, self.n_channels, 3, 1, 1)))
 
     def forward(
         self,
-        h_ext_bhwc3: Tensor,
+        h_ext_bc3hw: Tensor,
         *,
         quantize: bool = False,
         k_override: Optional[int] = None,
-    ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
-        """Return (settled_s_bhwc3, tens_per_sample, eq_loss, fp_loss)."""
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        """Return (settled_s_bc3hw, tens_per_sample, eq_loss, fp_loss, wk_edef_ps)."""
         qf = _q_sym_int8 if quantize else (lambda t: t)
-        B, H, W, C, _ = h_ext_bhwc3.shape
-        h_ext = qf(h_ext_bhwc3)
-        s = h_ext.clone()
+        B, C, _, H, W = h_ext_bc3hw.shape
+        h_ext = qf(h_ext_bc3hw)
+        s = h_ext
         v = torch.zeros_like(s)
         dt = self.dt
         damp = math.exp(-(2.0 * self.alpha + 0.5) * dt)
@@ -356,9 +393,6 @@ class S2ConvStage(nn.Module):
         aniso_p = qf(self.aniso.detach()) if quantize else self.aniso
         bias_p = qf(self.bias_s.detach()) if quantize else self.bias_s
 
-        s_prev = s
-        h_eff = torch.zeros_like(s)
-        tens_ps = torch.zeros((B,), device=s.device, dtype=torch.float32)
         use_cuda = (
             self.use_fused_cuda
             and (not quantize)
@@ -366,52 +400,58 @@ class S2ConvStage(nn.Module):
             and s.dtype == torch.float32
             and s2_cuda_available()
         )
+        s_prev = s
+        h_eff = s
+        tens_full = None
+        wk_edef_ps = torch.zeros((B,), device=s.device, dtype=torch.float32)
 
-        for _ in range(k_ticks):
+        for k in range(k_ticks):
             s_prev = s
-            s_nchw = s.permute(0, 3, 4, 1, 2).reshape(B, C * 3, H, W)
+            s_nchw = s.view(B, self.d_spin, H, W)
             if use_cuda:
                 g_wk = fused_s2_wk_edef(s, self.wk_kappa)
                 ex_d = F.conv2d(s_nchw, ex_dw_w, padding=1, groups=self.d_spin)
-                ex_nchw = F.conv2d(ex_d, ex_pw_w)
-                ex = ex_nchw.view(B, C, 3, H, W).permute(0, 3, 4, 1, 2).contiguous()
+                ex = F.conv2d(ex_d, ex_pw_w).view(B, C, 3, H, W)
                 s, v, h_eff, tens_full = fused_s2_baoab_tick(
                     s, v, h_ext, ex, aniso_p, bias_p, g_wk, dt, self.mu, damp
                 )
-                tens_ps = tens_full.mean(dim=(1, 2, 3))
+                if k == 0:
+                    wk_edef_ps = ((g_wk.detach() - 1.0) / max(1e-6, self.wk_kappa)).expand(B)
             else:
-                # 2D Woinowsky-Krieger stiffening from mean orthogonal spin deformation
                 pad = F.pad(s_nchw, (1, 1, 1, 1), mode="replicate")
                 n_avg = 0.25 * (
                     pad[:, :, :-2, 1:-1] + pad[:, :, 2:, 1:-1] + pad[:, :, 1:-1, :-2] + pad[:, :, 1:-1, 2:]
                 )
-                e_def = ((s_nchw - n_avg) ** 2).view(B, C, 3, H, W).sum(dim=2).mean()
+                diff_sq = ((s_nchw - n_avg) ** 2).view(B, C, 3, H, W).sum(dim=2)
+                if k == 0:
+                    wk_edef_ps = diff_sq.detach().mean(dim=(1, 2, 3))
+                e_def = diff_sq.mean()
                 g_wk = 1.0 + self.wk_kappa * e_def
 
-                # Directional 3x3 factorized spin exchange (INT8 conv weights + spin activations in PTQ)
                 s_ex_in = qf(s_nchw) if quantize else s_nchw
-                ex_d = F.conv2d(s_ex_in, ex_dw_w, padding=1, groups=self.d_spin)
-                ex_nchw = F.conv2d(ex_d, ex_pw_w)
-                ex = ex_nchw.view(B, C, 3, H, W).permute(0, 3, 4, 1, 2)
+                ex_d = qf(F.conv2d(s_ex_in, ex_dw_w, padding=1, groups=self.d_spin)) if quantize else F.conv2d(s_ex_in, ex_dw_w, padding=1, groups=self.d_spin)
+                ex = qf(F.conv2d(ex_d, ex_pw_w)).view(B, C, 3, H, W) if quantize else F.conv2d(ex_d, ex_pw_w).view(B, C, 3, H, W)
 
                 h_raw = h_ext + bias_p + aniso_p * s + g_wk * ex
-                h_eff, tens = glial_unit_ball_project(h_raw)
-                tens_ps = tens.mean(dim=(1, 2))
+                h_eff, tens_full = _glial_bc3hw(h_raw)
 
-                # Critically damped BAOAB on S^2 (mu = 6.0, alpha = 2.2, FP32 geometry)
-                v1 = _project_tangent_s2(s, v) + (0.5 * dt * self.mu) * torch.cross(s, h_eff, dim=-1)
-                s_mid = _cayley_s2_rotate(s, (0.25 * dt) * v1)
-                v1_t = _parallel_transport_s2(s, s_mid, v1)
-                theta = dt * 0.25 * (s_mid * h_eff).sum(dim=-1, keepdim=True)
-                v2 = damp * (torch.cos(theta) * v1_t + torch.sin(theta) * torch.cross(s_mid, v1_t, dim=-1))
-                s = _cayley_s2_rotate(s_mid, (0.25 * dt) * v2)
-                v2_t = _parallel_transport_s2(s_mid, s, v2)
-                v = _project_tangent_s2(s, v2_t + (0.5 * dt * self.mu) * torch.cross(s, h_eff, dim=-1))
+                # True 0.5*dt half-steps matching spinor_math.baoab_step_s2 & CUDA kernel
+                v1 = _project_tangent_s2(s, v, dim=2) + (0.5 * dt * self.mu) * torch.linalg.cross(s, h_eff, dim=2)
+                s_mid = _rodrigues_s2_rotate(s, (0.5 * dt) * v1, dim=2)
+                v1_t = _parallel_transport_s2(s, s_mid, v1, dim=2)
+                theta = (0.25 * dt) * (s_mid * h_eff).sum(dim=2, keepdim=True)
+                v2 = damp * (torch.cos(theta) * v1_t + torch.sin(theta) * torch.linalg.cross(s_mid, v1_t, dim=2))
+                s = _rodrigues_s2_rotate(s_mid, (0.5 * dt) * v2, dim=2)
+                v2_t = _parallel_transport_s2(s_mid, s, v2, dim=2)
+                v = _project_tangent_s2(s, v2_t + (0.5 * dt * self.mu) * torch.linalg.cross(s, h_eff, dim=2), dim=2)
+                if quantize:
+                    s = qf(s)
 
-        eq_loss = (torch.cross(s, h_eff, dim=-1) ** 2).sum(dim=-1).mean() + (v ** 2).sum(dim=-1).mean() / self.mu
-        fp_loss = ((s - s_prev) ** 2).sum(dim=-1).mean()
+        tens_ps = tens_full.mean(dim=(1, 2, 3)) if tens_full is not None else torch.zeros((B,), device=s.device)
+        eq_loss = (torch.linalg.cross(s, h_eff, dim=2) ** 2).sum(dim=2).mean() + (v ** 2).sum(dim=2).mean() / self.mu
+        fp_loss = ((s - s_prev) ** 2).sum(dim=2).mean()
         s_out = qf(s) if quantize else s
-        return s_out, tens_ps, eq_loss, fp_loss
+        return s_out, tens_ps, eq_loss, fp_loss, wk_edef_ps
 
 
 # Backward-compatible export name
@@ -419,12 +459,13 @@ KadanoffS2Stage = S2ConvStage
 
 
 class BinocularS2VisualCortex(nn.Module):
-    """Fixed pure-physics binocular S^2 visual cortex (S^2-V2, 5,797 params default).
+    """Native BC3HW pure-physics binocular S^2 visual cortex (S^2-V2.1, 5,656 params default).
 
-    - Shared Siamese Left & Right V1 (24x24 -> 12x12, single batched 2B pass).
+    - Shared Siamese Left/Right V1 (24x24 -> 12x12, single batched 2B pass).
     - Early geometric stereo disparity (s_L x s_R on S^2) fused into 12x12 -> 6x6 stage.
-    - 6x6 factorized refinement stage with alpha=2.2 critical damping & L_eq + L_fp.
-    - Zero LayerNorm, zero BatchNorm, zero GroupNorm, zero buried MLPs.
+    - Antipodal S^2 readout [mean, amax, -amin] + unburied 1x1 linear vMF spatial softmax readout.
+    - Explicit door/switch lock-state heads for truthful --pixel-only world perception.
+    - Zero LayerNorm, zero BatchNorm, zero GroupNorm, zero buried MLPs, zero mid-forward syncs.
     """
 
     def __init__(
@@ -446,40 +487,44 @@ class BinocularS2VisualCortex(nn.Module):
 
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(seed)
-            # Stage 0: Shared Siamese L/R V1 (24x24 -> 12x12)
             self.proj0 = nn.Conv2d(3, d0, kernel_size=3, stride=2, padding=1, bias=True)
             self.stage0 = S2ConvStage(
                 n_channels=self.c0, k_ticks=k_ticks, alpha=self.alpha, use_fused_cuda=self.use_fused_cuda, seed=seed + 1
             )
-
-            # Stage 1: Early binocular fusion (12x12 -> 6x6, cat([0.5*(sL+sR), sL x sR]))
             self.proj1 = nn.Conv2d(2 * d0, d1, kernel_size=3, stride=2, padding=1, bias=True)
             self.stage1 = S2ConvStage(
                 n_channels=self.c1, k_ticks=k_ticks, alpha=self.alpha, use_fused_cuda=self.use_fused_cuda, seed=seed + 17
             )
-
-            # Stage 2: 6x6 -> 6x6 factorized refinement
             self.proj2_dw = nn.Conv2d(d1, d1, kernel_size=3, padding=1, groups=d1, bias=False)
             self.proj2_pw = nn.Conv2d(d1, d1, kernel_size=1, bias=True)
             self.stage2 = S2ConvStage(
                 n_channels=self.c1, k_ticks=k_ticks, alpha=self.alpha, use_fused_cuda=self.use_fused_cuda, seed=seed + 37
             )
 
-        # Unburied linear readouts directly off settled 6x6 S^2 spins (6*c1 dims = 30 default)
-        self.readout = nn.Linear(self.c1 * 6, len(VISION_CLASSES), bias=True)
-        self.bearing_head = nn.Linear(self.c1 * 6, len(VISION_CLASSES) * 2, bias=True)
-        self.door_color_head = nn.Linear(self.c1 * 6, 1, bias=True)
+        # Antipodal S^2 readout [mean, amax, -amin] -> 3 * d1 = 45 dims default
+        feat_dim = 3 * d1
+        self.readout = nn.Linear(feat_dim, len(VISION_CLASSES), bias=True)
+        self.door_color_head = nn.Linear(feat_dim, 1, bias=True)
+        self.door_locked_head = nn.Linear(feat_dim, 1, bias=True)
+        self.switch_locked_head = nn.Linear(feat_dim, 1, bias=True)
+        # Unburied 1x1 linear vMF spatial attention readout (128p vs 496p global moment head)
+        self.loc_head = nn.Conv2d(d1, len(VISION_CLASSES), kernel_size=1, bias=True)
+
         g_lin = torch.linspace(-1.0, 1.0, 6, dtype=torch.float32)
         gy, gx = torch.meshgrid(g_lin, g_lin, indexing="ij")
-        self.register_buffer("grid_x", gx.contiguous().view(1, 1, 6, 6))
-        self.register_buffer("grid_y", gy.contiguous().view(1, 1, 6, 6))
+        self.register_buffer("grid_x", gx.contiguous().view(1, 1, 36))
+        self.register_buffer("grid_y", gy.contiguous().view(1, 1, 36))
         with torch.no_grad():
             self.readout.weight.zero_()
             self.readout.bias.fill_(-0.5)
-            self.bearing_head.weight.zero_()
-            self.bearing_head.bias.zero_()
             self.door_color_head.weight.zero_()
             self.door_color_head.bias.zero_()
+            self.door_locked_head.weight.zero_()
+            self.door_locked_head.bias.fill_(0.5)
+            self.switch_locked_head.weight.zero_()
+            self.switch_locked_head.bias.fill_(0.5)
+            self.loc_head.weight.normal_(0.0, 0.05)
+            self.loc_head.bias.zero_()
 
     @property
     def core_bytes(self) -> int:
@@ -499,81 +544,109 @@ class BinocularS2VisualCortex(nn.Module):
         d0 = self.c0 * 3
         d1 = self.c1 * 3
 
-        # Stage 0: single batched Siamese pass for both eyes (2B, 3, 24, 24)
+        # Stage 0: batched Siamese L/R V1 pass in NCHW / BC3HW (zero transpose copies)
         eyes_cat = torch.cat([eye_left, eye_right], dim=0).permute(0, 3, 1, 2).contiguous()
         p0_w = qf(self.proj0.weight.detach()) if quantize else self.proj0.weight
         p0_b = qf(self.proj0.bias.detach()) if quantize else self.proj0.bias
         h0 = F.conv2d(qf(eyes_cat), p0_w, p0_b, stride=2, padding=1)
-        s0_all, t0_all, eq0, fp0 = self.stage0(_norm_s2_nchw(h0), quantize=quantize, k_override=k_override)
+        if quantize:
+            h0 = qf(h0)
+        s0_all, t0_all, eq0, fp0, wk0_all = self.stage0(_norm_s2_bc3hw(h0), quantize=quantize, k_override=k_override)
         s0_l, s0_r = s0_all[:B], s0_all[B:]
         tl0_ps, tr0_ps = t0_all[:B], t0_all[B:]
         t0_ps = 0.5 * (tl0_ps + tr0_ps)
 
-        # Early geometric binocular stereo disparity (cross product on S^2)
-        stereo_vec = torch.cross(s0_l, s0_r, dim=-1)  # (B, 12, 12, C0, 3)
-        disparity_mag = stereo_vec.norm(dim=-1).mean(dim=(1, 2, 3))  # (B,)
+        # Early binocular cross-product stereo interaction on S^2 (BC3HW)
+        stereo_vec = torch.linalg.cross(s0_l, s0_r, dim=2)  # (B, C0, 3, 12, 12)
+        disparity_mag = stereo_vec.norm(dim=2).mean(dim=(1, 2, 3))  # (B,)
         m0 = 0.5 * (s0_l + s0_r)
-        fuse0 = torch.cat([m0, stereo_vec], dim=3).permute(0, 3, 4, 1, 2).reshape(B, 2 * d0, 12, 12)
+        fuse0 = torch.cat([m0, stereo_vec], dim=1).view(B, 2 * d0, 12, 12)
 
         # Stage 1: Early binocular fusion (12x12 -> 6x6)
         p1_w = qf(self.proj1.weight.detach()) if quantize else self.proj1.weight
         p1_b = qf(self.proj1.bias.detach()) if quantize else self.proj1.bias
         h1 = F.conv2d(qf(fuse0), p1_w, p1_b, stride=2, padding=1)
-        s1, t1_ps, eq1, fp1 = self.stage1(_norm_s2_nchw(h1), quantize=quantize, k_override=k_override)
-        s1_nchw = s1.permute(0, 3, 4, 1, 2).reshape(B, d1, 6, 6)
+        if quantize:
+            h1 = qf(h1)
+        s1, t1_ps, eq1, fp1, _ = self.stage1(_norm_s2_bc3hw(h1), quantize=quantize, k_override=k_override)
+        s1_nchw = s1.view(B, d1, 6, 6)
 
         # Stage 2: 6x6 factorized refinement
         p2dw_w = qf(self.proj2_dw.weight.detach()) if quantize else self.proj2_dw.weight
         p2pw_w = qf(self.proj2_pw.weight.detach()) if quantize else self.proj2_pw.weight
         p2pw_b = qf(self.proj2_pw.bias.detach()) if quantize else self.proj2_pw.bias
-        h2 = F.conv2d(F.conv2d(qf(s1_nchw), p2dw_w, padding=1, groups=d1), p2pw_w, p2pw_b)
-        s2, t2_ps, eq2, fp2 = self.stage2(_norm_s2_nchw(h2), quantize=quantize, k_override=k_override)
-        s2_nchw = s2.permute(0, 3, 4, 1, 2).reshape(B, d1, 6, 6)
+        h2_d = F.conv2d(qf(s1_nchw), p2dw_w, padding=1, groups=d1)
+        if quantize:
+            h2_d = qf(h2_d)
+        h2 = F.conv2d(h2_d, p2pw_w, p2pw_b)
+        if quantize:
+            h2 = qf(h2)
+        s2, t2_ps, eq2, fp2, _ = self.stage2(_norm_s2_bc3hw(h2), quantize=quantize, k_override=k_override)
+        s2_nchw = s2.view(B, d1, 6, 6)
 
-        # Unburied pooled & retinotopic spatial moment readouts (6x6 grid)
+        # Antipodal S^2 readout [mean, amax, -amin] restores north/south O(3) symmetry
         ventral_feat = s2_nchw.mean(dim=(2, 3))
-        dorsal_feat = s2_nchw.amax(dim=(2, 3))
-        feat = qf(torch.cat([ventral_feat, dorsal_feat], dim=-1))
+        pos_peak = s2_nchw.amax(dim=(2, 3))
+        neg_peak = -s2_nchw.amin(dim=(2, 3))
+        feat = qf(torch.cat([ventral_feat, pos_peak, neg_peak], dim=-1))
 
-        mx = (s2_nchw * self.grid_x).mean(dim=(2, 3))
-        my = (s2_nchw * self.grid_y).mean(dim=(2, 3))
-        dorsal_xy_feat = qf(torch.cat([mx, my], dim=-1))
+        # Unburied 1x1 linear vMF spatial softmax bearing readout (zero background dilution)
+        lw = qf(self.loc_head.weight.detach()) if quantize else self.loc_head.weight
+        lb = qf(self.loc_head.bias.detach()) if quantize else self.loc_head.bias
+        loc_logits = F.conv2d(qf(s2_nchw), lw, lb).view(B, len(VISION_CLASSES), 36)
+        loc_probs = torch.softmax(loc_logits, dim=-1)
+        bx = (loc_probs * self.grid_x).sum(dim=-1)
+        by = (loc_probs * self.grid_y).sum(dim=-1)
+        bearing_xy = torch.stack([bx, by], dim=-1)  # strictly in [-1, 1]
 
         rw = qf(self.readout.weight.detach()) if quantize else self.readout.weight
         rb = qf(self.readout.bias.detach()) if quantize else self.readout.bias
-        bw = qf(self.bearing_head.weight.detach()) if quantize else self.bearing_head.weight
-        bb = qf(self.bearing_head.bias.detach()) if quantize else self.bearing_head.bias
-        dw = qf(self.door_color_head.weight.detach()) if quantize else self.door_color_head.weight
-        db = qf(self.door_color_head.bias.detach()) if quantize else self.door_color_head.bias
+        dcw = qf(self.door_color_head.weight.detach()) if quantize else self.door_color_head.weight
+        dcb = qf(self.door_color_head.bias.detach()) if quantize else self.door_color_head.bias
+        dlw = qf(self.door_locked_head.weight.detach()) if quantize else self.door_locked_head.weight
+        dlb = qf(self.door_locked_head.bias.detach()) if quantize else self.door_locked_head.bias
+        slw = qf(self.switch_locked_head.weight.detach()) if quantize else self.switch_locked_head.weight
+        slb = qf(self.switch_locked_head.bias.detach()) if quantize else self.switch_locked_head.bias
 
         logits = F.linear(feat, rw, rb)
-        bearing_xy = torch.tanh(F.linear(dorsal_xy_feat, bw, bb)).view(B, len(VISION_CLASSES), 2)
-        door_color_logit = F.linear(feat, dw, db).squeeze(-1)
+        door_color_logit = F.linear(feat, dcw, dcb).squeeze(-1)
+        door_locked_logit = F.linear(feat, dlw, dlb).squeeze(-1)
+        switch_locked_logit = F.linear(feat, slw, slb).squeeze(-1)
 
         glial_ps = (t0_ps + t1_ps + t2_ps) / 3.0
-        gl_mean = float(((tl0_ps + t1_ps + t2_ps) / 3.0).detach().mean().item())
-        gr_mean = float(((tr0_ps + t1_ps + t2_ps) / 3.0).detach().mean().item())
+        # Return detached 0-D tensors (zero mid-forward .item() host sync!)
+        gl_t = ((tl0_ps + t1_ps + t2_ps) / 3.0).detach().mean()
+        gr_t = ((tr0_ps + t1_ps + t2_ps) / 3.0).detach().mean()
+        # Per-sample Stage-0 spatial spin frustration (strong monotonic OOD signal)
+        s0_diff_sq = (
+            (s0_all.view(2 * B, d0, 12, 12) - F.pad(s0_all.view(2 * B, d0, 12, 12), (1, 1, 1, 1), mode="replicate")[:, :, :-2, 1:-1]) ** 2
+        ).detach().view(2 * B, self.c0, 3, 12, 12).sum(dim=2).mean(dim=(1, 2, 3))
+        wk_edef_ps = 0.5 * (s0_diff_sq[:B] + s0_diff_sq[B:])
 
         return {
             "s0_l": s0_l,
             "s0_r": s0_r,
-            "s1_l": s0_l,  # alias for connectome V1-L anchor & legacy consumers
-            "s1_r": s0_r,  # alias for connectome V1-R anchor & legacy consumers
+            "s1_l": s0_l,  # alias for connectome V1-L anchor & compat
+            "s1_r": s0_r,  # alias for connectome V1-R anchor & compat
             "s1": s1,
             "s2": s2,
             "hiddens": [s0_all, s1, s2],
             "stereo_vec": stereo_vec,
             "disparity": disparity_mag,
             "ventral_feat": ventral_feat,
-            "dorsal_feat": dorsal_feat,
-            "dorsal_xy_feat": dorsal_xy_feat,
+            "dorsal_feat": pos_peak,
+            "dorsal_xy_feat": s2_nchw.detach(),
             "feat": feat,
             "logits": logits,
             "bearing_xy": bearing_xy,
+            "loc_logits": loc_logits,
             "door_color_logit": door_color_logit,
-            "glial_l": gl_mean,
-            "glial_r": gr_mean,
+            "door_locked_logit": door_locked_logit,
+            "switch_locked_logit": switch_locked_logit,
+            "glial_l": gl_t,
+            "glial_r": gr_t,
             "glial_ps": glial_ps,
+            "wk_edef_ps": wk_edef_ps,
             "eq_loss": (eq0 + eq1 + eq2) / 3.0,
             "fp_loss": (fp0 + fp1 + fp2) / 3.0,
         }
@@ -586,8 +659,11 @@ class BinocularS2VisualCortex(nn.Module):
         dorsal_xy_feat: Optional[Tensor] = None,
         gt_offsets: Optional[Dict[str, Tuple[float, float]]] = None,
         door_is_blue: Optional[float] = None,
+        door_is_locked: Optional[float] = None,
+        switch_is_locked: Optional[float] = None,
     ) -> None:
         """Zero-BPTT online delta-rule update on unburied readouts (strictly no_grad)."""
+        del dorsal_xy_feat, gt_offsets
         with torch.no_grad():
             f = feat.detach().reshape(-1)
             t = target_vec.detach().reshape(-1).to(dtype=f.dtype, device=f.device)
@@ -598,28 +674,18 @@ class BinocularS2VisualCortex(nn.Module):
             self.readout.weight.clamp_(-3.0, 3.0)
             self.readout.bias.clamp_(-3.0, 3.0)
 
-            if dorsal_xy_feat is not None and gt_offsets:
-                df = dorsal_xy_feat.detach().reshape(-1).to(dtype=f.dtype, device=f.device)
-                pred_b = torch.tanh(self.bearing_head(df)).view(len(VISION_CLASSES), 2)
-                for ci, cname in enumerate(VISION_CLASSES):
-                    if cname in gt_offsets:
-                        tx, ty = gt_offsets[cname]
-                        ex = float(tx) - float(pred_b[ci, 0].item())
-                        ey = float(ty) - float(pred_b[ci, 1].item())
-                        self.bearing_head.weight[2 * ci].add_(lr * 0.6 * ex * df)
-                        self.bearing_head.weight[2 * ci + 1].add_(lr * 0.6 * ey * df)
-                        self.bearing_head.bias[2 * ci].add_(lr * 0.25 * ex)
-                        self.bearing_head.bias[2 * ci + 1].add_(lr * 0.25 * ey)
-                self.bearing_head.weight.clamp_(-3.0, 3.0)
-                self.bearing_head.bias.clamp_(-3.0, 3.0)
-
-            if door_is_blue is not None:
-                p_blue = float(torch.sigmoid(self.door_color_head(f)).item())
-                e_dc = float(door_is_blue) - p_blue
-                self.door_color_head.weight.add_(lr * 0.6 * e_dc * f.unsqueeze(0))
-                self.door_color_head.bias.add_(lr * 0.25 * e_dc)
-                self.door_color_head.weight.clamp_(-3.0, 3.0)
-                self.door_color_head.bias.clamp_(-3.0, 3.0)
+            for val, head in (
+                (door_is_blue, self.door_color_head),
+                (door_is_locked, self.door_locked_head),
+                (switch_is_locked, self.switch_locked_head),
+            ):
+                if val is not None:
+                    p = float(torch.sigmoid(head(f)).item())
+                    e = float(val) - p
+                    head.weight.add_(lr * 0.6 * e * f.unsqueeze(0))
+                    head.bias.add_(lr * 0.25 * e)
+                    head.weight.clamp_(-3.0, 3.0)
+                    head.bias.clamp_(-3.0, 3.0)
 
     def decode_pixel_percepts(
         self,
@@ -631,10 +697,12 @@ class BinocularS2VisualCortex(nn.Module):
         width: float = 16.0,
         height: float = 12.0,
     ) -> Tuple[List[Dict[str, object]], Optional[Tuple[float, float]]]:
-        """Reconstruct perceived objects & partner position 100% from S^2 pixel outputs."""
+        """Reconstruct perceived objects (including true lock states) strictly from S^2 pixels."""
         probs = torch.sigmoid(out["logits"].reshape(-1))  # type: ignore[union-attr]
         bxy = out["bearing_xy"].reshape(len(VISION_CLASSES), 2)  # type: ignore[union-attr]
         p_door_blue = float(torch.sigmoid(out["door_color_logit"].reshape(-1)[0]).item())  # type: ignore[union-attr]
+        p_door_locked = float(torch.sigmoid(out["door_locked_logit"].reshape(-1)[0]).item())  # type: ignore[union-attr]
+        p_sw_locked = float(torch.sigmoid(out["switch_locked_logit"].reshape(-1)[0]).item())  # type: ignore[union-attr]
         sx, sy = float(self_pos[0]), float(self_pos[1])
         objs: List[Dict[str, object]] = []
         partner_pos: Optional[Tuple[float, float]] = None
@@ -657,12 +725,59 @@ class BinocularS2VisualCortex(nn.Module):
                 objs.append({"name": "blue_key", "kind": "key", "color": "blue", "pos": [gx, gy], "locked": False})
             elif cname == "door":
                 dcol = "blue" if p_door_blue >= 0.5 else "red"
-                objs.append({"name": "door", "kind": "door", "color": dcol, "pos": [gx, gy], "locked": True})
+                objs.append({"name": "door", "kind": "door", "color": dcol, "pos": [gx, gy], "locked": p_door_locked >= 0.5})
             elif cname == "switch":
-                objs.append({"name": "switch", "kind": "switch", "color": "amber", "pos": [gx, gy], "locked": True})
+                objs.append({"name": "switch", "kind": "switch", "color": "amber", "pos": [gx, gy], "locked": p_sw_locked >= 0.5})
             elif cname == "danger":
                 objs.append({"name": "danger", "kind": "danger", "color": "red", "pos": [gx, gy], "locked": False})
         return objs, partner_pos
+
+
+def _get_synth_cache(device: torch.device, size: int, view_radius: float) -> Dict[str, Tensor]:
+    key = (str(device), int(size), float(view_radius))
+    cached = _SYNTH_CACHE.get(key)
+    if cached is not None:
+        return cached
+    lin = torch.linspace(-view_radius, view_radius, size, device=device, dtype=torch.float32)
+    gy, gx = torch.meshgrid(lin, lin, indexing="ij")
+    cache = {
+        "gx": gx.contiguous().view(1, size, size),
+        "gy": gy.contiguous().view(1, size, size),
+        "floor": torch.tensor(RGB_FLOOR, device=device, dtype=torch.float32),
+        "oob": torch.tensor(RGB_OOB, device=device, dtype=torch.float32),
+        "occ": torch.tensor(RGB_OCCLUDED, device=device, dtype=torch.float32),
+        "wall": torch.tensor(RGB_WALL, device=device, dtype=torch.float32),
+        "door_blue": torch.tensor(RGB_DOOR_BLUE_LOCKED, device=device, dtype=torch.float32),
+        "door_red": torch.tensor(RGB_DOOR_RED_LOCKED, device=device, dtype=torch.float32),
+        "door_open": torch.tensor(RGB_DOOR_UNLOCKED, device=device, dtype=torch.float32),
+        "sw_locked": torch.tensor(RGB_SWITCH_LOCKED, device=device, dtype=torch.float32),
+        "sw_open": torch.tensor(RGB_SWITCH_UNLOCKED, device=device, dtype=torch.float32),
+        "gate_locked": torch.tensor(RGB_GATE_LOCKED, device=device, dtype=torch.float32),
+        "gate_open": torch.tensor(RGB_GATE_UNLOCKED, device=device, dtype=torch.float32),
+        "partner_a": torch.tensor(RGB_PARTNER_A, device=device, dtype=torch.float32),
+        "partner_b": torch.tensor(RGB_PARTNER_B, device=device, dtype=torch.float32),
+        "colors": torch.tensor(
+            [
+                RGB_FOOD,
+                RGB_DRINK,
+                RGB_RED_KEY,
+                RGB_BLUE_KEY,
+                RGB_DOOR_RED_LOCKED,
+                RGB_SWITCH_LOCKED,
+                RGB_DANGER,
+                RGB_PARTNER_B,
+            ],
+            device=device,
+            dtype=torch.float32,
+        ),
+        "radii_sq": torch.tensor(
+            [0.52**2, 0.52**2, 0.52**2, 0.52**2, 0.62**2, 0.62**2, 0.55**2, 0.60**2],
+            device=device,
+            dtype=torch.float32,
+        ),
+    }
+    _SYNTH_CACHE[key] = cache
+    return cache
 
 
 def generate_gpu_binocular_batch(
@@ -673,73 +788,131 @@ def generate_gpu_binocular_batch(
     size: int = 24,
     view_radius: float = 4.8,
     stereo_baseline: float = 0.25,
-) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
-    """Synthesize B randomized occluded 24x24 stereo RGB scenes directly in VRAM."""
+    return_lock_states: bool = False,
+):
+    """Synthesize B true-occluded 24x24 stereo RGB 4-room scenes directly in VRAM.
+
+    Matches _render_single_eye exactly: horizontal & vertical walls, dimmed occlusion,
+    OOB border shading, unlocked doors/switches, both teal Partner-A & orchid Partner-B,
+    and post-composite unoccluded ground-truth visibility masks.
+    """
     B = int(batch_size)
     dev = device
-    lin = torch.linspace(-view_radius, view_radius, size, device=dev, dtype=torch.float32)
-    gy, gx = torch.meshgrid(lin, lin, indexing="ij")
-    gx = gx.view(1, size, size)
-    gy = gy.view(1, size, size)
-
-    # Randomized occlusion wall distance (horizontal or vertical locked barrier per scene)
+    c = _get_synth_cache(dev, size, view_radius)
+    gx = c["gx"]  # (1, S, S)
+    gy = c["gy"]
     half_b = 0.5 * float(stereo_baseline)
-    eye_l = torch.zeros((B, size, size, 3), device=dev, dtype=torch.float32)
-    eye_r = torch.zeros((B, size, size, 3), device=dev, dtype=torch.float32)
-    eye_l[..., 0], eye_l[..., 1], eye_l[..., 2] = 0.05, 0.08, 0.14
-    eye_r[..., 0], eye_r[..., 1], eye_r[..., 2] = 0.05, 0.08, 0.14
 
-    gt_present = torch.zeros((B, len(VISION_CLASSES)), device=dev, dtype=torch.float32)
-    gt_offsets = torch.zeros((B, len(VISION_CLASSES), 2), device=dev, dtype=torch.float32)
+    eye_l = c["floor"].view(1, 1, 1, 3).expand(B, size, size, 3).clone()
+    eye_r = c["floor"].view(1, 1, 1, 3).expand(B, size, size, 3).clone()
+
+    # Occasional OOB borders simulating agents near room edges
+    oob_x_side = torch.rand((B, 1, 1), generator=generator, device=dev) < 0.35
+    oob_y_side = torch.rand((B, 1, 1), generator=generator, device=dev) < 0.35
+    oob_x_pos = (torch.rand((B, 1, 1), generator=generator, device=dev) * 2.0 - 1.0) * view_radius
+    oob_y_pos = (torch.rand((B, 1, 1), generator=generator, device=dev) * 2.0 - 1.0) * view_radius
+    oob_x_flip = torch.rand((B, 1, 1), generator=generator, device=dev) < 0.5
+    oob_y_flip = torch.rand((B, 1, 1), generator=generator, device=dev) < 0.5
+    oob_x = oob_x_side & torch.where(oob_x_flip, gx > oob_x_pos, gx < oob_x_pos)
+    oob_y = oob_y_side & torch.where(oob_y_flip, gy > oob_y_pos, gy < oob_y_pos)
+    # Cap OOB region so viewport stays meaningfully populated
+    oob = (oob_x | oob_y) & ((gx.abs() > 1.0) | (gy.abs() > 1.0))
+    eye_l = torch.where(oob.unsqueeze(-1), c["oob"], eye_l)
+    eye_r = torch.where(oob.unsqueeze(-1), c["oob"], eye_r)
+
+    # Randomized horizontal & vertical walls + true line-of-sight occlusion
     gt_door_blue = (torch.rand((B,), generator=generator, device=dev) < 0.5).float()
+    gt_door_locked = (torch.rand((B,), generator=generator, device=dev) < 0.78).float()
+    gt_switch_locked = (torch.rand((B,), generator=generator, device=dev) < 0.78).float()
+    partner_is_a = torch.rand((B,), generator=generator, device=dev) < 0.50
 
-    # Draw occasional wall band
-    has_wall = torch.rand((B,), generator=generator, device=dev) < 0.70
-    wall_off = (torch.rand((B,), generator=generator, device=dev) * 2.0 - 1.0) * (view_radius * 0.65)
-    wall_band = has_wall.view(B, 1, 1) & ((gy - wall_off.view(B, 1, 1)).abs() < 0.28)
-    wall_rgb = torch.tensor([0.42, 0.50, 0.62], device=dev)
-    eye_l = torch.where(wall_band.unsqueeze(-1), wall_rgb, eye_l)
-    eye_r = torch.where(wall_band.unsqueeze(-1), wall_rgb, eye_r)
+    has_h_wall = torch.rand((B,), generator=generator, device=dev) < 0.70
+    h_off = (torch.rand((B,), generator=generator, device=dev) * 2.0 - 1.0) * (view_radius * 0.65)
+    # Avoid wall crossing dead center ey == 0
+    h_off = torch.where(h_off.abs() < 0.45, torch.sign(h_off + 1e-4) * 0.45, h_off)
+    h_band = has_h_wall.view(B, 1, 1) & ((gy - h_off.view(B, 1, 1)).abs() < 0.28)
+    occ_h = has_h_wall.view(B, 1, 1) & (gt_door_locked.view(B, 1, 1) > 0.5) & ((gy - h_off.view(B, 1, 1)) * (-h_off.view(B, 1, 1)) < 0.0)
 
-    class_colors = torch.tensor(
-        [
-            [0.29, 0.87, 0.50],  # food
-            [0.22, 0.74, 0.97],  # drink
-            [0.97, 0.35, 0.35],  # red_key
-            [0.38, 0.65, 0.98],  # blue_key
-            [0.97, 0.35, 0.35],  # door (overridden per sample red/blue)
-            [0.98, 0.75, 0.14],  # switch
-            [0.99, 0.18, 0.18],  # danger
-            [0.91, 0.47, 0.98],  # partner
-        ],
-        device=dev,
-        dtype=torch.float32,
-    )
-    door_blue_rgb = torch.tensor([0.38, 0.65, 0.98], device=dev)
-    door_red_rgb = torch.tensor([0.97, 0.35, 0.35], device=dev)
+    has_v_wall = torch.rand((B,), generator=generator, device=dev) < 0.50
+    v_off = (torch.rand((B,), generator=generator, device=dev) * 2.0 - 1.0) * (view_radius * 0.65)
+    v_off = torch.where(v_off.abs() < 0.45, torch.sign(v_off + 1e-4) * 0.45, v_off)
+    v_band = has_v_wall.view(B, 1, 1) & ((gx - v_off.view(B, 1, 1)).abs() < 0.28)
+    occ_v = has_v_wall.view(B, 1, 1) & (gt_switch_locked.view(B, 1, 1) > 0.5) & ((gx - v_off.view(B, 1, 1)) * (-v_off.view(B, 1, 1)) < 0.0)
 
-    for ci in range(len(VISION_CLASSES)):
-        vis = torch.rand((B,), generator=generator, device=dev) < 0.42
-        ox = (torch.rand((B,), generator=generator, device=dev) * 2.0 - 1.0) * (view_radius * 0.82)
-        oy = (torch.rand((B,), generator=generator, device=dev) * 2.0 - 1.0) * (view_radius * 0.82)
-        rad = 0.62 if ci in (4, 5) else 0.52
-        ml = vis.view(B, 1, 1) & (((gx - (ox + half_b).view(B, 1, 1)) ** 2 + (gy - oy.view(B, 1, 1)) ** 2) <= rad * rad)
-        mr = vis.view(B, 1, 1) & (((gx - (ox - half_b).view(B, 1, 1)) ** 2 + (gy - oy.view(B, 1, 1)) ** 2) <= rad * rad)
-        if ci == 4:
-            rgb = torch.where(gt_door_blue.view(B, 1, 1, 1) > 0.5, door_blue_rgb, door_red_rgb)
-            eye_l = torch.where(ml.unsqueeze(-1), rgb, eye_l)
-            eye_r = torch.where(mr.unsqueeze(-1), rgb, eye_r)
-        else:
-            rgb = class_colors[ci]
-            eye_l = torch.where(ml.unsqueeze(-1), rgb, eye_l)
-            eye_r = torch.where(mr.unsqueeze(-1), rgb, eye_r)
-        gt_present[:, ci] = (ml.any(dim=(1, 2)) | mr.any(dim=(1, 2))).float()
-        gt_offsets[:, ci, 0] = (ox / view_radius).clamp(-1.0, 1.0)
-        gt_offsets[:, ci, 1] = (oy / view_radius).clamp(-1.0, 1.0)
+    occluded = (occ_h | occ_v) & (~oob)
+    eye_l = torch.where(h_band.unsqueeze(-1) & (~oob.unsqueeze(-1)), c["wall"], eye_l)
+    eye_r = torch.where(h_band.unsqueeze(-1) & (~oob.unsqueeze(-1)), c["wall"], eye_r)
+    eye_l = torch.where(v_band.unsqueeze(-1) & (~oob.unsqueeze(-1)), c["wall"], eye_l)
+    eye_r = torch.where(v_band.unsqueeze(-1) & (~oob.unsqueeze(-1)), c["wall"], eye_r)
+    eye_l = torch.where(occluded.unsqueeze(-1), c["occ"], eye_l)
+    eye_r = torch.where(occluded.unsqueeze(-1), c["occ"], eye_r)
+
+    # Randomized vertical-wall distractor gate circles (not in VISION_CLASSES; matches _render_single_eye)
+    has_gate = has_v_wall & (torch.rand((B,), generator=generator, device=dev) < 0.70)
+    gate_y = (torch.rand((B,), generator=generator, device=dev) * 2.0 - 1.0) * (view_radius * 0.80)
+    g_dxl = gx - (v_off + half_b).view(B, 1, 1)
+    g_dxr = gx - (v_off - half_b).view(B, 1, 1)
+    g_dy = gy - gate_y.view(B, 1, 1)
+    g_ml = has_gate.view(B, 1, 1) & ((g_dxl * g_dxl + g_dy * g_dy) <= (0.52**2)) & (~oob)
+    g_mr = has_gate.view(B, 1, 1) & ((g_dxr * g_dxr + g_dy * g_dy) <= (0.52**2)) & (~oob)
+    gate_col = torch.where(gt_switch_locked.view(B, 1, 1, 1) > 0.5, c["gate_locked"], c["gate_open"])
+    eye_l = torch.where(g_ml.unsqueeze(-1), gate_col, eye_l)
+    eye_r = torch.where(g_mr.unsqueeze(-1), gate_col, eye_r)
+
+    # Vectorized 8-class sprite sampling & occlusion masking
+    n_cls = len(VISION_CLASSES)
+    vis = torch.rand((B, n_cls), generator=generator, device=dev) < 0.44
+    ox = (torch.rand((B, n_cls), generator=generator, device=dev) * 2.0 - 1.0) * (view_radius * 0.82)
+    oy = (torch.rand((B, n_cls), generator=generator, device=dev) * 2.0 - 1.0) * (view_radius * 0.82)
+    # Doors live on wall_y when horizontal wall is drawn
+    oy[:, 4] = torch.where(has_h_wall, h_off, oy[:, 4])
+
+    pt_occ_h = has_h_wall.unsqueeze(1) & (gt_door_locked.unsqueeze(1) > 0.5) & ((oy - h_off.unsqueeze(1)) * (-h_off.unsqueeze(1)) < 0.0)
+    pt_occ_v = has_v_wall.unsqueeze(1) & (gt_switch_locked.unsqueeze(1) > 0.5) & ((ox - v_off.unsqueeze(1)) * (-v_off.unsqueeze(1)) < 0.0)
+    pt_occ = pt_occ_h | pt_occ_v
+    pt_occ[:, 4] = False  # Doors sit on the wall boundary itself
+    vis = vis & (~pt_occ)
+
+    rad_sq = c["radii_sq"].view(1, n_cls, 1, 1)
+    dxl = gx.unsqueeze(1) - (ox + half_b).view(B, n_cls, 1, 1)
+    dxr = gx.unsqueeze(1) - (ox - half_b).view(B, n_cls, 1, 1)
+    dy = gy.unsqueeze(1) - oy.view(B, n_cls, 1, 1)
+    ml = vis.view(B, n_cls, 1, 1) & ((dxl * dxl + dy * dy) <= rad_sq) & (~oob.unsqueeze(1))
+    mr = vis.view(B, n_cls, 1, 1) & ((dxr * dxr + dy * dy) <= rad_sq) & (~oob.unsqueeze(1))
+
+    # Track winner class per pixel (last writer wins in painter order -> accurate post-composite GT!)
+    cls_ids = torch.arange(1, n_cls + 1, device=dev, dtype=torch.int32).view(1, n_cls, 1, 1)
+    id_l = (ml.to(torch.int32) * cls_ids).amax(dim=1)  # (B, S, S)
+    id_r = (mr.to(torch.int32) * cls_ids).amax(dim=1)
+
+    # Composite per-sample RGB palette (handles door lock/color, switch lock, partner A/B)
+    pal = c["colors"].unsqueeze(0).expand(B, n_cls, 3).clone()
+    d_col = torch.where(gt_door_blue.view(B, 1) > 0.5, c["door_blue"], c["door_red"])
+    pal[:, 4, :] = torch.where(gt_door_locked.view(B, 1) > 0.5, d_col, c["door_open"])
+    pal[:, 5, :] = torch.where(gt_switch_locked.view(B, 1) > 0.5, c["sw_locked"], c["sw_open"])
+    pal[:, 7, :] = torch.where(partner_is_a.view(B, 1), c["partner_a"], c["partner_b"])
+
+    # Gather composite colors cleanly
+    b_idx = torch.arange(B, device=dev).view(B, 1, 1).expand(B, size, size)
+    has_l = id_l > 0
+    has_r = id_r > 0
+    col_l = pal[b_idx, (id_l - 1).clamp_min(0)]
+    col_r = pal[b_idx, (id_r - 1).clamp_min(0)]
+    eye_l = torch.where(has_l.unsqueeze(-1), col_l, eye_l)
+    eye_r = torch.where(has_r.unsqueeze(-1), col_r, eye_r)
 
     mid = size // 2
     eye_l[:, mid, mid, :] = 0.94
     eye_r[:, mid, mid, :] = 0.94
+
+    # Ground truth strictly from unoccluded surviving pixels AFTER compositing
+    gt_present = ((id_l.unsqueeze(1) == cls_ids) | (id_r.unsqueeze(1) == cls_ids)).any(dim=(2, 3)).float()
+    gt_offsets = torch.stack(
+        [(ox / view_radius).clamp(-1.0, 1.0), (oy / view_radius).clamp(-1.0, 1.0)],
+        dim=-1,
+    )
+    if return_lock_states:
+        return eye_l, eye_r, gt_present, gt_offsets, gt_door_blue, gt_present[:, 4], gt_door_locked, gt_switch_locked
     return eye_l, eye_r, gt_present, gt_offsets, gt_door_blue, gt_present[:, 4]
 
 

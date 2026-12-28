@@ -306,6 +306,8 @@ class HardCurriculumGPUArm:
         self.drives_b = torch.zeros((self.B, 3), device=device)
         self.door_locked = torch.ones((self.B,), dtype=torch.bool, device=device)
         self.gates_locked = torch.ones((self.B,), dtype=torch.bool, device=device)
+        # Agent-inferred belief (ZERO oracle access to hidden layout["rule_invert"])
+        self.believed_rule_invert = torch.zeros((self.B,), dtype=torch.bool, device=device)
         self.ticks_open = torch.zeros((self.B,), dtype=torch.int32, device=device)
         self.stall_ticks_a = torch.zeros((self.B,), dtype=torch.int32, device=device)
         self.stall_ticks_b = torch.zeros((self.B,), dtype=torch.int32, device=device)
@@ -325,6 +327,7 @@ class HardCurriculumGPUArm:
         self.drives_b = torch.tensor([0.72, 0.28, 0.10], device=self.device).expand(self.B, 3).clone()
         self.door_locked.fill_(True)
         self.gates_locked.fill_(True)
+        self.believed_rule_invert.fill_(False)
         self.ticks_open.zero_()
         self.stall_ticks_a.zero_()
         self.stall_ticks_b.zero_()
@@ -361,7 +364,8 @@ class HardCurriculumGPUArm:
         t_hi = (drives[:, 1] >= 0.55).float()
         tired = (drives[:, 2] >= 0.58).float()
         door_blue = self.layout["door_is_blue"].float()
-        rule_inv = self.layout["rule_invert"].float()
+        # Use agent-inferred belief, NOT oracle self.layout["rule_invert"]
+        rule_inv = self.believed_rule_invert.float()
 
         feat = torch.zeros((B, S_DIM), device=self.device)
         feat[:, 0] = h_hi
@@ -484,7 +488,7 @@ class HardCurriculumGPUArm:
                     self.door_locked,
                     self.gates_locked,
                     can_sw,
-                    self.layout["rule_invert"],
+                    self.believed_rule_invert,
                 )
                 k_batch = self.k_table[b_idx]  # (B, 32)
                 h_logits = k_batch @ self.w_holon_gpu.T  # Pure GPU Holon matmul (B, 6)!
@@ -540,6 +544,8 @@ class HardCurriculumGPUArm:
             bad_key = (at_red & eff_blue) | (at_blue & (~eff_blue))
             self.door_locked = self.door_locked & (~ok_unlock)
             self.doors.add_(ok_unlock.float())
+            # Update agent belief strictly from physical bad-key contradiction feedback
+            self.believed_rule_invert = torch.where(bad_key, ~self.believed_rule_invert, self.believed_rule_invert)
             rpe_g = rpe_g + ok_unlock.float() * 1.40 - bad_key.float() * 0.55
 
             at_dz = torch.linalg.norm(pos - self.layout["danger_pos"], dim=-1) < 0.90

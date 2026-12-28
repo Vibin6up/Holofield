@@ -205,7 +205,7 @@ class BatchedGPUMarmosetWorld:
             e_rise.add_(drive)
             e_slow.add_(drive)
 
-    def step_batch(self) -> Dict[str, float]:
+    def step_batch(self, sync_metrics: bool = True) -> Dict[str, float]:
         """Advance all B rooms in parallel by 1 tick (zero Python loops over B)."""
         self.step_num += 1
         t = self.step_num
@@ -238,7 +238,9 @@ class BatchedGPUMarmosetWorld:
             self.room_hits.add_(hit_prev * val_prev.float())
             self.room_attempts.add_(val_prev.float())
 
-            logits = torch.bmm(ctx_a.unsqueeze(1), self.w_vocal_a[:, :, :4]).squeeze(1) / 0.45
+            # Closed-loop SU(2) spin readout modulates vocal logits causally
+            spin_bias = self.spin_state[:, :4, 0] * 0.12
+            logits = torch.bmm(ctx_a.unsqueeze(1), self.w_vocal_a[:, :, :4]).squeeze(1) / 0.45 + spin_bias
             probs = torch.softmax(logits, dim=-1)
             word_idx = torch.multinomial(probs, num_samples=1, generator=self.rng).squeeze(-1)
             hit_now = (word_idx == tgt_a).float()
@@ -259,7 +261,9 @@ class BatchedGPUMarmosetWorld:
             self.room_hits.add_(hit_prev * val_prev.float())
             self.room_attempts.add_(val_prev.float())
 
-            logits = torch.bmm(ctx_b.unsqueeze(1), self.w_vocal_b[:, :, :4]).squeeze(1) / 0.45
+            # Closed-loop SU(2) spin readout modulates vocal logits causally
+            spin_bias = self.spin_state[:, 4:8, 0] * 0.12
+            logits = torch.bmm(ctx_b.unsqueeze(1), self.w_vocal_b[:, :, :4]).squeeze(1) / 0.45 + spin_bias
             probs = torch.softmax(logits, dim=-1)
             word_idx = torch.multinomial(probs, num_samples=1, generator=self.rng).squeeze(-1)
             hit_now = (word_idx == tgt_b).float()
@@ -364,7 +368,15 @@ class BatchedGPUMarmosetWorld:
         self.door_is_blue = torch.where(relock, ~self.door_is_blue, self.door_is_blue)
         self.ticks_open = torch.where(relock, torch.zeros_like(self.ticks_open), self.ticks_open)
 
-        # 5. Fused SM_86 zero-SFU SU(2) Cayley Holosphere update across all B rooms
+        # 5. Closed-loop room context -> SU(2) anchor -> fused SM_86 Cayley Holosphere update
+        anc_w = ctx_a[:, :4].unsqueeze(1)
+        anc_c = torch.cat([torch.full((B, 1, 1), 0.35, device=dev), anc_w[:, :, :3]], dim=-1)
+        anc_c = anc_c / anc_c.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        self.spin_anchor[:, :4, :] = anc_c
+        anc_wb = ctx_b[:, :4].unsqueeze(1)
+        anc_cb = torch.cat([torch.full((B, 1, 1), 0.35, device=dev), anc_wb[:, :, :3]], dim=-1)
+        anc_cb = anc_cb / anc_cb.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        self.spin_anchor[:, 4:8, :] = anc_cb
         self.spin_state = su2_cayley_fused_loops(
             self.spin_state,
             self.spin_anchor,
@@ -380,6 +392,8 @@ class BatchedGPUMarmosetWorld:
             force_ref=not self.use_fused_su2,
         )
 
+        if not sync_metrics:
+            return {}
         acc = (self.room_hits / self.room_attempts.clamp_min(1.0)).mean()
         return {"mean_acc": float(acc.item())}
 
@@ -390,7 +404,7 @@ class BatchedGPUMarmosetWorld:
             torch.cuda.synchronize(self.device)
         t0 = time.perf_counter()
         for _ in range(steps):
-            self.step_batch()
+            self.step_batch(sync_metrics=False)
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
         elapsed = max(1e-6, time.perf_counter() - t0)
@@ -440,7 +454,7 @@ class BatchedGPUMarmosetWorld:
             self.total_switches.zero_()
             self.total_barters.zero_()
             for _ in range(steps_per_gen):
-                self.step_batch()
+                self.step_batch(sync_metrics=False)
             room_acc = self.room_hits / self.room_attempts.clamp_min(1.0)
             mean_cb = 0.5 * (self.cb_err_a + self.cb_err_b)
             fitness = (

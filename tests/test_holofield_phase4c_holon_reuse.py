@@ -200,8 +200,23 @@ class TestPhase4CHolonReuse(unittest.TestCase):
 
         self.assertLess(rss_1 - rss_0, 25.0, f"RSS leak: {rss_0:.1f} -> {rss_1:.1f} MiB")
         self.assertLessEqual(w_yes.llm_bridge.total_queries, w_no.llm_bridge.total_queries)
+        self.assertGreater(w_no.llm_bridge.total_queries, 0, "Control arm must actually invoke advisor")
+        self.assertGreater(
+            w_yes.llm_bridge.holon_recall_hits + w_yes.llm_bridge.total_queries,
+            0,
+            "Reuse arm must execute queries or Holon recalls",
+        )
         if w_yes.llm_bridge.certified_commits > 0:
-            self.assertGreaterEqual(w_yes.llm_bridge.holon_recall_hits, 0)
+            self.assertLess(
+                w_yes.llm_bridge.total_queries,
+                w_no.llm_bridge.total_queries + 1,
+                "Certified Holon reuse should not increase advisor wakeups",
+            )
+            self.assertGreater(
+                w_yes.llm_bridge.holon_recall_hits,
+                0,
+                "Expected at least one local Holon recall hit once commits are certified",
+            )
         self.assertTrue(w_yes.brain_a.evidence_ledger.verify_chain()[0])
         self.assertTrue(w_yes.brain_b.evidence_ledger.verify_chain()[0])
 

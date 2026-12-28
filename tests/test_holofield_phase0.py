@@ -210,11 +210,14 @@ class TestHolofieldPhase0(unittest.TestCase):
         sims = {k: float(ghrr_similarity(unbound, v).item()) for k, v in items.items()}
         self.assertEqual(max(sims, key=sims.get), "X")
         self.assertGreater(math.sqrt(2.0 * 1024.0 / 3.0), 15.0)
-        # Biphasic echo gain == 0.0
+        # Biphasic echo gain == 0.0 and real field_fast state is updated (non-zero energy)
         st_enc = bus.step_cycle({"g0": ab}, holon_retrieve_packet=ba, force_phase="ENCODE")
         self.assertEqual(st_enc.echo_gain, 0.0)
+        self.assertGreater(st_enc.bus_energy, 0.0)
+        self.assertGreater(float(bus.field_fast.norm().item()), 0.0)
         st_ret = bus.step_cycle({"g0": ab}, holon_retrieve_packet=ba, force_phase="RETRIEVE")
         self.assertEqual(st_ret.echo_gain, 0.0)
+        self.assertGreater(st_ret.bus_energy, 0.0)
         self.assertEqual(bus.fast_bus_bytes, 512 * 4 * 8)  # float64 in test; 8 KiB in float32
 
     def test_04_holon_joint_nullspace_vs_double_collapse(self) -> None:

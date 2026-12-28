@@ -12,12 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //
-// Clean-room SM_86 fused S^2 Woinowsky-Krieger + Glial + critically damped BAOAB
-// kernels (forward + exact analytical reverse-mode AD, zero extra activation buffers).
+// Clean-room SM_86 fused BC3HW S^2 Woinowsky-Krieger + Glial + critically damped
+// BAOAB kernels (coalesced HW warp access, SMEM block reductions for d_aniso/d_bias,
+// saved h_eff in backward, 0 B register spills).
 
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
+
+#define S2_C_MAX 16
 
 __device__ __forceinline__ float3 add3(float3 a, float3 b) {
     return make_float3(a.x + b.x, a.y + b.y, a.z + b.z);
@@ -47,28 +50,23 @@ __device__ __forceinline__ float3 cross3(float3 a, float3 b) {
     );
 }
 
-__device__ __forceinline__ float3 load3(const float* __restrict__ ptr, int idx) {
-    const int o = idx * 3;
+__device__ __forceinline__ float3 load_bc3hw(const float* __restrict__ ptr, int base, int HW) {
+    return make_float3(ptr[base], ptr[base + HW], ptr[base + 2 * HW]);
+}
+
+__device__ __forceinline__ void store_bc3hw(float* __restrict__ ptr, int base, int HW, float3 v) {
+    ptr[base] = v.x;
+    ptr[base + HW] = v.y;
+    ptr[base + 2 * HW] = v.z;
+}
+
+__device__ __forceinline__ float3 load_c3(const float* __restrict__ ptr, int c) {
+    const int o = c * 3;
     return make_float3(ptr[o], ptr[o + 1], ptr[o + 2]);
 }
 
-__device__ __forceinline__ void store3(float* __restrict__ ptr, int idx, float3 v) {
-    const int o = idx * 3;
-    ptr[o] = v.x;
-    ptr[o + 1] = v.y;
-    ptr[o + 2] = v.z;
-}
-
-__device__ __forceinline__ void atomic_add3(float* ptr, int idx, float3 v) {
-    const int o = idx * 3;
-    atomicAdd(&ptr[o], v.x);
-    atomicAdd(&ptr[o + 1], v.y);
-    atomicAdd(&ptr[o + 2], v.z);
-}
-
 __device__ __forceinline__ float3 proj_tan_fwd(float3 s, float3 v) {
-    const float d = dot3(s, v);
-    return sub3(v, scale3(d, s));
+    return sub3(v, scale3(dot3(s, v), s));
 }
 
 __device__ __forceinline__ void proj_tan_bwd(float3 s, float3 v, float3 d_out, float3& d_s, float3& d_v) {
@@ -83,8 +81,7 @@ __device__ __forceinline__ float3 par_trans_fwd(float3 s_new, float3 v) {
     const float vn2 = dot3(v, v);
     const float vtn2 = dot3(vt, vt);
     if (vtn2 > 1e-16f) {
-        const float sc = sqrtf(vn2) * rsqrtf(vtn2);
-        return scale3(sc, vt);
+        return scale3(sqrtf(vn2) * rsqrtf(vtn2), vt);
     }
     return vt;
 }
@@ -135,11 +132,7 @@ __device__ __forceinline__ float3 rodrigues_norm_fwd(float3 s, float3 w) {
 }
 
 __device__ __forceinline__ void rodrigues_norm_bwd(
-    float3 s,
-    float3 w,
-    float3 d_u,
-    float3& d_s,
-    float3& d_w
+    float3 s, float3 w, float3 d_u, float3& d_s, float3& d_w
 ) {
     const float a2 = dot3(w, w);
     float A, B, C, dA_da2, dB_da2, dC_da2;
@@ -186,49 +179,48 @@ __device__ __forceinline__ void rodrigues_norm_bwd(
     d_w = add3(d_w, add3(cross3(s, A_dr), add3(scale3(B * dws, d_r), add3(scale3(B * dr_w, s), scale3(2.0f * da2, w)))));
 }
 
-__device__ __forceinline__ float3 s_at(const float* __restrict__ s, int b, int h, int w, int c, int H, int W, int C) {
-    const int idx = (((b * H + h) * W + w) * C) + c;
-    return load3(s, idx);
+__device__ __forceinline__ float3 s_bc3hw_at(
+    const float* __restrict__ s, int bc_base, int h, int w, int H, int W, int HW
+) {
+    return load_bc3hw(s, bc_base + h * W + w, HW);
 }
 
-__device__ __forceinline__ float3 residual_at(
-    const float* __restrict__ s,
-    int b, int h, int w, int c,
-    int H, int W, int C
+__device__ __forceinline__ float3 residual_bc3hw(
+    const float* __restrict__ s, int bc_base, int h, int w, int H, int W, int HW
 ) {
     const int h_up = (h > 0) ? (h - 1) : 0;
     const int h_dn = (h + 1 < H) ? (h + 1) : (H - 1);
     const int w_lt = (w > 0) ? (w - 1) : 0;
     const int w_rt = (w + 1 < W) ? (w + 1) : (W - 1);
-    const float3 sc = s_at(s, b, h, w, c, H, W, C);
+    const float3 sc = s_bc3hw_at(s, bc_base, h, w, H, W, HW);
     const float3 n_sum = add3(
-        add3(s_at(s, b, h_up, w, c, H, W, C), s_at(s, b, h_dn, w, c, H, W, C)),
-        add3(s_at(s, b, h, w_lt, c, H, W, C), s_at(s, b, h, w_rt, c, H, W, C))
+        add3(s_bc3hw_at(s, bc_base, h_up, w, H, W, HW), s_bc3hw_at(s, bc_base, h_dn, w, H, W, HW)),
+        add3(s_bc3hw_at(s, bc_base, h, w_lt, H, W, HW), s_bc3hw_at(s, bc_base, h, w_rt, H, W, HW))
     );
     return sub3(sc, scale3(0.25f, n_sum));
 }
 
-// Kernel 1: Fused 2D WK deformation factor g_wk = 1 + kappa * mean(||s - 0.25*n_sum||^2)
+// Kernel 1: Fused BC3HW 2D WK deformation factor g_wk = 1 + kappa * mean(||s - 0.25*n_sum||^2)
 extern "C" __global__ __launch_bounds__(256)
 void s2_wk_edef_fwd_kernel(
     const float* __restrict__ s,
     float* __restrict__ out_gwk,
-    int B, int H, int W, int C,
+    int B, int C, int H, int W,
     float wk_kappa
 ) {
     __shared__ float s_sum[256];
     const int tid = threadIdx.x;
     const int idx = blockIdx.x * blockDim.x + tid;
-    const int total = B * H * W * C;
+    const int HW = H * W;
+    const int total = B * C * HW;
     float local_sq = 0.0f;
     if (idx < total) {
-        const int c = idx % C;
-        int t = idx / C;
-        const int w = t % W;
-        t /= W;
-        const int h = t % H;
-        const int b = t / H;
-        const float3 r = residual_at(s, b, h, w, c, H, W, C);
+        const int hw = idx % HW;
+        const int bc = idx / HW;
+        const int h = hw / W;
+        const int w = hw % W;
+        const int bc_base = bc * 3 * HW;
+        const float3 r = residual_bc3hw(s, bc_base, h, w, H, W, HW);
         local_sq = dot3(r, r);
     }
     s_sum[tid] = local_sq;
@@ -243,41 +235,41 @@ void s2_wk_edef_fwd_kernel(
     }
 }
 
-// Kernel 2: Exact replicate-padded adjoint of s2_wk_edef_fwd_kernel
+// Kernel 2: Exact replicate-padded BC3HW adjoint of s2_wk_edef_fwd_kernel
 extern "C" __global__ __launch_bounds__(256)
 void s2_wk_edef_bwd_kernel(
     const float* __restrict__ s,
     const float* __restrict__ d_gwk,
     float* __restrict__ d_s,
-    int B, int H, int W, int C,
+    int B, int C, int H, int W,
     float wk_kappa
 ) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const int total = B * H * W * C;
+    const int HW = H * W;
+    const int total = B * C * HW;
     if (idx >= total) return;
-    const int c = idx % C;
-    int t = idx / C;
-    const int w = t % W;
-    t /= W;
-    const int h = t % H;
-    const int b = t / H;
+    const int hw = idx % HW;
+    const int bc = idx / HW;
+    const int h = hw / W;
+    const int w = hw % W;
+    const int bc_base = bc * 3 * HW;
 
     const float scale = (*d_gwk) * (2.0f * wk_kappa / static_cast<float>(total));
     float w_self = 1.0f;
     float3 acc = make_float3(0.0f, 0.0f, 0.0f);
     if (h == 0) w_self -= 0.25f;
-    if (h + 1 < H) acc = add3(acc, scale3(-0.25f, residual_at(s, b, h + 1, w, c, H, W, C)));
+    if (h + 1 < H) acc = add3(acc, scale3(-0.25f, residual_bc3hw(s, bc_base, h + 1, w, H, W, HW)));
     if (h == H - 1) w_self -= 0.25f;
-    if (h > 0) acc = add3(acc, scale3(-0.25f, residual_at(s, b, h - 1, w, c, H, W, C)));
+    if (h > 0) acc = add3(acc, scale3(-0.25f, residual_bc3hw(s, bc_base, h - 1, w, H, W, HW)));
     if (w == 0) w_self -= 0.25f;
-    if (w + 1 < W) acc = add3(acc, scale3(-0.25f, residual_at(s, b, h, w + 1, c, H, W, C)));
+    if (w + 1 < W) acc = add3(acc, scale3(-0.25f, residual_bc3hw(s, bc_base, h, w + 1, H, W, HW)));
     if (w == W - 1) w_self -= 0.25f;
-    if (w > 0) acc = add3(acc, scale3(-0.25f, residual_at(s, b, h, w - 1, c, H, W, C)));
-    acc = add3(acc, scale3(w_self, residual_at(s, b, h, w, c, H, W, C)));
-    store3(d_s, idx, scale3(scale, acc));
+    if (w > 0) acc = add3(acc, scale3(-0.25f, residual_bc3hw(s, bc_base, h, w - 1, H, W, HW)));
+    acc = add3(acc, scale3(w_self, residual_bc3hw(s, bc_base, h, w, H, W, HW)));
+    store_bc3hw(d_s, bc_base + hw, HW, scale3(scale, acc));
 }
 
-// Kernel 3: Fused Glial + critically damped BAOAB tick forward (1 thread per spin)
+// Kernel 3: Fused BC3HW Glial + critically damped BAOAB tick forward (true 0.5*dt half-steps)
 extern "C" __global__ __launch_bounds__(256)
 void s2_baoab_tick_fwd_kernel(
     const float* __restrict__ s_in,
@@ -291,19 +283,24 @@ void s2_baoab_tick_fwd_kernel(
     float* __restrict__ v_out,
     float* __restrict__ h_eff_out,
     float* __restrict__ tens_out,
-    int N, int C,
+    int B, int C, int HW,
     float dt, float mu, float damp
 ) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= N) return;
-    const int c = idx % C;
+    const int total = B * C * HW;
+    if (idx >= total) return;
+    const int hw = idx % HW;
+    const int bc = idx / HW;
+    const int c = bc % C;
+    const int base = bc * 3 * HW + hw;
+
     const float g_wk = *g_wk_ptr;
-    const float3 s0 = load3(s_in, idx);
-    const float3 v0 = load3(v_in, idx);
-    const float3 he = load3(h_ext, idx);
-    const float3 exv = load3(ex, idx);
-    const float3 an = load3(aniso, c);
-    const float3 bi = load3(bias, c);
+    const float3 s0 = load_bc3hw(s_in, base, HW);
+    const float3 v0 = load_bc3hw(v_in, base, HW);
+    const float3 he = load_bc3hw(h_ext, base, HW);
+    const float3 exv = load_bc3hw(ex, base, HW);
+    const float3 an = load_c3(aniso, c);
+    const float3 bi = load_c3(bias, c);
 
     const float3 h_raw = add3(add3(he, bi), add3(mul3(an, s0), scale3(g_wk, exv)));
     const float h_sq = dot3(h_raw, h_raw);
@@ -312,14 +309,14 @@ void s2_baoab_tick_fwd_kernel(
     const float tens = sqrtf(fmaxf(h_sq, 1e-12f));
 
     const float c_b = 0.5f * dt * mu;
-    const float c_a = 0.25f * dt;
+    const float c_a = 0.5f * dt;  // matches spinor_math.baoab_step_s2 true 0.5*dt half-steps
+    const float c_o = 0.25f * dt;
 
-    // B1 -> A1 -> O -> A2 -> B2
     const float3 vt0 = proj_tan_fwd(s0, v0);
     const float3 v1 = add3(vt0, scale3(c_b, cross3(s0, h_eff)));
     const float3 s_mid = rodrigues_norm_fwd(s0, scale3(c_a, v1));
     const float3 v1_t = par_trans_fwd(s_mid, v1);
-    const float theta = c_a * dot3(s_mid, h_eff);
+    const float theta = c_o * dot3(s_mid, h_eff);
     const float ct = cosf(theta);
     const float st = sinf(theta);
     const float3 v2 = scale3(damp, add3(scale3(ct, v1_t), scale3(st, cross3(s_mid, v1_t))));
@@ -327,13 +324,13 @@ void s2_baoab_tick_fwd_kernel(
     const float3 v2_t = par_trans_fwd(s1, v2);
     const float3 v_final = proj_tan_fwd(s1, add3(v2_t, scale3(c_b, cross3(s1, h_eff))));
 
-    store3(s_out, idx, s1);
-    store3(v_out, idx, v_final);
-    store3(h_eff_out, idx, h_eff);
+    store_bc3hw(s_out, base, HW, s1);
+    store_bc3hw(v_out, base, HW, v_final);
+    store_bc3hw(h_eff_out, base, HW, h_eff);
     tens_out[idx] = tens;
 }
 
-// Kernel 4: Exact analytical backward pass (recomputes forward states in registers)
+// Kernel 4: Exact BC3HW analytical backward pass (uses saved h_eff + SMEM block reductions for d_aniso/d_bias)
 extern "C" __global__ __launch_bounds__(256)
 void s2_baoab_tick_bwd_kernel(
     const float* __restrict__ s_in,
@@ -343,6 +340,7 @@ void s2_baoab_tick_bwd_kernel(
     const float* __restrict__ aniso,
     const float* __restrict__ bias,
     const float* __restrict__ g_wk_ptr,
+    const float* __restrict__ h_eff_saved,
     const float* __restrict__ d_s_out,
     const float* __restrict__ d_v_out,
     const float* __restrict__ d_h_eff_out,
@@ -354,40 +352,47 @@ void s2_baoab_tick_bwd_kernel(
     float* __restrict__ d_aniso,
     float* __restrict__ d_bias,
     float* __restrict__ d_g_wk,
-    int N, int C,
+    int B, int C, int HW,
     float dt, float mu, float damp
 ) {
     __shared__ float s_dgwk[256];
+    __shared__ float s_dan[S2_C_MAX * 3];
+    __shared__ float s_dbi[S2_C_MAX * 3];
+
     const int tid = threadIdx.x;
+    const int c3 = C * 3;
+    if (tid < c3 && C <= S2_C_MAX) {
+        s_dan[tid] = 0.0f;
+        s_dbi[tid] = 0.0f;
+    }
+    __syncthreads();
+
     const int idx = blockIdx.x * blockDim.x + tid;
+    const int total = B * C * HW;
     float local_dgwk = 0.0f;
 
-    if (idx < N) {
-        const int c = idx % C;
-        const float g_wk = *g_wk_ptr;
-        const float3 s0 = load3(s_in, idx);
-        const float3 v0 = load3(v_in, idx);
-        const float3 he = load3(h_ext, idx);
-        const float3 exv = load3(ex, idx);
-        const float3 an = load3(aniso, c);
-        const float3 bi = load3(bias, c);
+    if (idx < total) {
+        const int hw = idx % HW;
+        const int bc = idx / HW;
+        const int c = bc % C;
+        const int base = bc * 3 * HW + hw;
 
-        // Recompute forward states in registers (zero activation VRAM checkpointing)
-        const float3 h_raw = add3(add3(he, bi), add3(mul3(an, s0), scale3(g_wk, exv)));
-        const float h_sq = dot3(h_raw, h_raw);
-        const float inv_r = rsqrtf(h_sq + 1.0f);
-        const float3 h_eff = scale3(inv_r, h_raw);
-        const float tens = sqrtf(fmaxf(h_sq, 1e-12f));
+        const float g_wk = *g_wk_ptr;
+        const float3 s0 = load_bc3hw(s_in, base, HW);
+        const float3 v0 = load_bc3hw(v_in, base, HW);
+        const float3 h_eff = load_bc3hw(h_eff_saved, base, HW);
 
         const float c_b = 0.5f * dt * mu;
-        const float c_a = 0.25f * dt;
+        const float c_a = 0.5f * dt;
+        const float c_o = 0.25f * dt;
 
+        // Recompute A1 -> O -> A2 states from saved h_eff (avoids recomputing h_raw early)
         const float3 vt0 = proj_tan_fwd(s0, v0);
         const float3 v1 = add3(vt0, scale3(c_b, cross3(s0, h_eff)));
         const float3 w1 = scale3(c_a, v1);
         const float3 s_mid = rodrigues_norm_fwd(s0, w1);
         const float3 v1_t = par_trans_fwd(s_mid, v1);
-        const float theta = c_a * dot3(s_mid, h_eff);
+        const float theta = c_o * dot3(s_mid, h_eff);
         const float ct = cosf(theta);
         const float st = sinf(theta);
         const float3 cr = cross3(s_mid, v1_t);
@@ -397,13 +402,12 @@ void s2_baoab_tick_bwd_kernel(
         const float3 v2_t = par_trans_fwd(s1, v2);
         const float3 v_pre = add3(v2_t, scale3(c_b, cross3(s1, h_eff)));
 
-        // Load output adjoints
-        float3 d_s1 = load3(d_s_out, idx);
-        const float3 d_vf = load3(d_v_out, idx);
-        float3 d_heff = load3(d_h_eff_out, idx);
+        float3 d_s1 = load_bc3hw(d_s_out, base, HW);
+        const float3 d_vf = load_bc3hw(d_v_out, base, HW);
+        float3 d_heff = load_bc3hw(d_h_eff_out, base, HW);
         const float d_tens = d_tens_out[idx];
 
-        // B2 backward: v_final = proj_tan(s1, v_pre)
+        // B2 backward
         float3 d_vpre = make_float3(0.0f, 0.0f, 0.0f);
         proj_tan_bwd(s1, v_pre, d_vf, d_s1, d_vpre);
         float3 d_v2t = d_vpre;
@@ -426,8 +430,8 @@ void s2_baoab_tick_bwd_kernel(
         const float d_theta = dot3(dp, add3(scale3(-st, v1_t), scale3(ct, cr)));
         const float3 d_cr = scale3(st, dp);
         float3 d_v1t = add3(scale3(ct, dp), cross3(d_cr, s_mid));
-        d_smid = add3(d_smid, add3(cross3(v1_t, d_cr), scale3(c_a * d_theta, h_eff)));
-        d_heff = add3(d_heff, scale3(c_a * d_theta, s_mid));
+        d_smid = add3(d_smid, add3(cross3(v1_t, d_cr), scale3(c_o * d_theta, h_eff)));
+        d_heff = add3(d_heff, scale3(c_o * d_theta, s_mid));
 
         // Parallel transport A1 backward
         float3 d_v1 = make_float3(0.0f, 0.0f, 0.0f);
@@ -446,25 +450,52 @@ void s2_baoab_tick_bwd_kernel(
         float3 d_v0 = make_float3(0.0f, 0.0f, 0.0f);
         proj_tan_bwd(s0, v0, d_v1, d_s0, d_v0);
 
-        // Glial projection backward
+        // Glial projection backward (load h_ext/ex/aniso/bias only after BAOAB states are dead)
+        const float3 he = load_bc3hw(h_ext, base, HW);
+        const float3 exv = load_bc3hw(ex, base, HW);
+        const float3 an = load_c3(aniso, c);
+        const float3 bi = load_c3(bias, c);
+        const float3 h_raw = add3(add3(he, bi), add3(mul3(an, s0), scale3(g_wk, exv)));
+        const float h_sq = dot3(h_raw, h_raw);
+        const float inv_r = rsqrtf(h_sq + 1.0f);
         float3 d_hraw = scale3(inv_r, sub3(d_heff, scale3(dot3(d_heff, h_raw) * inv_r * inv_r, h_raw)));
         if (h_sq > 1e-12f) {
-            d_hraw = add3(d_hraw, scale3(d_tens / tens, h_raw));
+            d_hraw = add3(d_hraw, scale3(d_tens * rsqrtf(h_sq), h_raw));
         }
 
-        // h_raw backward
         d_s0 = add3(d_s0, mul3(an, d_hraw));
-        store3(d_s_in, idx, d_s0);
-        store3(d_v_in, idx, d_v0);
-        store3(d_h_ext, idx, d_hraw);
-        store3(d_ex, idx, scale3(g_wk, d_hraw));
-        atomic_add3(d_aniso, c, mul3(d_hraw, s0));
-        atomic_add3(d_bias, c, d_hraw);
+        store_bc3hw(d_s_in, base, HW, d_s0);
+        store_bc3hw(d_v_in, base, HW, d_v0);
+        store_bc3hw(d_h_ext, base, HW, d_hraw);
+        store_bc3hw(d_ex, base, HW, scale3(g_wk, d_hraw));
+
+        const float3 dan_v = mul3(d_hraw, s0);
+        if (C <= S2_C_MAX) {
+            const int o = c * 3;
+            atomicAdd(&s_dan[o], dan_v.x);
+            atomicAdd(&s_dan[o + 1], dan_v.y);
+            atomicAdd(&s_dan[o + 2], dan_v.z);
+            atomicAdd(&s_dbi[o], d_hraw.x);
+            atomicAdd(&s_dbi[o + 1], d_hraw.y);
+            atomicAdd(&s_dbi[o + 2], d_hraw.z);
+        } else {
+            const int o = c * 3;
+            atomicAdd(&d_aniso[o], dan_v.x);
+            atomicAdd(&d_aniso[o + 1], dan_v.y);
+            atomicAdd(&d_aniso[o + 2], dan_v.z);
+            atomicAdd(&d_bias[o], d_hraw.x);
+            atomicAdd(&d_bias[o + 1], d_hraw.y);
+            atomicAdd(&d_bias[o + 2], d_hraw.z);
+        }
         local_dgwk = dot3(d_hraw, exv);
     }
 
     s_dgwk[tid] = local_dgwk;
     __syncthreads();
+    if (tid < c3 && C <= S2_C_MAX) {
+        atomicAdd(&d_aniso[tid], s_dan[tid]);
+        atomicAdd(&d_bias[tid], s_dbi[tid]);
+    }
     for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
         if (tid < stride) s_dgwk[tid] += s_dgwk[tid + stride];
         __syncthreads();
@@ -475,22 +506,22 @@ void s2_baoab_tick_bwd_kernel(
 }
 
 extern "C" int launch_s2_wk_edef_fwd(
-    const float* s, float* out_gwk, int B, int H, int W, int C, float wk_kappa, cudaStream_t stream
+    const float* s, float* out_gwk, int B, int C, int H, int W, float wk_kappa, cudaStream_t stream
 ) {
-    const int total = B * H * W * C;
+    const int total = B * C * H * W;
     const int threads = 256;
     const int blocks = (total + threads - 1) / threads;
-    s2_wk_edef_fwd_kernel<<<blocks, threads, 0, stream>>>(s, out_gwk, B, H, W, C, wk_kappa);
+    s2_wk_edef_fwd_kernel<<<blocks, threads, 0, stream>>>(s, out_gwk, B, C, H, W, wk_kappa);
     return static_cast<int>(cudaGetLastError());
 }
 
 extern "C" int launch_s2_wk_edef_bwd(
-    const float* s, const float* d_gwk, float* d_s, int B, int H, int W, int C, float wk_kappa, cudaStream_t stream
+    const float* s, const float* d_gwk, float* d_s, int B, int C, int H, int W, float wk_kappa, cudaStream_t stream
 ) {
-    const int total = B * H * W * C;
+    const int total = B * C * H * W;
     const int threads = 256;
     const int blocks = (total + threads - 1) / threads;
-    s2_wk_edef_bwd_kernel<<<blocks, threads, 0, stream>>>(s, d_gwk, d_s, B, H, W, C, wk_kappa);
+    s2_wk_edef_bwd_kernel<<<blocks, threads, 0, stream>>>(s, d_gwk, d_s, B, C, H, W, wk_kappa);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -498,13 +529,14 @@ extern "C" int launch_s2_baoab_tick_fwd(
     const float* s_in, const float* v_in, const float* h_ext, const float* ex,
     const float* aniso, const float* bias, const float* g_wk_ptr,
     float* s_out, float* v_out, float* h_eff_out, float* tens_out,
-    int N, int C, float dt, float mu, float damp, cudaStream_t stream
+    int B, int C, int HW, float dt, float mu, float damp, cudaStream_t stream
 ) {
+    const int total = B * C * HW;
     const int threads = 256;
-    const int blocks = (N + threads - 1) / threads;
+    const int blocks = (total + threads - 1) / threads;
     s2_baoab_tick_fwd_kernel<<<blocks, threads, 0, stream>>>(
         s_in, v_in, h_ext, ex, aniso, bias, g_wk_ptr,
-        s_out, v_out, h_eff_out, tens_out, N, C, dt, mu, damp
+        s_out, v_out, h_eff_out, tens_out, B, C, HW, dt, mu, damp
     );
     return static_cast<int>(cudaGetLastError());
 }
@@ -512,18 +544,20 @@ extern "C" int launch_s2_baoab_tick_fwd(
 extern "C" int launch_s2_baoab_tick_bwd(
     const float* s_in, const float* v_in, const float* h_ext, const float* ex,
     const float* aniso, const float* bias, const float* g_wk_ptr,
+    const float* h_eff_saved,
     const float* d_s_out, const float* d_v_out, const float* d_h_eff_out, const float* d_tens_out,
     float* d_s_in, float* d_v_in, float* d_h_ext, float* d_ex,
     float* d_aniso, float* d_bias, float* d_g_wk,
-    int N, int C, float dt, float mu, float damp, cudaStream_t stream
+    int B, int C, int HW, float dt, float mu, float damp, cudaStream_t stream
 ) {
+    const int total = B * C * HW;
     const int threads = 256;
-    const int blocks = (N + threads - 1) / threads;
+    const int blocks = (total + threads - 1) / threads;
     s2_baoab_tick_bwd_kernel<<<blocks, threads, 0, stream>>>(
-        s_in, v_in, h_ext, ex, aniso, bias, g_wk_ptr,
+        s_in, v_in, h_ext, ex, aniso, bias, g_wk_ptr, h_eff_saved,
         d_s_out, d_v_out, d_h_eff_out, d_tens_out,
         d_s_in, d_v_in, d_h_ext, d_ex, d_aniso, d_bias, d_g_wk,
-        N, C, dt, mu, damp
+        B, C, HW, dt, mu, damp
     );
     return static_cast<int>(cudaGetLastError());
 }

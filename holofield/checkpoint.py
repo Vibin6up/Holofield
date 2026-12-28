@@ -13,9 +13,10 @@
 # limitations under the License.
 """Atomic 0o600 SHA-256 JSON checkpointing for DualMarmosetWorld (zero pickle).
 
-Persists the full deterministic state of both Marmoset brains (all 12 Holospheres,
-3 Holons + Procrustes taps + episode metadata, WaveBus RNS clock + OMP-1 myelin,
-AstrocytePurinergicState, OpAL*, toroidal grid, vocal/cerebellar weights, beliefs,
+Persists the full deterministic state of both Marmoset brains (up to 14 Holospheres,
+3 Holons + Procrustes taps + per-channel keys/values + quarantine + episode metadata,
+WaveBus RNS clock + OMP-1 myelin, AstrocytePurinergicState, OpAL*, toroidal grid,
+binocular S^2-V2.1 vision, LLM trust/reliability, vocal/cerebellar weights, beliefs,
 and world state) with atomic temp-replace writes and strict SHA-256 verification.
 """
 
@@ -111,9 +112,28 @@ def _serialize_brain(brain: MarmosetBrain) -> Dict[str, object]:
                 "procrustes_scale": float(t.procrustes_scale),
                 "protected_keys": [_tensor_to_json(k) for k in t.protected_keys],
                 "protected_vals": [_tensor_to_json(v) for v in t.protected_vals],
+                "channel_keys": {
+                    str(cid): [_tensor_to_json(k) for k in ks]
+                    for cid, ks in t.channel_keys.items()
+                },
+                "channel_vals": {
+                    str(cid): [_tensor_to_json(v) for v in vs]
+                    for cid, vs in t.channel_vals.items()
+                },
             }
             for t_name, t in h.taps.items()
         }
+        quar_json = [
+            {
+                "tap": str(q.get("tap", "")),
+                "key": _tensor_to_json(q["key"]),  # type: ignore[arg-type]
+                "value": _tensor_to_json(q["value"]),  # type: ignore[arg-type]
+                "source_tag": str(q.get("source_tag", "LLM_PROPOSAL")),
+                "gloss": str(q.get("gloss", "")),
+                "status": str(q.get("status", "AWAITING_ANCHOR")),
+            }
+            for q in h.quarantine_episodes[-64:]
+        ]
         ep_meta = [
             {
                 "tap": m.get("tap"),
@@ -128,6 +148,7 @@ def _serialize_brain(brain: MarmosetBrain) -> Dict[str, object]:
         holons_json[h_name] = {
             "channels": channels,
             "taps": taps,
+            "quarantine_episodes": quar_json,
             "episode_metadata": ep_meta,
             "spawn_count": int(h.spawn_count),
             "prune_count": int(h.prune_count),
@@ -284,6 +305,29 @@ def _restore_brain(brain: MarmosetBrain, data: Dict[str, object]) -> None:
             tap.procrustes_scale = float(td["procrustes_scale"])
             tap.protected_keys = [_tensor_from_json(k) for k in td["protected_keys"]]
             tap.protected_vals = [_tensor_from_json(v) for v in td["protected_vals"]]
+            tap.channel_keys = {0: tap.protected_keys}
+            tap.channel_vals = {0: tap.protected_vals}
+            for cid_s, ks in (td.get("channel_keys") or {}).items():
+                cid = int(cid_s)
+                if cid != 0:
+                    tap.channel_keys[cid] = [_tensor_from_json(k) for k in ks]
+            for cid_s, vs in (td.get("channel_vals") or {}).items():
+                cid = int(cid_s)
+                if cid != 0:
+                    tap.channel_vals[cid] = [_tensor_from_json(v) for v in vs]
+        if "quarantine_episodes" in hd:
+            h.quarantine_episodes = [
+                {
+                    "tap": str(q.get("tap", "")),
+                    "key": _tensor_from_json(q["key"]),
+                    "value": _tensor_from_json(q["value"]),
+                    "source_tag": str(q.get("source_tag", "LLM_PROPOSAL")),
+                    "gloss": str(q.get("gloss", "")),
+                    "status": str(q.get("status", "AWAITING_ANCHOR")),
+                }
+                for q in hd["quarantine_episodes"]
+            ]
+        h._invalidate_cache()
         h.episode_metadata = [
             {
                 "tap": m.get("tap"),
@@ -437,10 +481,10 @@ def save_world_checkpoint(world: DualMarmosetWorld, path: str | Path) -> Dict[st
         "agent_a": _serialize_agent(world.agent_a),
         "agent_b": _serialize_agent(world.agent_b),
     }
-    digest = _canonical_sha256(payload)
-    envelope = {"schema": SCHEMA_VERSION, "sha256": digest, "payload": payload}
+    payload_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
     tmp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-    encoded = json.dumps(envelope, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    encoded = f'{{"payload":{payload_json},"schema":"{SCHEMA_VERSION}","sha256":"{digest}"}}'.encode("utf-8")
     fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         os.write(fd, encoded)
@@ -544,6 +588,12 @@ def load_world_checkpoint(world: DualMarmosetWorld, path: str | Path) -> Dict[st
         world.llm_bridge.holon_recall_hits = int(llm_snap.get("holon_recalls", 0))
         world.llm_bridge.mdl_gate.wakes_suppressed = int(llm_snap.get("mdl_sleep", 0))
         world.llm_bridge.mdl_gate.wakes_allowed = int(llm_snap.get("mdl_wakes", 0))
+        if "trust_alpha" in llm_snap:
+            world.llm_bridge.reliability.alpha = float(llm_snap["trust_alpha"])
+        if "trust_beta" in llm_snap:
+            world.llm_bridge.reliability.beta = float(llm_snap["trust_beta"])
+        if "last_call_step" in llm_snap:
+            world.llm_bridge.last_call_step = int(llm_snap["last_call_step"])
         world.llm_bridge.last_verdict = str(llm_snap.get("last_verdict", "IDLE"))
     saved_layout = str(payload.get("layout", "2room"))
     if saved_layout == "4room":

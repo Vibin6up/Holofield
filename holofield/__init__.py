@@ -23,7 +23,7 @@ from typing import Dict, Tuple
 import numpy as np
 import torch
 
-__version__ = "0.1.0"
+__version__ = "2.7.0"
 
 DEFAULT_RNG_STREAMS: Tuple[str, ...] = ("env", "agent_a", "agent_b", "audit", "sleep")
 

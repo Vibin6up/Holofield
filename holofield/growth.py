@@ -78,14 +78,20 @@ def birth_dual_gradmax_spinor(
         sphere.slot_state[slot] = SLOT_IMMATURE
         sphere.slot_age[slot] = 0.0
         sphere.nmda_survival[slot] = 0.0
-        # Exact zero outgoing weight guarantees Step-0 output diff == 0.0
+        # Exact zero outgoing readout & outgoing recurrent weights guarantee Step-0 output diff == 0.0
         sphere.w_out[slot].zero_()
+        sphere.j_sparse[sphere.src_idx == slot] = 0.0
         grad_norm = 0.0
         if g_aux is not None:
             w_in, _, grad_norm = dual_gradmax_init(g_aux, k_new=1, scale_c=0.5)
-            # Align incoming sparse weights along top right singular direction
+            # Align incoming sparse weights along top right singular direction indexed by src_idx
             f = sphere.fan_in
-            v_slice = w_in[0, :f] if w_in.shape[1] >= f else torch.nn.functional.pad(w_in[0], (0, f - w_in.shape[1]))
+            if w_in.shape[1] >= sphere.cfg.n_max:
+                v_slice = w_in[0, sphere.src_idx[slot]]
+            elif w_in.shape[1] >= f:
+                v_slice = w_in[0, :f]
+            else:
+                v_slice = torch.nn.functional.pad(w_in[0], (0, f - w_in.shape[1]))
             sphere.j_sparse[slot].copy_(v_slice.to(dtype=sphere.j_sparse.dtype))
     return {"woken": True, "slot": slot, "step1_grad_norm": grad_norm}
 
@@ -146,6 +152,7 @@ def graduate_or_prune_immature_spinors(
                     sphere.nmda_survival[slot] = 0.0
                     sphere.grad_plasticity_boost[slot] = 0.0
                     sphere.w_out[slot].zero_()
+                    sphere.j_sparse[sphere.src_idx == slot] = 0.0
                     pruned.append(slot)
     return {
         "graduated": graduated,

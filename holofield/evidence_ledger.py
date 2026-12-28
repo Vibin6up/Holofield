@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, List, Literal, Sequence, Tuple
@@ -86,7 +87,11 @@ class EvidenceLedger:
 
     def __init__(self, path: str | Path | None = None) -> None:
         self.path: Path | None = Path(path) if path is not None else None
+        self._lock = threading.Lock()
+        self._append_fd: int | None = None
         self._records: List[EvidenceRecord] = []
+        self._verified_len: int = 0
+        self._verified_tip_hash: str = GENESIS_HASH
         if self.path is not None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             if self.path.exists():
@@ -105,6 +110,27 @@ class EvidenceLedger:
                 fd = os.open(str(self.path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 os.close(fd)
                 os.chmod(self.path, 0o600)
+            self._append_fd = os.open(str(self.path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        self._verified_len = len(self._records)
+        self._verified_tip_hash = self._records[-1].entry_hash if self._records else GENESIS_HASH
+
+    def close(self) -> None:
+        with self._lock:
+            if self._append_fd is not None:
+                try:
+                    os.close(self._append_fd)
+                except OSError:
+                    pass
+                self._append_fd = None
+
+    def __del__(self) -> None:
+        fd = getattr(self, "_append_fd", None)
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            self._append_fd = None
 
     @staticmethod
     def _from_dict(raw: Dict[str, object]) -> EvidenceRecord:
@@ -148,46 +174,47 @@ class EvidenceLedger:
         revises_entry_id: int | None = None,
         triggered_by_entry_id: int | None = None,
     ) -> EvidenceRecord:
-        entry_id = len(self._records)
-        prev_hash = self._records[-1].entry_hash if self._records else GENESIS_HASH
-        body: Dict[str, object] = {
-            "entry_id": entry_id,
-            "step": int(step),
-            "record_type": record_type,
-            "source_tag": str(source_tag),
-            "event_boundary_id": int(event_boundary_id) if event_boundary_id is not None else None,
-            "rns_residue": [int(x) for x in rns_residue],
-            "wave_phase": str(wave_phase),
-            "payload": payload,
-            "revises_entry_id": int(revises_entry_id) if revises_entry_id is not None else None,
-            "triggered_by_entry_id": int(triggered_by_entry_id) if triggered_by_entry_id is not None else None,
-            "prev_hash": prev_hash,
-        }
-        entry_hash = _compute_record_hash(body)
-        rec = EvidenceRecord(
-            entry_id=entry_id,
-            step=int(step),
-            record_type=record_type,
-            source_tag=str(source_tag),
-            event_boundary_id=int(event_boundary_id) if event_boundary_id is not None else None,
-            rns_residue=tuple(int(x) for x in rns_residue),
-            wave_phase=str(wave_phase),
-            payload=dict(payload),
-            revises_entry_id=int(revises_entry_id) if revises_entry_id is not None else None,
-            triggered_by_entry_id=int(triggered_by_entry_id) if triggered_by_entry_id is not None else None,
-            prev_hash=prev_hash,
-            entry_hash=entry_hash,
-        )
-        if self.path is not None:
-            line = json.dumps(rec.to_dict(), sort_keys=True, separators=(",", ":")) + "\n"
-            fd = os.open(str(self.path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-            try:
-                os.write(fd, line.encode("utf-8"))
-            finally:
-                os.close(fd)
-            os.chmod(self.path, 0o600)
-        self._records.append(rec)
-        return rec
+        with self._lock:
+            entry_id = len(self._records)
+            prev_hash = self._records[-1].entry_hash if self._records else GENESIS_HASH
+            body: Dict[str, object] = {
+                "entry_id": entry_id,
+                "step": int(step),
+                "record_type": record_type,
+                "source_tag": str(source_tag),
+                "event_boundary_id": int(event_boundary_id) if event_boundary_id is not None else None,
+                "rns_residue": [int(x) for x in rns_residue],
+                "wave_phase": str(wave_phase),
+                "payload": payload,
+                "revises_entry_id": int(revises_entry_id) if revises_entry_id is not None else None,
+                "triggered_by_entry_id": int(triggered_by_entry_id) if triggered_by_entry_id is not None else None,
+                "prev_hash": prev_hash,
+            }
+            entry_hash = _compute_record_hash(body)
+            rec = EvidenceRecord(
+                entry_id=entry_id,
+                step=int(step),
+                record_type=record_type,
+                source_tag=str(source_tag),
+                event_boundary_id=int(event_boundary_id) if event_boundary_id is not None else None,
+                rns_residue=tuple(int(x) for x in rns_residue),
+                wave_phase=str(wave_phase),
+                payload=dict(payload),
+                revises_entry_id=int(revises_entry_id) if revises_entry_id is not None else None,
+                triggered_by_entry_id=int(triggered_by_entry_id) if triggered_by_entry_id is not None else None,
+                prev_hash=prev_hash,
+                entry_hash=entry_hash,
+            )
+            if self.path is not None:
+                line = (json.dumps(rec.to_dict(), sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+                if self._append_fd is None:
+                    self._append_fd = os.open(str(self.path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+                os.write(self._append_fd, line)
+            self._records.append(rec)
+            if self._verified_len == entry_id and self._verified_tip_hash == prev_hash:
+                self._verified_len = entry_id + 1
+                self._verified_tip_hash = entry_hash
+            return rec
 
     def append_observation(
         self,
@@ -268,8 +295,27 @@ class EvidenceLedger:
             raise IndexError(f"entry_id {entry_id} out of range (len={len(self._records)})")
         return self._records[entry_id]
 
+    def verify_chain_fast(self) -> Tuple[bool, str]:
+        """O(1) incremental chain check against verified tip (full check runs on load/periodic)."""
+        with self._lock:
+            n = len(self._records)
+            if n == 0:
+                return True, "OK"
+            if self._verified_len == n and self._records[-1].entry_hash == self._verified_tip_hash:
+                return True, "OK"
+            ok, msg = _verify_record_sequence([r.to_dict() for r in self._records])
+            if ok:
+                self._verified_len = n
+                self._verified_tip_hash = self._records[-1].entry_hash
+            return ok, msg
+
     def verify_chain(self) -> Tuple[bool, str]:
-        return _verify_record_sequence([r.to_dict() for r in self._records])
+        with self._lock:
+            ok, msg = _verify_record_sequence([r.to_dict() for r in self._records])
+            if ok:
+                self._verified_len = len(self._records)
+                self._verified_tip_hash = self._records[-1].entry_hash if self._records else GENESIS_HASH
+            return ok, msg
 
     @classmethod
     def verify_file(cls, path: str | Path) -> Tuple[bool, str]:

@@ -74,8 +74,8 @@ class TestPhase5ABinocularVision(unittest.TestCase):
         s1_l = out["s1_l"]
         s1_r = out["s1_r"]
         disp = out["disparity"]
-        self.assertLess(float((s1_l.norm(dim=-1) - 1.0).abs().max().item()), 1e-5)
-        self.assertLess(float((s1_r.norm(dim=-1) - 1.0).abs().max().item()), 1e-5)
+        self.assertLess(float((s1_l.norm(dim=2) - 1.0).abs().max().item()), 1e-5)
+        self.assertLess(float((s1_r.norm(dim=2) - 1.0).abs().max().item()), 1e-5)
         self.assertGreater(float(disp.mean().item()), 0.05)
 
         # Outlier ceiling on S^2 is sqrt(3) ~ 1.732
@@ -192,11 +192,17 @@ class TestPhase5ABinocularVision(unittest.TestCase):
 
         w._visible_objects_for = _forbid  # type: ignore[method-assign]
         frame = {}
+        seen_disparities = []
         for _ in range(20):
             frame = w.step()
+            seen_disparities.append(float(frame["learning"]["vision_disparity_a"]))
         self.assertTrue(frame["learning"]["pixel_only"])
         self.assertTrue(frame["brain_a"]["vision"]["enabled"])
+        self.assertGreater(max(seen_disparities), 0.0, "Pixel-only pass must produce non-zero stereo disparity")
+        self.assertEqual(len(frame["brain_a"]["vision"]["probs"]), len(VISION_CLASSES))
         self.assertIsNone(w.brain_a.vision.readout.weight.grad_fn)  # type: ignore[union-attr]
+        # Verify online readout weights stay untouched (learn_readout=False in pixel_only mode)
+        self.assertEqual(w.brain_a._vis_att, 0)
 
     def test_p5a_08_gpu_batched_stereo_renderer_and_bearing_training(self) -> None:
         dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -266,7 +272,7 @@ class TestPhase5ABinocularVision(unittest.TestCase):
 
     def test_p5a_11_s2v2_damping_equilibrium_k2x_and_full_w8a8(self) -> None:
         cortex = BinocularS2VisualCortex(k_ticks=2, seed=511)
-        self.assertEqual(sum(p.numel() for p in cortex.parameters()), 5797)
+        self.assertEqual(sum(p.numel() for p in cortex.parameters()), 5656)
         self.assertAlmostEqual(cortex.stage0.alpha, 2.2)
         self.assertAlmostEqual(cortex.stage1.alpha, 2.2)
         self.assertAlmostEqual(cortex.stage2.alpha, 2.2)
@@ -280,15 +286,16 @@ class TestPhase5ABinocularVision(unittest.TestCase):
             self.assertTrue(torch.isfinite(out2["eq_loss"]))  # type: ignore[arg-type]
             self.assertTrue(torch.isfinite(out2["fp_loss"]))  # type: ignore[arg-type]
             self.assertEqual(tuple(out2["glial_ps"].shape), (8,))  # type: ignore[union-attr]
+            self.assertEqual(tuple(out2["wk_edef_ps"].shape), (8,))  # type: ignore[union-attr]
             for h in out2["hiddens"]:  # type: ignore[union-attr]
                 rms = float(torch.sqrt((h * h).mean()).item())
                 self.assertLessEqual(float(h.abs().max().item()) / max(rms, 1e-12), math.sqrt(3.0) + 1e-4)
-                self.assertLess(float((h.norm(dim=-1) - 1.0).abs().max().item()), 1e-5)
+                self.assertLess(float((h.norm(dim=2) - 1.0).abs().max().item()), 1e-5)
 
             # K=2x test-time extrapolation (k_ticks: 2 -> 4) keeps exact S^2 norms
             out4 = cortex(el, er, k_override=4)
             for h in out4["hiddens"]:  # type: ignore[union-attr]
-                self.assertLess(float((h.norm(dim=-1) - 1.0).abs().max().item()), 1e-5)
+                self.assertLess(float((h.norm(dim=2) - 1.0).abs().max().item()), 1e-5)
 
             # Full end-to-end PTQ W8A8 INT8 stays strictly finite
             out_q = cortex(el, er, quantize=True)
@@ -304,8 +311,7 @@ class TestPhase5ABinocularVision(unittest.TestCase):
             fused_s2_wk_edef,
             s2_cuda_available,
         )
-        from holofield.spinor_math import glial_unit_ball_project
-        from holofield.vision import _cayley_s2_rotate, _parallel_transport_s2, _project_tangent_s2
+        from holofield.vision import _glial_bc3hw, _parallel_transport_s2, _project_tangent_s2, _rodrigues_s2_rotate
 
         rep = compile_and_audit_s2_sm86_kernels("sm_86")
         if not rep.get("available"):
@@ -318,14 +324,14 @@ class TestPhase5ABinocularVision(unittest.TestCase):
         dev = torch.device("cuda")
         torch.manual_seed(512)
 
-        # 1. Exact WK e_def forward + replicate-boundary backward parity + finite diff
-        s0 = torch.randn((2, 4, 5, 3, 3), device=dev, dtype=torch.float32)
-        s0 = (s0 / s0.norm(dim=-1, keepdim=True)).detach().requires_grad_(True)
+        # 1. Exact BC3HW WK e_def forward + replicate-boundary backward parity + finite diff
+        s0 = torch.randn((2, 3, 3, 4, 5), device=dev, dtype=torch.float32)
+        s0 = (s0 / s0.norm(dim=2, keepdim=True)).detach().requires_grad_(True)
         s_ref = s0.detach().clone().requires_grad_(True)
         wk_k = 0.25
 
         g_cu = fused_s2_wk_edef(s0, wk_k)
-        s_nchw = s_ref.permute(0, 3, 4, 1, 2).reshape(2, 9, 4, 5)
+        s_nchw = s_ref.view(2, 9, 4, 5)
         pad = torch.nn.functional.pad(s_nchw, (1, 1, 1, 1), mode="replicate")
         n_avg = 0.25 * (pad[:, :, :-2, 1:-1] + pad[:, :, 2:, 1:-1] + pad[:, :, 1:-1, :-2] + pad[:, :, 1:-1, 2:])
         g_ref = 1.0 + wk_k * ((s_nchw - n_avg) ** 2).view(2, 3, 3, 4, 5).sum(dim=2).mean()
@@ -335,12 +341,11 @@ class TestPhase5ABinocularVision(unittest.TestCase):
         g_ref.backward(torch.tensor(1.73, device=dev))
         self.assertLess(float((s0.grad - s_ref.grad).abs().max().item()), 1e-5)
 
-        # Central finite-difference check on corner, edge, and interior WK pixels
         with torch.no_grad():
             eps = 1e-3
             s_base = s0.detach().clone()
             max_fd = 0.0
-            for idx in ((0, 0, 0, 0, 0), (0, 0, 2, 1, 1), (1, 2, 3, 2, 2)):
+            for idx in ((0, 0, 0, 0, 0), (0, 1, 1, 0, 2), (1, 2, 2, 2, 3)):
                 sp = s_base.clone(); sp[idx] += eps
                 sm = s_base.clone(); sm[idx] -= eps
                 gp = float(fused_s2_wk_edef(sp, wk_k).item()) * 1.73
@@ -349,17 +354,17 @@ class TestPhase5ABinocularVision(unittest.TestCase):
                 max_fd = max(max_fd, abs(fd - float(s0.grad[idx].item())))
             self.assertLess(max_fd, 2e-3)
 
-        # 2. Exact BAOAB tick forward & backward parity for BOTH v_in=0 and non-zero v_in
+        # 2. Exact BC3HW BAOAB tick forward & backward parity (v=0, v!=0, AND exact w=0/h=0 Taylor check)
         dt, mu, damp = 0.1, 6.0, math.exp(-(2.0 * 2.2 + 0.5) * 0.1)
-        for v_scale in (0.0, 0.35):
-            raw_s = torch.randn((2, 3, 4, 5, 3), device=dev)
-            s_in = (raw_s / raw_s.norm(dim=-1, keepdim=True)).detach().requires_grad_(True)
-            v_raw = torch.randn((2, 3, 4, 5, 3), device=dev) * v_scale
-            v_in = (v_raw - (s_in.detach() * v_raw).sum(dim=-1, keepdim=True) * s_in.detach()).requires_grad_(True)
-            h_ext = (torch.randn((2, 3, 4, 5, 3), device=dev) * 0.5).requires_grad_(True)
-            ex = (torch.randn((2, 3, 4, 5, 3), device=dev) * 0.4).requires_grad_(True)
-            aniso = torch.randn((1, 1, 1, 5, 3), device=dev, requires_grad=True)
-            bias = (torch.randn((1, 1, 1, 5, 3), device=dev) * 0.2).requires_grad_(True)
+        for v_scale, h_scale in ((0.0, 0.0), (0.0, 0.5), (0.35, 0.5)):
+            raw_s = torch.randn((2, 5, 3, 3, 4), device=dev)
+            s_in = (raw_s / raw_s.norm(dim=2, keepdim=True)).detach().requires_grad_(True)
+            v_raw = torch.randn((2, 5, 3, 3, 4), device=dev) * v_scale
+            v_in = (v_raw - (s_in.detach() * v_raw).sum(dim=2, keepdim=True) * s_in.detach()).requires_grad_(True)
+            h_ext = (torch.randn((2, 5, 3, 3, 4), device=dev) * h_scale).requires_grad_(True)
+            ex = (torch.randn((2, 5, 3, 3, 4), device=dev) * h_scale).requires_grad_(True)
+            aniso = (torch.randn((1, 5, 3, 1, 1), device=dev) * (1.0 if h_scale > 0 else 0.0)).requires_grad_(True)
+            bias = (torch.randn((1, 5, 3, 1, 1), device=dev) * (0.2 if h_scale > 0 else 0.0)).requires_grad_(True)
             g_wk = torch.tensor([1.18], device=dev, requires_grad=True)
 
             cu_inputs = [s_in, v_in, h_ext, ex, aniso, bias, g_wk]
@@ -369,50 +374,46 @@ class TestPhase5ABinocularVision(unittest.TestCase):
 
             sr, vr, her, exr, anr, bir, gr = ref_inputs
             h_raw = her + bir + anr * sr + gr * exr
-            h_eff_r, tens_r = glial_unit_ball_project(h_raw)
-            v1 = _project_tangent_s2(sr, vr) + (0.5 * dt * mu) * torch.cross(sr, h_eff_r, dim=-1)
-            smid = _cayley_s2_rotate(sr, (0.25 * dt) * v1)
-            v1t = _parallel_transport_s2(sr, smid, v1)
-            theta = dt * 0.25 * (smid * h_eff_r).sum(dim=-1, keepdim=True)
-            v2 = damp * (torch.cos(theta) * v1t + torch.sin(theta) * torch.cross(smid, v1t, dim=-1))
-            s1r = _cayley_s2_rotate(smid, (0.25 * dt) * v2)
-            v2t = _parallel_transport_s2(smid, s1r, v2)
-            v1r = _project_tangent_s2(s1r, v2t + (0.5 * dt * mu) * torch.cross(s1r, h_eff_r, dim=-1))
+            h_eff_r, tens_r = _glial_bc3hw(h_raw)
+            v1 = _project_tangent_s2(sr, vr, dim=2) + (0.5 * dt * mu) * torch.linalg.cross(sr, h_eff_r, dim=2)
+            smid = _rodrigues_s2_rotate(sr, (0.5 * dt) * v1, dim=2)
+            v1t = _parallel_transport_s2(sr, smid, v1, dim=2)
+            theta = (0.25 * dt) * (smid * h_eff_r).sum(dim=2, keepdim=True)
+            v2 = damp * (torch.cos(theta) * v1t + torch.sin(theta) * torch.linalg.cross(smid, v1t, dim=2))
+            s1r = _rodrigues_s2_rotate(smid, (0.5 * dt) * v2, dim=2)
+            v2t = _parallel_transport_s2(smid, s1r, v2, dim=2)
+            v1r = _project_tangent_s2(s1r, v2t + (0.5 * dt * mu) * torch.linalg.cross(s1r, h_eff_r, dim=2), dim=2)
 
             self.assertLess(float((sc - s1r).abs().max().item()), 1e-5)
             self.assertLess(float((vc - v1r).abs().max().item()), 1e-5)
             self.assertLess(float((hc - h_eff_r).abs().max().item()), 1e-5)
-            self.assertLess(float((tc.mean(dim=-1) - tens_r).abs().max().item()), 1e-5)
+            self.assertLess(float((tc - tens_r).abs().max().item()), 1e-5)
 
             ws = torch.randn_like(sc)
             wv = torch.randn_like(vc)
             wh = torch.randn_like(hc)
             wt = torch.randn_like(tc)
             l_cu = (sc * ws).sum() + (vc * wv).sum() + (hc * wh).sum() + (tc * wt).sum()
-            # Exact reference loss with per-channel tens = ||h_raw||
-            h_norm_ref = torch.sqrt((h_raw * h_raw).sum(dim=-1).clamp_min(1e-12))
-            l_ref = (s1r * ws).sum() + (v1r * wv).sum() + (h_eff_r * wh).sum() + (h_norm_ref * wt).sum()
+            l_ref = (s1r * ws).sum() + (v1r * wv).sum() + (h_eff_r * wh).sum() + (tens_r * wt).sum()
             l_cu.backward()
             l_ref.backward()
             for name, a, b in zip(("s", "v", "h_ext", "ex", "aniso", "bias", "g_wk"), cu_inputs, ref_inputs):
                 self.assertLess(
                     float((a.grad - b.grad).abs().max().item()),
                     1e-4,
-                    f"Grad mismatch ({name}, v_scale={v_scale}): {float((a.grad - b.grad).abs().max().item())}",
+                    f"Grad mismatch ({name}, v={v_scale}, h={h_scale}): {float((a.grad - b.grad).abs().max().item())}",
                 )
 
-            # Central finite-difference check on fused_s2_baoab_tick
             if v_scale > 0.0:
                 with torch.no_grad():
                     eps = 1e-3
                     max_fd = 0.0
-                    for ti, idx in ((0, (0, 1, 2, 1, 0)), (1, (1, 0, 1, 2, 2)), (2, (0, 2, 0, 0, 1)), (3, (1, 2, 3, 4, 2)), (4, (0, 0, 0, 2, 1)), (5, (0, 0, 0, 3, 0)), (6, (0,))):
+                    for ti, idx in ((0, (0, 1, 0, 2, 1)), (1, (1, 2, 2, 0, 1)), (2, (0, 0, 1, 2, 0)), (3, (1, 4, 2, 2, 3)), (4, (0, 2, 1, 0, 0)), (5, (0, 3, 0, 0, 0)), (6, (0,))):
                         base = [t.detach().clone() for t in cu_inputs]
                         tp = [t.clone() for t in base]; tp[ti][idx] += eps
                         tm = [t.clone() for t in base]; tm[ti][idx] -= eps
                         op = fused_s2_baoab_tick(*tp, dt, mu, damp)
                         om = fused_s2_baoab_tick(*tm, dt, mu, damp)
-                        # Elementwise difference avoids FP32 cancellation when summing over all spins
                         diff = (
                             ((op[0] - om[0]) * ws).sum()
                             + ((op[1] - om[1]) * wv).sum()
@@ -431,7 +432,7 @@ class TestPhase5ABinocularVision(unittest.TestCase):
         el, er, gt_p, _, _, _ = generate_gpu_binocular_batch(8, dev, gen)
         oc = m_cu(el, er)
         op = m_py(el, er)
-        for k in ("logits", "bearing_xy", "door_color_logit"):
+        for k in ("logits", "bearing_xy", "door_color_logit", "door_locked_logit", "switch_locked_logit"):
             self.assertLess(float((oc[k] - op[k]).abs().max().item()), 1e-4)  # type: ignore[operator]
         lc = torch.nn.functional.binary_cross_entropy_with_logits(oc["logits"], gt_p) + 0.35 * oc["eq_loss"] + 0.25 * oc["fp_loss"]  # type: ignore[arg-type,operator]
         lp = torch.nn.functional.binary_cross_entropy_with_logits(op["logits"], gt_p) + 0.35 * op["eq_loss"] + 0.25 * op["fp_loss"]  # type: ignore[arg-type,operator]

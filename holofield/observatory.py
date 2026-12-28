@@ -26,12 +26,14 @@ import argparse
 import ipaddress
 import json
 import os
+import secrets
 import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Dict, List
+from urllib.parse import parse_qs, urlparse
 
 from holofield.marmoset_world import DualMarmosetWorld
 
@@ -81,13 +83,13 @@ class TelemetryBus:
             self._ring.append(frame)
             if len(self._ring) > self.max_history:
                 self._ring = self._ring[-self.max_history :]
-        if self.jsonl_path is not None:
-            line = (json.dumps(frame) + "\n").encode("utf-8")
-            fd = os.open(str(self.jsonl_path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-            try:
-                os.write(fd, line)
-            finally:
-                os.close(fd)
+            if self.jsonl_path is not None:
+                line = (json.dumps(frame) + "\n").encode("utf-8")
+                fd = os.open(str(self.jsonl_path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+                try:
+                    os.write(fd, line)
+                finally:
+                    os.close(fd)
 
     def latest(self) -> Dict[str, object]:
         with self._lock:
@@ -500,7 +502,7 @@ async function sendChat() {
   try {
     const r = await fetch('/api/chat', {
       method:'POST',
-      headers:{'Content-Type':'application/json'},
+      headers:{'Content-Type':'application/json','X-Holofield-CSRF':'__HOLOFIELD_CSRF__'},
       body:JSON.stringify({text, target})
     });
     const res = await r.json();
@@ -531,7 +533,7 @@ function toggleAutoScroll() {
 }
 async function act(kind, val) {
   const qs = val ? '&val=' + encodeURIComponent(val) : '';
-  await fetch('/api/control?cmd=' + kind + qs, {method:'POST'});
+  await fetch('/api/control?cmd=' + kind + qs, {method:'POST', headers:{'X-Holofield-CSRF':'__HOLOFIELD_CSRF__'}});
   if (kind === 'toggle') {
     paused = !paused;
     document.getElementById('btnToggle').textContent = paused ? 'Resume' : 'Pause';
@@ -873,17 +875,32 @@ function drawRoom(frame) {
 }
 function drawBus(frame) {
   const {ctx, W, H} = prepCanvas('bus', 360, 54, true);
-  const t = frame.step * 0.45, R = frame.brain_a.order_r || 0.6;
-  const amp = Math.max(6, H * 0.20 + H * 0.14 * R);
+  const R = frame.brain_a.order_r || 0.0;
+  const samples = Array.isArray(frame.brain_a.wave_samples) ? frame.brain_a.wave_samples : null;
+  ctx.strokeStyle = 'rgba(148,163,184,0.22)';
+  ctx.lineWidth = 1.0; ctx.beginPath();
+  ctx.moveTo(0, H * 0.58); ctx.lineTo(W, H * 0.58); ctx.stroke();
   ctx.strokeStyle = frame.brain_a.phase === 'ENCODE' ? '#38bdf8' : '#a78bfa';
-  ctx.lineWidth = 2.0; ctx.beginPath();
-  for (let x = 0; x < W; x++) {
-    const y = H * 0.58 + Math.sin(x * 0.045 + t) * amp * Math.sin(x * 0.012);
-    if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  ctx.lineWidth = 1.8; ctx.beginPath();
+  if (samples && samples.length > 1) {
+    let maxAbs = 1e-4;
+    for (let i = 0; i < samples.length; i++) {
+      const a = Math.abs(samples[i] || 0);
+      if (a > maxAbs) maxAbs = a;
+    }
+    const scale = (H * 0.34) / maxAbs;
+    for (let i = 0; i < samples.length; i++) {
+      const x = (i / (samples.length - 1)) * W;
+      const y = H * 0.58 - (samples[i] || 0) * scale;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+  } else {
+    ctx.moveTo(0, H * 0.58); ctx.lineTo(W, H * 0.58);
   }
   ctx.stroke();
+  const wE = Number(frame.brain_a.wave_energy || 0);
   ctx.fillStyle = '#94a3b8'; ctx.font = 'bold 10px monospace';
-  ctx.fillText(`WaveBus M=1024 | ${frame.brain_a.phase} | R_sync=${R.toFixed(2)}`, 8, 13);
+  ctx.fillText(`WaveBus M=1024 | ${frame.brain_a.phase} | R=${R.toFixed(2)} | E=${wE.toFixed(2)}`, 8, 13);
 }
 function drawEye(id, b64, size) {
   const c = document.getElementById(id);
@@ -1052,15 +1069,20 @@ def create_web_server(
         pixel_only=pixel_only,
     )
     bus = TelemetryBus(jsonl_path=jsonl_path)
+    world_lock = threading.RLock()
+    csrf_token = secrets.token_hex(16)
+    html_bytes = _WEB_HTML.replace("__HOLOFIELD_CSRF__", csrf_token).encode("utf-8")
     state_flag = {"paused": False, "interval": float(step_interval)}
-    bus.publish(world.step())
+    with world_lock:
+        bus.publish(world.step())
 
     stop_event = threading.Event()
 
     def _loop() -> None:
         while not stop_event.is_set():
             if auto_step and not state_flag["paused"]:
-                bus.publish(world.step())
+                with world_lock:
+                    bus.publish(world.step())
             time.sleep(max(0.15, float(state_flag["interval"])))
 
     worker = threading.Thread(target=_loop, daemon=True)
@@ -1082,6 +1104,31 @@ def create_web_server(
                 return False
             return True
 
+        def _check_csrf(self) -> bool:
+            sec_fetch = str(self.headers.get("Sec-Fetch-Site", "")).strip().lower()
+            if sec_fetch == "cross-site":
+                self.send_response(403)
+                self.end_headers()
+                return False
+            origin = str(self.headers.get("Origin", "")).strip()
+            host_hdr = str(self.headers.get("Host", "")).strip().lower()
+            token = str(self.headers.get("X-Holofield-CSRF", "")).strip()
+            if origin:
+                orig_netloc = urlparse(origin).netloc.lower()
+                if orig_netloc and host_hdr and orig_netloc != host_hdr:
+                    self.send_response(403)
+                    self.end_headers()
+                    return False
+                if not secrets.compare_digest(token, csrf_token):
+                    self.send_response(403)
+                    self.end_headers()
+                    return False
+            elif token and not secrets.compare_digest(token, csrf_token):
+                self.send_response(403)
+                self.end_headers()
+                return False
+            return True
+
         def do_GET(self) -> None:  # noqa: N802
             if not self._check_private():
                 return
@@ -1094,7 +1141,7 @@ def create_web_server(
                 self.end_headers()
                 self.wfile.write(data)
                 return
-            data = _WEB_HTML.encode("utf-8")
+            data = html_bytes
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -1103,9 +1150,11 @@ def create_web_server(
             self.wfile.write(data)
 
         def do_POST(self) -> None:  # noqa: N802
-            if not self._check_private():
+            if not self._check_private() or not self._check_csrf():
                 return
-            if self.path.startswith("/api/chat"):
+            parsed_url = urlparse(self.path)
+            qs = parse_qs(parsed_url.query)
+            if parsed_url.path == "/api/chat":
                 length = int(self.headers.get("Content-Length", "0") or "0")
                 if length <= 0 or length > 2048:
                     err = json.dumps({"ok": False, "reason": "INVALID_BODY_SIZE"}).encode("utf-8")
@@ -1127,22 +1176,23 @@ def create_web_server(
                     self.end_headers()
                     self.wfile.write(err)
                     return
-                res = world.human_say(text, target=target)  # type: ignore[arg-type]
-                if res.get("ok"):
-                    latest = dict(bus.latest() or {})
-                    if latest:
-                        latest["dialogue"] = list(world.dialogue_log[-24:])
-                        latest["milestones"] = list(world.milestones[-6:])
-                        if isinstance(latest.get("learning"), dict):
-                            lrn = dict(latest["learning"])
-                            lrn["ledger_a"] = len(world.brain_a.evidence_ledger)
-                            lrn["ledger_b"] = len(world.brain_b.evidence_ledger)
-                            lrn["ledger_ok"] = (
-                                world.brain_a.evidence_ledger.verify_chain()[0]
-                                and world.brain_b.evidence_ledger.verify_chain()[0]
-                            )
-                            latest["learning"] = lrn
-                        bus.publish(latest)
+                with world_lock:
+                    res = world.human_say(text, target=target)  # type: ignore[arg-type]
+                    if res.get("ok"):
+                        latest = dict(bus.latest() or {})
+                        if latest:
+                            latest["dialogue"] = list(world.dialogue_log[-24:])
+                            latest["milestones"] = list(world.milestones[-6:])
+                            if isinstance(latest.get("learning"), dict):
+                                lrn = dict(latest["learning"])
+                                lrn["ledger_a"] = len(world.brain_a.evidence_ledger)
+                                lrn["ledger_b"] = len(world.brain_b.evidence_ledger)
+                                lrn["ledger_ok"] = (
+                                    world.brain_a.evidence_ledger.verify_chain_fast()[0]
+                                    and world.brain_b.evidence_ledger.verify_chain_fast()[0]
+                                )
+                                latest["learning"] = lrn
+                            bus.publish(latest)
                 body = json.dumps(res).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -1150,56 +1200,59 @@ def create_web_server(
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            if "cmd=toggle" in self.path:
-                state_flag["paused"] = not state_flag["paused"]
-            elif "cmd=step" in self.path:
-                bus.publish(world.step())
-            elif "cmd=fast50" in self.path:
-                bus.publish(world.fast_train(50))
-            elif "cmd=reset" in self.path:
-                bus.publish(world.reset_to_d0())
-            elif "cmd=teach" in self.path:
-                world.teach_d6()
-                bus.publish(world.step())
-            elif "cmd=flip_rule" in self.path:
-                world.flip_lever_rule()
-                bus.publish(world.step())
-            elif "cmd=pragmatic" in self.path:
-                world.pragmatic_only = not world.pragmatic_only
-                bus.publish(world.step())
-            elif "cmd=layout" in self.path:
-                nxt = "2room" if world.layout == "4room" else "4room"
-                world.switch_layout(nxt)  # type: ignore[arg-type]
-                bus.publish(world.step())
-            elif "cmd=advisor" in self.path:
-                world.llm_bridge.set_enabled(not world.llm_bridge.cfg.enabled)
-                bus.publish(world.step())
-            elif "cmd=pixel_only" in self.path:
-                world.pixel_only = not world.pixel_only
-                bus.publish(world.step())
-            elif "cmd=save" in self.path:
-                world.save_checkpoint()
-                body = json.dumps(
-                    {
-                        "ok": True,
-                        "checkpoints": world.checkpoint_count,
-                        "paused": state_flag["paused"],
-                        "interval": state_flag["interval"],
-                    }
-                ).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            elif "cmd=speed" in self.path:
-                if "val=fast" in self.path:
-                    state_flag["interval"] = 0.25
-                elif "val=slow" in self.path:
-                    state_flag["interval"] = 1.60
-                else:
-                    state_flag["interval"] = float(step_interval)
+            cmd = (qs.get("cmd") or [""])[0]
+            val = (qs.get("val") or [""])[0]
+            with world_lock:
+                if cmd == "toggle":
+                    state_flag["paused"] = not state_flag["paused"]
+                elif cmd == "step":
+                    bus.publish(world.step())
+                elif cmd == "fast50":
+                    bus.publish(world.fast_train(50))
+                elif cmd == "reset":
+                    bus.publish(world.reset_to_d0())
+                elif cmd == "teach":
+                    world.teach_d6()
+                    bus.publish(world.step())
+                elif cmd == "flip_rule":
+                    world.flip_lever_rule()
+                    bus.publish(world.step())
+                elif cmd == "pragmatic":
+                    world.pragmatic_only = not world.pragmatic_only
+                    bus.publish(world.step())
+                elif cmd == "layout":
+                    nxt = "2room" if world.layout == "4room" else "4room"
+                    world.switch_layout(nxt)  # type: ignore[arg-type]
+                    bus.publish(world.step())
+                elif cmd == "advisor":
+                    world.llm_bridge.set_enabled(not world.llm_bridge.cfg.enabled)
+                    bus.publish(world.step())
+                elif cmd == "pixel_only":
+                    world.pixel_only = not world.pixel_only
+                    bus.publish(world.step())
+                elif cmd == "save":
+                    world.save_checkpoint()
+                    body = json.dumps(
+                        {
+                            "ok": True,
+                            "checkpoints": world.checkpoint_count,
+                            "paused": state_flag["paused"],
+                            "interval": state_flag["interval"],
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                elif cmd == "speed":
+                    if val == "fast":
+                        state_flag["interval"] = 0.25
+                    elif val == "slow":
+                        state_flag["interval"] = 1.60
+                    else:
+                        state_flag["interval"] = float(step_interval)
             body = json.dumps(
                 {"ok": True, "paused": state_flag["paused"], "interval": state_flag["interval"]}
             ).encode("utf-8")
@@ -1216,6 +1269,8 @@ def create_web_server(
     server.stop_event = stop_event  # type: ignore[attr-defined]
     server.world = world  # type: ignore[attr-defined]
     server.bus = bus  # type: ignore[attr-defined]
+    server.world_lock = world_lock  # type: ignore[attr-defined]
+    server.csrf_token = csrf_token  # type: ignore[attr-defined]
     return server
 
 
@@ -1274,6 +1329,8 @@ def render_snapshot_png(
         "parietal_numeric_compute": "Parietal S7",
         "granular_pfc_planner": "PFC (h3)",
         "social_other_tracker": "Social",
+        "visual_v1_left": "L-V1 (S2)",
+        "visual_v1_right": "R-V1 (S2)",
     }
 
     def _plot_brain(ax, b: Dict[str, object], accent: str) -> None:

@@ -265,6 +265,7 @@ class Holosphere(nn.Module):
         )
         # Dormant slots have strictly zero outgoing/readout weight (Dual GradMax invariant)
         j_mat = raw_j.to(dtype=dt)
+        j_mat[src_idx >= self.cfg.n_active_init] = 0.0
         self.j_sparse = nn.Parameter(j_mat)
 
         # Dual GradMax projection weights (W_out strictly 0 for dormant slots -> 0.0 Step-0 diff)
@@ -380,6 +381,7 @@ class Holosphere(nn.Module):
         velocity: Tensor | None = None,
         wk_kappa_override: float | None = None,
         use_glial_override: bool | None = None,
+        compute_energy: bool = True,
     ) -> Tuple[Tensor, Tensor]:
         """Execute one geometric update step (Cayley or critically damped BAOAB). Returns (next_state, energy)."""
         dt = self.cfg.dt
@@ -403,7 +405,11 @@ class Holosphere(nn.Module):
         use_glial = self.cfg.use_glial_projection if use_glial_override is None else bool(use_glial_override)
         h_tot = h_eff_proj if use_glial else h_raw
 
-        energy = GenericLyapunovHalter.energy(state, eff_anc, h_rec, lam)
+        energy = (
+            GenericLyapunovHalter.energy(state, eff_anc, h_rec, lam)
+            if compute_energy
+            else torch.zeros(state.shape[:-2], dtype=state.dtype, device=state.device)
+        )
 
         if self.cfg.integrator == "baoab" and self.cfg.manifold in ("s2", "su2"):
             v_in = (
@@ -582,11 +588,17 @@ class Holosphere(nn.Module):
                 )
                 if v is not None and self._last_step_velocity is not None:
                     v = self._last_step_velocity
+                if self.cfg.manifold in ("su2", "s2") and (k + 1) % 64 == 0:
+                    # Zero-SFU Newton-Raphson renormalization curbs float32 unit-sphere drift
+                    s = s * (1.5 - 0.5 * (s * s).sum(dim=-1, keepdim=True))
                 energies.append(float(e.mean().item()))
                 executed = k + 1
                 if halter is not None and prev_e is not None and halter.should_halt(k, prev_e, e):
                     break
                 prev_e = e
+            if self.cfg.manifold in ("su2", "s2"):
+                # Always anchor unit norm at block exit (zero-SFU Newton-Raphson, curbs short-loop drift)
+                s = s * (1.5 - 0.5 * (s * s).sum(dim=-1, keepdim=True))
         return s, energies, executed
 
     def step_sequence_o1(

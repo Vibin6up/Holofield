@@ -11,15 +11,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""RTX 3090 GPU trainer for BinocularS2VisualCortex (zero LayerNorm, zero buried MLPs).
+"""RTX 3090 GPU trainer for BinocularS2VisualCortex S^2-V2.1 (BC3HW, 0 LayerNorm, 0 buried MLPs).
 
 Trains Left & Right V1 S^2 Kadanoff block-spin sheets end-to-end on randomized
-occluded 24x24 stereo RGB 4-room scenes:
+true-occluded 24x24 stereo RGB 4-room scenes:
   - Presence detection (8 classes, BCEWithLogitsLoss)
-  - Retinotopic (dx, dy) bearing regression (masked Smooth-L1)
-  - Door red/blue color classification (masked BCEWithLogitsLoss)
-Followed by held-out unseen OOD eval, lossless W8A8 INT8 quantization audit,
-and a closed-loop --pixel-only DualMarmosetWorld smoke check.
+  - Retinotopic (dx, dy) bearing regression (masked Smooth-L1 via 1x1 vMF spatial softmax)
+  - Door red/blue color classification (static masked BCEWithLogitsLoss)
+  - Door & switch lock-state classification (static masked BCEWithLogitsLoss)
+Uses strictly disjoint val_seed (model selection) and test_seed (final reported eval),
+plus a real DualMarmosetWorld render_binocular_eye_views sim-to-live verification gate.
 """
 
 from __future__ import annotations
@@ -32,10 +33,11 @@ import resource
 import subprocess
 import time
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
+from torch import Tensor
 
 from holofield.marmoset_world import DualMarmosetWorld
 from holofield.vision import (
@@ -43,6 +45,7 @@ from holofield.vision import (
     BinocularS2VisualCortex,
     generate_gpu_binocular_batch,
     quantize_visual_cortex_w8a8,
+    render_binocular_eye_views,
 )
 
 
@@ -66,6 +69,23 @@ def _gpu_temp_c() -> str:
         return "?"
 
 
+def apply_light_aug(el: Tensor, er: Tensor, gen: torch.Generator) -> Tuple[Tensor, Tensor]:
+    """Photometric light augmentation on inputs only: random gain [0.75, 1.30] + mild noise."""
+    B = el.shape[0]
+    dev = el.device
+    gain = 0.75 + 0.55 * torch.rand((B, 1, 1, 1), generator=gen, device=dev)
+    el_a = el * gain
+    er_a = er * gain
+    use_n = (torch.rand((B, 1, 1, 1), generator=gen, device=dev) < 0.50).float()
+    if el.device.type == "cuda":
+        el_a = el_a + use_n * 0.05 * torch.randn(el.shape, generator=gen, device=dev)
+        er_a = er_a + use_n * 0.05 * torch.randn(er.shape, generator=gen, device=dev)
+    else:
+        el_a = el_a + use_n * 0.05 * torch.randn(el.shape, generator=gen)
+        er_a = er_a + use_n * 0.05 * torch.randn(er.shape, generator=gen)
+    return el_a.clamp(0.0, 1.0), er_a.clamp(0.0, 1.0)
+
+
 def _eval_batch(
     cortex: BinocularS2VisualCortex,
     dev: torch.device,
@@ -76,12 +96,15 @@ def _eval_batch(
     cortex.eval()
     gen = torch.Generator(device=dev).manual_seed(seed)
     with torch.no_grad():
-        el, er, gt_p, gt_off, gt_db, gt_dm = generate_gpu_binocular_batch(B, dev, gen)
+        el, er, gt_p, gt_off, gt_db, gt_dm, gt_dl, gt_sl = generate_gpu_binocular_batch(
+            B, dev, gen, return_lock_states=True
+        )
         out = cortex(el, er)
         logits = out["logits"]  # type: ignore[assignment]
         bxy = out["bearing_xy"]  # type: ignore[assignment]
         dc_logit = out["door_color_logit"]  # type: ignore[assignment]
-        s1_l = out["s1_l"]  # type: ignore[assignment]
+        dl_logit = out["door_locked_logit"]  # type: ignore[assignment]
+        sl_logit = out["switch_locked_logit"]  # type: ignore[assignment]
 
         preds = (torch.sigmoid(logits) >= 0.5).float()
         det_acc = float((preds == gt_p).float().mean().item()) * 100.0
@@ -95,12 +118,25 @@ def _eval_batch(
         mae_tiles = mae_norm * 4.8
 
         dm = gt_dm > 0.5
+        dm_l = dm & (gt_dl > 0.5)
         dc_acc = (
-            float(((torch.sigmoid(dc_logit[dm]) >= 0.5).float() == gt_db[dm]).float().mean().item()) * 100.0
+            float(((torch.sigmoid(dc_logit[dm_l]) >= 0.5).float() == gt_db[dm_l]).float().mean().item()) * 100.0
+            if bool(dm_l.any().item())
+            else 0.0
+        )
+        dl_acc = (
+            float(((torch.sigmoid(dl_logit[dm]) >= 0.5).float() == gt_dl[dm]).float().mean().item()) * 100.0
             if bool(dm.any().item())
             else 0.0
         )
-        norm_err = max(float((h.norm(dim=-1) - 1.0).abs().max().item()) for h in out["hiddens"])  # type: ignore[union-attr]
+        sm = gt_p[:, 5] > 0.5
+        sl_acc = (
+            float(((torch.sigmoid(sl_logit[sm]) >= 0.5).float() == gt_sl[sm]).float().mean().item()) * 100.0
+            if bool(sm.any().item())
+            else 0.0
+        )
+        # BC3HW: unit-sphere norm is strictly along dim=2
+        norm_err = max(float((h.norm(dim=2) - 1.0).abs().max().item()) for h in out["hiddens"])  # type: ignore[union-attr]
         outlier = max(
             float(h.abs().max().item()) / max(float(torch.sqrt((h * h).mean()).item()), 1e-12)
             for h in out["hiddens"]  # type: ignore[union-attr]
@@ -114,6 +150,8 @@ def _eval_batch(
         "f1": f1,
         "mae_tiles": mae_tiles,
         "door_color_acc": dc_acc,
+        "door_lock_acc": dl_acc,
+        "sw_lock_acc": sl_acc,
         "s2_norm_err": norm_err,
         "outlier_ratio": outlier,
         "disparity": disp,
@@ -125,13 +163,166 @@ def _eval_batch(
     }
 
 
+def collect_real_4room_frames(n_frames: int = 256, seed: int = 202699) -> Dict[str, Tensor]:
+    """Collect real stereo frames from DualMarmosetWorld(layout='4room') via render_binocular_eye_views.
+
+    Balances Partner-A (teal) & Partner-B (orchid) observations, locked & unlocked doors/switches,
+    and red & blue required door colors.
+    """
+    half = max(1, n_frames // 2)
+    w = DualMarmosetWorld(seed=seed, stage="D5", layout="4room", brain_layer=3)
+    rng_py = w.rng.py("real_eval")
+    door_objs = [o for o in w.objects if o.kind == "door"]
+    gate_objs = [o for o in w.objects if o.kind == "gate"]
+    sw_objs = [o for o in w.objects if o.kind == "switch"]
+
+    els: List[Tensor] = []
+    ers: List[Tensor] = []
+    gt_ps: List[Tensor] = []
+    gt_offs: List[Tensor] = []
+    gt_dbs: List[float] = []
+    gt_dms: List[float] = []
+    gt_dls: List[float] = []
+    gt_sls: List[float] = []
+    partner_is_a_list: List[float] = []
+
+    for i in range(n_frames):
+        # Synchronize ALL doors (west_door & east_door), gates, and switches
+        d_locked = (i % 4 != 0)
+        d_color = "blue" if ((i // 2) % 2 == 0) else "red"
+        for d_obj in door_objs:
+            d_obj.locked = d_locked
+            d_obj.color = d_color
+        w.gates_locked = (i % 3 != 0)
+        for g_obj in gate_objs:
+            g_obj.locked = w.gates_locked
+        for s_obj in sw_objs:
+            s_obj.locked = w.gates_locked
+        # Place agents across the 4-room map, ensuring frequent partner co-visibility
+        if i % 3 == 0:
+            base_x = rng_py.uniform(1.5, 14.5)
+            base_y = rng_py.uniform(1.5, 10.5)
+            w.brain_a.position = [base_x, base_y]
+            w.brain_b.position = [
+                max(0.8, min(15.2, base_x + rng_py.uniform(-2.8, 2.8))),
+                max(0.8, min(11.2, base_y + rng_py.uniform(-2.4, 2.4))),
+            ]
+        elif i % 3 == 1:
+            # Near door/switch corridor
+            w.brain_a.position = [rng_py.uniform(2.5, 7.2), rng_py.uniform(2.0, 6.8)]
+            w.brain_b.position = [rng_py.uniform(2.5, 7.2), rng_py.uniform(2.0, 6.8)]
+        else:
+            w.brain_a.position = [rng_py.uniform(1.0, 15.0), rng_py.uniform(1.0, 11.0)]
+            w.brain_b.position = [rng_py.uniform(1.0, 15.0), rng_py.uniform(1.0, 11.0)]
+
+        see_partner_a = i >= half
+        if see_partner_a:
+            el, er, gt, off = render_binocular_eye_views(
+                w.brain_b.position, w, partner_pos=w.brain_a.position, partner_is_a=True, return_offsets=True
+            )
+        else:
+            el, er, gt, off = render_binocular_eye_views(
+                w.brain_a.position, w, partner_pos=w.brain_b.position, partner_is_a=False, return_offsets=True
+            )
+        els.append(el)
+        ers.append(er)
+        gt_ps.append(torch.tensor([float(gt.get(c, 0.0)) for c in VISION_CLASSES], dtype=torch.float32))
+        gt_offs.append(torch.tensor([list(off.get(c, (0.0, 0.0))) for c in VISION_CLASSES], dtype=torch.float32))
+        gt_dbs.append(1.0 if d_color == "blue" else 0.0)
+        gt_dms.append(1.0 if gt.get("door", 0.0) > 0.5 else 0.0)
+        gt_dls.append(1.0 if d_locked else 0.0)
+        gt_sls.append(1.0 if w.gates_locked else 0.0)
+        partner_is_a_list.append(1.0 if see_partner_a else 0.0)
+
+    return {
+        "el": torch.stack(els, dim=0),
+        "er": torch.stack(ers, dim=0),
+        "gt_p": torch.stack(gt_ps, dim=0),
+        "gt_off": torch.stack(gt_offs, dim=0),
+        "gt_db": torch.tensor(gt_dbs, dtype=torch.float32),
+        "gt_dm": torch.tensor(gt_dms, dtype=torch.float32),
+        "gt_dl": torch.tensor(gt_dls, dtype=torch.float32),
+        "gt_sl": torch.tensor(gt_sls, dtype=torch.float32),
+        "partner_is_a": torch.tensor(partner_is_a_list, dtype=torch.float32),
+    }
+
+
+def eval_real_world_4room(model, dev: torch.device, frames: Dict[str, Tensor]) -> Dict[str, float]:
+    """Evaluate any binocular vision model on real render_binocular_eye_views 4-room frames."""
+    model.eval()
+    with torch.no_grad():
+        el = frames["el"].to(dev)
+        er = frames["er"].to(dev)
+        gt_p = frames["gt_p"].to(dev)
+        gt_off = frames["gt_off"].to(dev)
+        gt_db = frames["gt_db"].to(dev)
+        gt_dm = frames["gt_dm"].to(dev)
+        gt_dl = frames["gt_dl"].to(dev)
+        gt_sl = frames["gt_sl"].to(dev)
+        pa_flag = frames["partner_is_a"].to(dev) > 0.5
+
+        out = model(el, er)
+        logits = out["logits"]  # type: ignore[assignment]
+        bxy = out["bearing_xy"]  # type: ignore[assignment]
+        preds = (torch.sigmoid(logits) >= 0.5).float()
+        det_acc = float((preds == gt_p).float().mean().item()) * 100.0
+        tp = float(((preds == 1) & (gt_p == 1)).sum().item())
+        fp = float(((preds == 1) & (gt_p == 0)).sum().item())
+        fn = float(((preds == 0) & (gt_p == 1)).sum().item())
+        f1 = (2.0 * tp) / max(1.0, 2.0 * tp + fp + fn) * 100.0
+
+        # Partner-A (teal) & Partner-B (orchid) recall
+        p_idx = VISION_CLASSES.index("partner")
+        pa_pos = pa_flag & (gt_p[:, p_idx] > 0.5)
+        pb_pos = (~pa_flag) & (gt_p[:, p_idx] > 0.5)
+        pa_rec = float((preds[pa_pos, p_idx] > 0.5).float().mean().item()) * 100.0 if bool(pa_pos.any().item()) else 0.0
+        pb_rec = float((preds[pb_pos, p_idx] > 0.5).float().mean().item()) * 100.0 if bool(pb_pos.any().item()) else 0.0
+
+        mask_o = gt_p.unsqueeze(-1)
+        mae_tiles = float(((bxy - gt_off).abs() * mask_o).sum().item() / mask_o.sum().clamp_min(1.0).item()) * 4.8
+
+        dm = gt_dm > 0.5
+        dm_l = dm & (gt_dl > 0.5)
+        dc_logit = out["door_color_logit"]  # type: ignore[assignment]
+        dc_acc = (
+            float(((torch.sigmoid(dc_logit[dm_l]) >= 0.5).float() == gt_db[dm_l]).float().mean().item()) * 100.0
+            if bool(dm_l.any().item())
+            else 0.0
+        )
+        dl_acc = 0.0
+        if "door_locked_logit" in out and bool(dm.any().item()):
+            dl_logit = out["door_locked_logit"]  # type: ignore[assignment]
+            dl_acc = float(((torch.sigmoid(dl_logit[dm]) >= 0.5).float() == gt_dl[dm]).float().mean().item()) * 100.0
+        sm = gt_p[:, 5] > 0.5
+        sl_acc = 0.0
+        if "switch_locked_logit" in out and bool(sm.any().item()):
+            sl_logit = out["switch_locked_logit"]  # type: ignore[assignment]
+            sl_acc = float(((torch.sigmoid(sl_logit[sm]) >= 0.5).float() == gt_sl[sm]).float().mean().item()) * 100.0
+
+    return {
+        "det_acc": det_acc,
+        "f1": f1,
+        "partner_a_recall": pa_rec,
+        "partner_b_recall": pb_rec,
+        "door_color_acc": dc_acc,
+        "door_lock_acc": dl_acc,
+        "sw_lock_acc": sl_acc,
+        "mae_tiles": mae_tiles,
+        "n_pa": float(int(pa_pos.sum().item())),
+        "n_pb": float(int(pb_pos.sum().item())),
+        "n_door": float(int(dm.sum().item())),
+        "n_sw": float(int(sm.sum().item())),
+    }
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train BinocularS2VisualCortex on RTX 3090")
-    parser.add_argument("--seconds", type=float, default=60.0)
+    parser = argparse.ArgumentParser(description="Train BinocularS2VisualCortex S^2-V2.1 on RTX 3090")
+    parser.add_argument("--seconds", type=float, default=120.0)
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--lr", type=float, default=4.0e-3)
     parser.add_argument("--seed", type=int, default=202651)
-    parser.add_argument("--eval-every", type=float, default=30.0)
+    parser.add_argument("--eval-every", type=float, default=20.0)
+    parser.add_argument("--aug", action="store_true", help="Enable light photometric augmentation (gain + noise)")
     parser.add_argument("--save-weights", type=str, default="")
     parser.add_argument("--log-jsonl", type=str, default="")
     parser.add_argument("--quick", action="store_true")
@@ -141,14 +332,17 @@ def main() -> None:
     B = 64 if args.quick else int(args.batch_size)
     eval_every = 1.5 if args.quick else float(args.eval_every)
     eval_B = 128 if args.quick else 512
-    eval_seed = int(args.seed) + 99991
+    # Strictly disjoint seeds: val_seed for checkpoint selection, test_seed touched ONCE at the end
+    val_seed = int(args.seed) + 55551
+    test_seed = int(args.seed) + 99991
     min_lr = 0.05 * float(args.lr)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     torch.manual_seed(args.seed)
-    cortex = BinocularS2VisualCortex(c0=4, c1=5, k_ticks=2, seed=args.seed).to(dev)
+    cortex = BinocularS2VisualCortex(c0=4, c1=5, k_ticks=2, alpha=2.2, seed=args.seed).to(dev)
     opt = torch.optim.AdamW(cortex.parameters(), lr=args.lr, weight_decay=1e-4)
     gen = torch.Generator(device=dev).manual_seed(args.seed + 11)
+    aug_gen = torch.Generator(device=dev).manual_seed(args.seed + 31)
 
     jsonl_fh = None
     if args.log_jsonl:
@@ -156,18 +350,18 @@ def main() -> None:
         lp.parent.mkdir(parents=True, exist_ok=True)
         jsonl_fh = open(lp, "w", encoding="utf-8")
 
-    print(f"=== Phase 5A-2 GPU Binocular S^2-V2 Visual Cortex Trainer ===")
+    print("=== Phase 5A-3 GPU Binocular S^2-V2.1 (BC3HW) Visual Cortex Trainer ===")
     print(
-        f"Device: {dev} | Duration: {run_s:.1f}s | Batch: {B} stereo eye-pairs | "
-        f"LR: {args.lr:.2e}->{min_lr:.2e} (cosine) | Eval: every {eval_every:.1f}s ({eval_B} fixed OOD) | "
+        f"Device: {dev} | Duration: {run_s:.1f}s | Batch: {B} | Aug: {args.aug} | "
+        f"LR: {args.lr:.2e}->{min_lr:.2e} | val_seed={val_seed} test_seed={test_seed} | "
         f"Params: {sum(p.numel() for p in cortex.parameters()):,}"
     )
-    print("-" * 124)
+    print("-" * 134)
     print(
         f"{'t(s)':>6} {'Step':>6} {'PairsSeen':>11} {'Pairs/s':>9} {'LR':>8} {'Loss':>7} "
-        f"{'OODDet':>7} {'OOD_F1':>7} {'OOD_DC':>7} {'MAE(t)':>7} {'VRAM':>6} {'GPU':>5} {'Best':>4}"
+        f"{'ValDet':>7} {'ValF1':>7} {'ValDC':>7} {'ValDL':>7} {'MAE(t)':>7} {'VRAM':>6} {'GPU':>5} {'Best':>4}"
     )
-    print("-" * 124)
+    print("-" * 134)
 
     if dev.type == "cuda":
         torch.cuda.reset_peak_memory_stats(dev)
@@ -192,20 +386,32 @@ def main() -> None:
                 pg["lr"] = lr_now
 
             cortex.train()
-            el, er, gt_p, gt_off, gt_db, gt_dm = generate_gpu_binocular_batch(B, dev, gen)
+            el, er, gt_p, gt_off, gt_db, gt_dm, gt_dl, gt_sl = generate_gpu_binocular_batch(
+                B, dev, gen, return_lock_states=True
+            )
+            if args.aug:
+                el, er = apply_light_aug(el, er, aug_gen)
+
             out = cortex(el, er)
             logits = out["logits"]  # type: ignore[assignment]
             bxy = out["bearing_xy"]  # type: ignore[assignment]
             dc_logit = out["door_color_logit"]  # type: ignore[assignment]
+            dl_logit = out["door_locked_logit"]  # type: ignore[assignment]
+            sl_logit = out["switch_locked_logit"]  # type: ignore[assignment]
 
+            # Static masked BCE losses (zero mid-loop host sync!)
             loss_det = F.binary_cross_entropy_with_logits(logits, gt_p)
             mask_o = gt_p.unsqueeze(-1)
             loss_bear = (F.smooth_l1_loss(bxy, gt_off, reduction="none") * mask_o).sum() / mask_o.sum().clamp_min(1.0)
-            dm = gt_dm > 0.5
-            loss_dc = F.binary_cross_entropy_with_logits(dc_logit[dm], gt_db[dm]) if bool(dm.any().item()) else logits.sum() * 0.0
+            dm_sum = gt_dm.sum().clamp_min(1.0)
+            dm_locked = gt_dm * gt_dl
+            loss_dc = (F.binary_cross_entropy_with_logits(dc_logit, gt_db, reduction="none") * dm_locked).sum() / dm_locked.sum().clamp_min(1.0)
+            loss_dl = (F.binary_cross_entropy_with_logits(dl_logit, gt_dl, reduction="none") * gt_dm).sum() / dm_sum
+            sm = gt_p[:, 5]
+            loss_sl = (F.binary_cross_entropy_with_logits(sl_logit, gt_sl, reduction="none") * sm).sum() / sm.sum().clamp_min(1.0)
             eq_loss = out["eq_loss"]  # type: ignore[assignment]
             fp_loss = out["fp_loss"]  # type: ignore[assignment]
-            loss = loss_det + 1.2 * loss_bear + 0.5 * loss_dc + 0.35 * eq_loss + 0.25 * fp_loss
+            loss = loss_det + 1.2 * loss_bear + 0.5 * loss_dc + 0.35 * loss_dl + 0.35 * loss_sl + 0.35 * eq_loss + 0.25 * fp_loss
 
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -215,8 +421,8 @@ def main() -> None:
 
             now = time.perf_counter() - t0
             if now >= next_eval or now >= run_s:
-                ev = _eval_batch(cortex, dev, eval_seed, B=eval_B, do_w8=False)
-                score = ev["det_acc"] - 8.0 * ev["mae_tiles"]
+                ev = _eval_batch(cortex, dev, val_seed, B=eval_B, do_w8=False)
+                score = ev["det_acc"] + 0.10 * ev["door_lock_acc"] + 0.10 * ev["sw_lock_acc"] - 8.0 * ev["mae_tiles"]
                 is_best = score > best_score
                 if is_best:
                     best_score = score
@@ -229,6 +435,8 @@ def main() -> None:
                         "det_acc": ev["det_acc"],
                         "f1": ev["f1"],
                         "door_color_acc": ev["door_color_acc"],
+                        "door_lock_acc": ev["door_lock_acc"],
+                        "sw_lock_acc": ev["sw_lock_acc"],
                         "mae_tiles": ev["mae_tiles"],
                     }
                 vram = (torch.cuda.max_memory_allocated(dev) / (1024.0 * 1024.0)) if dev.type == "cuda" else 0.0
@@ -238,8 +446,8 @@ def main() -> None:
                 pps = seen / max(now, 1e-6)
                 print(
                     f"{now:6.1f} {step:6d} {seen:11,d} {pps:9,.0f} {lr_now:8.2e} {loss_val:7.4f} "
-                    f"{ev['det_acc']:6.2f}% {ev['f1']:6.2f}% {ev['door_color_acc']:6.2f}% {ev['mae_tiles']:7.3f} "
-                    f"{vram:5.0f}M {temp_s:>4}C {'*' if is_best else '':>4}",
+                    f"{ev['det_acc']:6.2f}% {ev['f1']:6.2f}% {ev['door_color_acc']:6.2f}% {ev['door_lock_acc']:6.2f}% "
+                    f"{ev['mae_tiles']:7.3f} {vram:5.0f}M {temp_s:>4}C {'*' if is_best else '':>4}",
                     flush=True,
                 )
                 try:
@@ -254,10 +462,12 @@ def main() -> None:
                         "pairs_per_sec": round(pps, 1),
                         "lr": lr_now,
                         "loss": round(loss_val, 6),
-                        "ood_det_acc": round(ev["det_acc"], 4),
-                        "ood_f1": round(ev["f1"], 4),
-                        "ood_door_color_acc": round(ev["door_color_acc"], 4),
-                        "ood_mae_tiles": round(ev["mae_tiles"], 5),
+                        "val_det_acc": round(ev["det_acc"], 4),
+                        "val_f1": round(ev["f1"], 4),
+                        "val_door_color_acc": round(ev["door_color_acc"], 4),
+                        "val_door_lock_acc": round(ev["door_lock_acc"], 4),
+                        "val_sw_lock_acc": round(ev["sw_lock_acc"], 4),
+                        "val_mae_tiles": round(ev["mae_tiles"], 5),
                         "score": round(score, 4),
                         "is_best": is_best,
                         "vram_mib": round(vram, 2),
@@ -271,21 +481,21 @@ def main() -> None:
         if jsonl_fh is not None:
             jsonl_fh.close()
 
-    # Restore best held-out checkpoint before final audit & save
     if best_sd_cpu is not None:
         cortex.load_state_dict(best_sd_cpu)
-        print("-" * 124)
+        print("-" * 134)
         print(
-            f"Restored best OOD checkpoint: t={best_meta['t_s']:.1f}s | step={int(best_meta['step'])} | "
-            f"pairs={int(best_meta['pairs_seen']):,d} | score={best_meta['score']:.3f} "
-            f"(det={best_meta['det_acc']:.2f}%, mae={best_meta['mae_tiles']:.3f}t)"
+            f"Restored best val checkpoint: t={best_meta['t_s']:.1f}s | step={int(best_meta['step'])} | "
+            f"pairs={int(best_meta['pairs_seen']):,d} | val_det={best_meta['det_acc']:.2f}% "
+            f"val_dl={best_meta['door_lock_acc']:.2f}% val_sl={best_meta['sw_lock_acc']:.2f}% "
+            f"val_mae={best_meta['mae_tiles']:.3f}t"
         )
 
-    # Final held-out unseen OOD eval + full end-to-end W8A8 INT8 + K=2x audit
-    ev = _eval_batch(cortex, dev, eval_seed, B=eval_B, do_w8=True)
+    # Disjoint test_seed final eval + K=2x + full W8A8 INT8 audit
+    ev = _eval_batch(cortex, dev, test_seed, B=eval_B, do_w8=True)
     cortex.eval()
     with torch.no_grad():
-        g_k = torch.Generator(device=dev).manual_seed(eval_seed)
+        g_k = torch.Generator(device=dev).manual_seed(test_seed)
         el_k, er_k, gt_pk, gt_offk, _, _ = generate_gpu_binocular_batch(eval_B, dev, g_k)
         o4 = cortex(el_k, er_k, k_override=4)
         p4 = (torch.sigmoid(o4["logits"]) >= 0.5).float()  # type: ignore[arg-type]
@@ -294,17 +504,30 @@ def main() -> None:
         k4_mae = float(((o4["bearing_xy"] - gt_offk).abs() * m_ok).sum().item() / m_ok.sum().clamp_min(1.0).item()) * 4.8  # type: ignore[operator]
         k4_eq = float(o4["eq_loss"].item())  # type: ignore[union-attr]
         k4_fp = float(o4["fp_loss"].item())  # type: ignore[union-attr]
-    print("-" * 124)
-    print(f"Final Best Held-out Unseen Stereo Eval ({eval_B} fixed rooms, seed={eval_seed}):")
-    print(f"  Detection Acc:  {ev['det_acc']:.2f}%  |  F1: {ev['f1']:.2f}%")
-    print(f"  Door Color Acc: {ev['door_color_acc']:.2f}%")
-    print(f"  Bearing MAE:    {ev['mae_tiles']:.3f} tiles")
+
+    # Real-world 4-room sim-to-live evaluation via render_binocular_eye_views
+    real_frames = collect_real_4room_frames(n_frames=256, seed=test_seed + 404)
+    real_m = eval_real_world_4room(cortex, dev, real_frames)
+
+    print("-" * 134)
+    print(f"Final Disjoint Test Eval ({eval_B} synth rooms, test_seed={test_seed}):")
+    print(f"  Detection Acc:  {ev['det_acc']:.2f}%  |  F1: {ev['f1']:.2f}%  |  Bearing MAE: {ev['mae_tiles']:.3f} tiles")
+    print(f"  Door Color:     {ev['door_color_acc']:.2f}%  |  Door Lock: {ev['door_lock_acc']:.2f}%  |  Switch Lock: {ev['sw_lock_acc']:.2f}%")
     print(f"  S^2 Norm Err:   {ev['s2_norm_err']:.2e}  |  Outlier max/rms: {ev['outlier_ratio']:.3f}x  |  Mean Disparity: {ev['disparity']:.3f}")
     print(f"  K=2x (k:2->4):  Det={k4_det:.2f}% | MAE={k4_mae:.3f}t | eq: {ev['eq_loss']:.4f}->{k4_eq:.4f} | fp: {ev['fp_loss']:.5f}->{k4_fp:.5f}")
     print(f"  Full W8A8 INT8: {ev['w8_comp']:.2f}x compress | cos={ev['w8_cos']:.6f} | drop={ev['w8_drop_pp']:+.3f} pp")
+    print(f"Real-World 4-Room Sim-to-Live Eval (256 render_binocular_eye_views frames):")
+    print(
+        f"  Det={real_m['det_acc']:.2f}% | F1={real_m['f1']:.2f}% | MAE={real_m['mae_tiles']:.3f}t | "
+        f"Partner-A(teal)={real_m['partner_a_recall']:.2f}% (n={int(real_m['n_pa'])}) | "
+        f"Partner-B(orchid)={real_m['partner_b_recall']:.2f}% (n={int(real_m['n_pb'])})"
+    )
+    print(
+        f"  DoorColor={real_m['door_color_acc']:.2f}% (n={int(real_m['n_door'])}) | "
+        f"DoorLock={real_m['door_lock_acc']:.2f}% | SwLock={real_m['sw_lock_acc']:.2f}% (n={int(real_m['n_sw'])})"
+    )
     print(f"  RSS: {_rss_mib():.1f} MiB | Total Seen: {seen:,d} pairs | Classes: {', '.join(VISION_CLASSES)}")
 
-    # Save best weights if requested
     sd_cpu = best_sd_cpu if best_sd_cpu is not None else {k: v.detach().cpu() for k, v in cortex.state_dict().items()}
     if args.save_weights:
         out_p = Path(args.save_weights)
@@ -315,8 +538,8 @@ def main() -> None:
     # Closed-loop pure --pixel-only DualMarmosetWorld smoke test (ZERO symbolic coords!)
     w = DualMarmosetWorld(seed=args.seed, stage="D5", layout="4room", brain_layer=3, pixel_only=True)
     assert w.brain_a.vision is not None and w.brain_b.vision is not None
-    w.brain_a.vision.load_state_dict(sd_cpu)
-    w.brain_b.vision.load_state_dict(sd_cpu)
+    w.brain_a.vision.load_state_dict(sd_cpu, strict=True)
+    w.brain_b.vision.load_state_dict(sd_cpu, strict=True)
     w.teach_d6()
 
     def _forbid(*_a, **_kw):

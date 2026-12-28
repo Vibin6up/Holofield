@@ -42,8 +42,8 @@ __device__ __forceinline__ float4 qmul_conj_rhs(float4 h, float4 q) {
 }
 
 // Kernel 1: Fused SMEM-resident zero-SFU SU(2) Cayley-Kuramoto-Lohe Holosphere loop.
-// Grid: (batch_size,), Block: (n_max,) where n_max <= 64.
-extern "C" __global__ __launch_bounds__(64)
+// Packs K_rooms = 256 / n_max rooms per 256-thread block for high GA102 occupancy.
+extern "C" __global__ __launch_bounds__(256)
 void su2_cayley_holosphere_fused_kernel(
     const float4* __restrict__ state_in,
     const float4* __restrict__ anchor_in,
@@ -52,6 +52,7 @@ void su2_cayley_holosphere_fused_kernel(
     const float* __restrict__ active_mask,
     const float* __restrict__ omega_z,
     float4* __restrict__ state_out,
+    int B,
     int n_max,
     int fan_in,
     int steps,
@@ -61,75 +62,90 @@ void su2_cayley_holosphere_fused_kernel(
     float j_scale,
     int include_fiber
 ) {
-    __shared__ float4 s_q[64];
+    __shared__ float4 s_q[256];
     __shared__ float s_act[64];
 
-    const int b = blockIdx.x;
-    const int i = threadIdx.x;
-    if (i >= n_max) return;
+    const int tid = threadIdx.x;
+    const int k_rooms = 256 / n_max;
+    const int local_r = tid / n_max;
+    const int i = tid - local_r * n_max;
+    const int b = blockIdx.x * k_rooms + local_r;
+    const bool valid_lane = (local_r < k_rooms) && (i < n_max) && (b < B);
 
-    const int offset = b * n_max + i;
-    float4 q = state_in[offset];
-    const float4 anc = anchor_in[offset];
-    s_q[i] = q;
-    s_act[i] = active_mask[i];
+    if (tid < n_max) {
+        s_act[tid] = active_mask[tid];
+    }
+
+    const int s_base = local_r * n_max;
+    const int offset = valid_lane ? (b * n_max + i) : 0;
+    float4 q = make_float4(1.0f, 0.0f, 0.0f, 0.0f);
+    float4 anc = make_float4(1.0f, 0.0f, 0.0f, 0.0f);
+    if (valid_lane) {
+        q = state_in[offset];
+        anc = anchor_in[offset];
+        s_q[s_base + i] = q;
+    }
     __syncthreads();
 
     const float half_dt_gamma = 0.5f * dt * gamma;
-    const float fib_t = 0.5f * dt * omega_z[i];
+    const float oz = valid_lane ? omega_z[i] : 0.0f;
+    const float fib_t = 0.5f * dt * oz;
     const float fib_t2 = fib_t * fib_t;
     const float fib_inv = 1.0f / (1.0f + fib_t2);
     const float rf_w = (1.0f - fib_t2) * fib_inv;
     const float rf_z = (2.0f * fib_t) * fib_inv;
-    const int row_base = i * fan_in;
+    const int row_base = valid_lane ? (i * fan_in) : 0;
 
     for (int step = 0; step < steps; ++step) {
-        float hx = lambda_anc * anc.x;
-        float hy = lambda_anc * anc.y;
-        float hz = lambda_anc * anc.z;
-        float hw = lambda_anc * anc.w;
+        if (valid_lane) {
+            float hx = lambda_anc * anc.x;
+            float hy = lambda_anc * anc.y;
+            float hz = lambda_anc * anc.z;
+            float hw = lambda_anc * anc.w;
 
-        for (int k = 0; k < fan_in; ++k) {
-            const int j = static_cast<int>(src_idx[row_base + k]);
-            const float coeff = (j_sparse[row_base + k] * j_scale) * s_act[j];
-            const float4 qj = s_q[j];
-            hx = fmaf(coeff, qj.x, hx);
-            hy = fmaf(coeff, qj.y, hy);
-            hz = fmaf(coeff, qj.z, hz);
-            hw = fmaf(coeff, qj.w, hw);
-        }
+            for (int k = 0; k < fan_in; ++k) {
+                const int j = static_cast<int>(src_idx[row_base + k]);
+                const float coeff = (j_sparse[row_base + k] * j_scale) * s_act[j];
+                const float4 qj = s_q[s_base + j];
+                hx = fmaf(coeff, qj.x, hx);
+                hy = fmaf(coeff, qj.y, hy);
+                hz = fmaf(coeff, qj.z, hz);
+                hw = fmaf(coeff, qj.w, hw);
+            }
 
-        const float4 h_tot = make_float4(hx, hy, hz, hw);
-        const float4 trq = qmul_conj_rhs(h_tot, q);
-        const float wx = half_dt_gamma * trq.y;
-        const float wy = half_dt_gamma * trq.z;
-        const float wz = half_dt_gamma * trq.w;
-        const float w2 = fmaf(wx, wx, fmaf(wy, wy, wz * wz));
-        const float inv_d = 1.0f / (1.0f + w2);
-        const float4 rotor_l = make_float4(
-            (1.0f - w2) * inv_d,
-            (2.0f * wx) * inv_d,
-            (2.0f * wy) * inv_d,
-            (2.0f * wz) * inv_d
-        );
-        q = qmul(rotor_l, q);
-
-        if (include_fiber) {
-            // Right U(1) Hopf fiber rotor (0, 0, rf_z) specialization avoids 8 wasted ops
-            const float4 q_next = make_float4(
-                q.x * rf_w - q.w * rf_z,
-                q.y * rf_w + q.z * rf_z,
-                q.z * rf_w - q.y * rf_z,
-                q.w * rf_w + q.x * rf_z
+            const float4 h_tot = make_float4(hx, hy, hz, hw);
+            const float4 trq = qmul_conj_rhs(h_tot, q);
+            const float wx = half_dt_gamma * trq.y;
+            const float wy = half_dt_gamma * trq.z;
+            const float wz = half_dt_gamma * trq.w;
+            const float w2 = fmaf(wx, wx, fmaf(wy, wy, wz * wz));
+            const float inv_d = 1.0f / (1.0f + w2);
+            const float4 rotor_l = make_float4(
+                (1.0f - w2) * inv_d,
+                (2.0f * wx) * inv_d,
+                (2.0f * wy) * inv_d,
+                (2.0f * wz) * inv_d
             );
-            q = q_next;
-        }
+            q = qmul(rotor_l, q);
 
-        s_q[i] = q;
+            if (include_fiber) {
+                // Right U(1) Hopf fiber rotor (0, 0, rf_z) specialization avoids 8 wasted ops
+                const float4 q_next = make_float4(
+                    q.x * rf_w - q.w * rf_z,
+                    q.y * rf_w + q.z * rf_z,
+                    q.z * rf_w - q.y * rf_z,
+                    q.w * rf_w + q.x * rf_z
+                );
+                q = q_next;
+            }
+            s_q[s_base + i] = q;
+        }
         __syncthreads();
     }
 
-    state_out[offset] = q;
+    if (valid_lane) {
+        state_out[offset] = q;
+    }
 }
 
 // Kernel 2: Coalesced float4 SU(2)^(M/2) GHRR non-commutative bind + superpose + DIWD decay.
@@ -596,8 +612,9 @@ extern "C" int launch_su2_cayley_fused(
     cudaStream_t stream
 ) {
     if (n_max > 64 || B <= 0 || n_max <= 0) return -1;
-    dim3 grid(B);
-    dim3 block(n_max);
+    const int k_rooms = 256 / n_max;
+    dim3 grid((B + k_rooms - 1) / k_rooms);
+    dim3 block(k_rooms * n_max);
     su2_cayley_holosphere_fused_kernel<<<grid, block, 0, stream>>>(
         reinterpret_cast<const float4*>(state_in),
         reinterpret_cast<const float4*>(anchor_in),
@@ -606,6 +623,7 @@ extern "C" int launch_su2_cayley_fused(
         active_mask,
         omega_z,
         reinterpret_cast<float4*>(state_out),
+        B,
         n_max,
         fan_in,
         steps,
@@ -814,8 +832,9 @@ torch::Tensor su2_cayley_fused_cuda(
     auto om_c = omega_z.to(torch::kFloat32).contiguous();
     auto out = torch::empty_like(s_c);
 
-    dim3 grid(B);
-    dim3 block(N_max);
+    const int k_rooms = 256 / N_max;
+    dim3 grid((B + k_rooms - 1) / k_rooms);
+    dim3 block(k_rooms * N_max);
     su2_cayley_holosphere_fused_kernel<<<grid, block>>>(
         reinterpret_cast<const float4*>(s_c.data_ptr<float>()),
         reinterpret_cast<const float4*>(a_c.data_ptr<float>()),
@@ -824,6 +843,7 @@ torch::Tensor su2_cayley_fused_cuda(
         act_c.data_ptr<float>(),
         om_c.data_ptr<float>(),
         reinterpret_cast<float4*>(out.data_ptr<float>()),
+        B,
         N_max,
         F,
         static_cast<int>(steps),

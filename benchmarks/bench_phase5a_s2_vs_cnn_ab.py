@@ -193,6 +193,24 @@ class LegacyBinocularS2V1(nn.Module):
         }
 
 
+def q_sym_int8_per_channel(w: Tensor) -> Tensor:
+    """Fake-quantized symmetric per-output-channel INT8 ([-127, 127], dim=0)."""
+    wf = w.to(dtype=torch.float32)
+    reduce_dims = tuple(range(1, wf.dim()))
+    max_abs = wf.abs().amax(dim=reduce_dims, keepdim=True).clamp_min(1e-12)
+    scale = max_abs / 127.0
+    return torch.clamp(torch.round(wf / scale), -127.0, 127.0) * scale
+
+
+def q_sym_int8_static(x: Tensor, max_abs_scale: float) -> Tensor:
+    """Fake-quantized symmetric INT8 using a pre-calibrated static activation range."""
+    xf = x.to(dtype=torch.float32)
+    if max_abs_scale < 1e-12:
+        return torch.zeros_like(xf)
+    scale = float(max_abs_scale) / 127.0
+    return torch.clamp(torch.round(xf / scale), -127.0, 127.0) * scale
+
+
 def q_sym_int8(x: Tensor) -> Tensor:
     """Fake-quantized symmetric per-tensor INT8 ([-127, 127], no QAT/SmoothQuant)."""
     xf = x.to(dtype=torch.float32)
@@ -319,6 +337,58 @@ class BoringBinocularCNN(nn.Module):
         logits = F.linear(feat, qf(rw), qf(rb))
         bearing_xy = torch.tanh(F.linear(dorsal_xy, qf(bw), qf(bb))).view(eye_left.shape[0], len(VISION_CLASSES), 2)
         door_color_logit = F.linear(feat, qf(dw), qf(db)).squeeze(-1)
+        return {"logits": logits, "bearing_xy": bearing_xy, "door_color_logit": door_color_logit}
+
+    def calibrate_act_scales(self, eye_left: Tensor, eye_right: Tensor) -> Dict[str, float]:
+        """Measure static activation ranges on a disjoint calibration batch (BN-folded)."""
+        with torch.no_grad():
+            w1, b1 = fold_bn_into_conv(self.conv1, self.bn1)
+            w2, b2 = fold_bn_into_conv(self.conv2, self.bn2)
+            w3, b3 = fold_bn_into_conv(self.conv3, self.bn3)
+            x = torch.cat([eye_left, eye_right], dim=-1).permute(0, 3, 1, 2).contiguous()
+            h1 = F.relu(F.conv2d(x, w1, b1, stride=2, padding=1))
+            h2 = F.relu(F.conv2d(h1, w2, b2, stride=2, padding=1))
+            h3 = F.relu(F.conv2d(h2, w3, b3, stride=1, padding=1))
+            feat = torch.cat([h3.mean(dim=(2, 3)), h3.amax(dim=(2, 3))], dim=-1)
+            dorsal_xy = torch.cat([(h3 * self.grid_x).mean(dim=(2, 3)), (h3 * self.grid_y).mean(dim=(2, 3))], dim=-1)
+            return {
+                "x": float(x.abs().max().item()),
+                "h1": float(h1.abs().max().item()),
+                "h2": float(h2.abs().max().item()),
+                "h3": float(h3.abs().max().item()),
+                "feat": float(feat.abs().max().item()),
+                "dorsal_xy": float(dorsal_xy.abs().max().item()),
+            }
+
+    def forward_folded_ptq_per_channel(
+        self,
+        eye_left: Tensor,
+        eye_right: Tensor,
+        act_scales: Dict[str, float],
+    ) -> Dict[str, Tensor]:
+        """Fair standard TFLite/TensorRT PTQ: per-channel INT8 weights, FP32/INT32 biases, static scales."""
+        w1, b1 = fold_bn_into_conv(self.conv1, self.bn1)
+        w2, b2 = fold_bn_into_conv(self.conv2, self.bn2)
+        w3, b3 = fold_bn_into_conv(self.conv3, self.bn3)
+        rw, rb = self.readout.weight.detach(), self.readout.bias.detach()
+        bw, bb = self.bearing_head.weight.detach(), self.bearing_head.bias.detach()
+        dw, db = self.door_color_head.weight.detach(), self.door_color_head.bias.detach()
+
+        x = q_sym_int8_static(
+            torch.cat([eye_left, eye_right], dim=-1).permute(0, 3, 1, 2).contiguous(),
+            act_scales["x"],
+        )
+        h1 = q_sym_int8_static(F.relu(F.conv2d(x, q_sym_int8_per_channel(w1), b1, stride=2, padding=1)), act_scales["h1"])
+        h2 = q_sym_int8_static(F.relu(F.conv2d(h1, q_sym_int8_per_channel(w2), b2, stride=2, padding=1)), act_scales["h2"])
+        h3 = q_sym_int8_static(F.relu(F.conv2d(h2, q_sym_int8_per_channel(w3), b3, stride=1, padding=1)), act_scales["h3"])
+        feat = q_sym_int8_static(torch.cat([h3.mean(dim=(2, 3)), h3.amax(dim=(2, 3))], dim=-1), act_scales["feat"])
+        dorsal_xy = q_sym_int8_static(
+            torch.cat([(h3 * self.grid_x).mean(dim=(2, 3)), (h3 * self.grid_y).mean(dim=(2, 3))], dim=-1),
+            act_scales["dorsal_xy"],
+        )
+        logits = F.linear(feat, q_sym_int8_per_channel(rw), rb)
+        bearing_xy = torch.tanh(F.linear(dorsal_xy, q_sym_int8_per_channel(bw), bb)).view(eye_left.shape[0], len(VISION_CLASSES), 2)
+        door_color_logit = F.linear(feat, q_sym_int8_per_channel(dw), db).squeeze(-1)
         return {"logits": logits, "bearing_xy": bearing_xy, "door_color_logit": door_color_logit}
 
 

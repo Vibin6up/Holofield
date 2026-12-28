@@ -816,7 +816,8 @@ class AutonomousMarmosetAgent:
         # Disynaptic cerebello-striatal precision shifts smoothly from exploration to sharp recall
         beta_pi = cerebello_striatal_precision(self.beta_0, min(1.0, self.last_cb_err_norm))
         # Keep minimum exploration temperature so softmax never collapses into a deterministic loop
-        temp = max(0.34, min(1.4, (1.15 / max(0.8, beta_pi)) * self.last_hemi_mod.get("vocal_temp_mult", 1.0)))
+        sheaf_t = max(0.5, min(1.5, float(getattr(self.brain, "last_sheaf_temp_scale", 1.0))))
+        temp = max(0.34, min(1.4, (1.15 / max(0.8, beta_pi)) * self.last_hemi_mod.get("vocal_temp_mult", 1.0) * sheaf_t))
         hab_scale = 0.0 if stage in ("D0", "D1") else (0.15 if stage in ("D2", "D3") else 0.42)
 
         def _sample_words(adj_logits: Tensor) -> List[str]:
@@ -844,7 +845,13 @@ class AutonomousMarmosetAgent:
                 and len(self.recent_utterances) >= 2
                 and self.recent_utterances[-1] == self.recent_utterances[-2]
             ):
-                chosen = _sample_words(logits_full - 2.35 * self.vocal_habituation)
+                chosen = _sample_words(logits_full - 3.6 * self.vocal_habituation)
+                if " ".join(chosen) == self.recent_utterances[-1]:
+                    rep_pen = torch.zeros_like(logits_full)
+                    for rw in chosen:
+                        if rw in self.word_to_idx:
+                            rep_pen[self.word_to_idx[rw]] = 4.0
+                    chosen = _sample_words(logits_full - 3.6 * self.vocal_habituation - rep_pen)
 
         # 1-step RSA brevity pruning when partner already expects the bare noun
         if len(chosen) >= 2 and "blue" in chosen and "key" in chosen and self.belief.known_door_color is None:

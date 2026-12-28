@@ -55,6 +55,19 @@ def _strip_hopf_fiber(q: Tensor) -> Tensor:
     return quat_mul(q, inv_fib)
 
 
+def _s2_to_su2_hopf(b: Tensor) -> Tensor:
+    """Exact singularity-free Hopf section S^2 -> S^3 satisfying hopf_project_s2(q) == b."""
+    b_unit = b / b.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+    bx, by, bz = b_unit.unbind(dim=-1)
+    # North chart (z >= 0)
+    dn = torch.sqrt((2.0 * (1.0 + bz)).clamp_min(1e-12))
+    qn = torch.stack((0.5 * dn, -by / dn, bx / dn, torch.zeros_like(bz)), dim=-1)
+    # South chart (z < 0): exact inverse of hopf_project_s2(q) = q k q*
+    ds = torch.sqrt((2.0 * (1.0 - bz)).clamp_min(1e-12))
+    qs = torch.stack((-by / ds, 0.5 * ds, torch.zeros_like(bz), bx / ds), dim=-1)
+    return torch.where((bz >= 0.0).unsqueeze(-1), qn, qs)
+
+
 @dataclass
 class DualHemisphereController:
     """Dynamic corpus-callosum arbiter balancing Logic (h3) and Creative (SU(2)) modes."""
@@ -89,15 +102,15 @@ class DualHemisphereController:
         surprise_spike: bool = False,
         glial_ood_score: float = 0.0,
     ) -> Dict[str, float]:
-        """Compute fiber-invariant Hopf coherence (H^3 <-> SU(2)) and mode modulation."""
+        """Compute fiber-invariant 3D coherence (H^3 <-> SU(2)) preserving all (x, y, z) axes."""
         with torch.no_grad():
             pfc_f = clamp_poincare_rational(
                 pfc_h3_state.to(dtype=torch.float32),
                 c=self.curvature_c,
                 max_sq=0.95,
             )
-            q_logic_all = poincare_to_su2_cayley(pfc_f, c=self.curvature_c)
-            b_logic = hopf_project_s2(q_logic_all).mean(dim=0)
+            # Use Poincaré ball mean directly on S^2 so z-axis (y_3) is never collapsed
+            b_logic = pfc_f.mean(dim=0)
             b_logic = b_logic / b_logic.norm().clamp_min(1e-6)
 
             soc_f = social_su2_state.to(dtype=torch.float32)
@@ -156,11 +169,10 @@ class DualHemisphereController:
             pfc_state = pfc_h3_sphere.state.to(dtype=torch.float32)
             soc_state = social_su2_sphere.state.to(dtype=torch.float32)
 
-            # Logic -> Creative (H^3 -> SU(2))
+            # Logic -> Creative (H^3 -> SU(2)): exact Hopf section preserves all 3 axes (x, y, z)
             if social_su2_sphere.cp_state != "PNN_LOCKED" and k_l2c > 0.0:
                 y_mean = (pfc_state * pfc_act.unsqueeze(-1)).sum(dim=0) / pfc_act.sum().clamp_min(1.0)
-                y_mean = clamp_poincare_rational(y_mean, c=self.curvature_c, max_sq=0.95)
-                q_logic = poincare_to_su2_cayley(y_mean, c=self.curvature_c)
+                q_logic = _s2_to_su2_hopf(y_mean)
                 q_logic = q_logic / q_logic.norm().clamp_min(1e-6)
 
                 anc = social_su2_sphere.last_anchor.to(dtype=torch.float32)
@@ -171,14 +183,15 @@ class DualHemisphereController:
                 blended_s = torch.where(mask_s > 0.0, new_anc, anc)
                 social_su2_sphere.last_anchor.copy_(blended_s.to(dtype=social_su2_sphere.last_anchor.dtype))
 
-            # Creative -> Logic (SU(2) -> H^3)
+            # Creative -> Logic (SU(2) -> H^3): Hopf S^2 projection preserves all 3 axes (x, y, z)
+            # while remaining strictly invariant to right U(1) fiber phase
             if pfc_h3_sphere.cp_state != "PNN_LOCKED" and k_c2l > 0.0:
                 soc_unit = soc_state / soc_state.norm(dim=-1, keepdim=True).clamp_min(1e-6)
-                q_deph = _strip_hopf_fiber(soc_unit)
-                q_mean = (q_deph * soc_act.unsqueeze(-1)).sum(dim=0) / soc_act.sum().clamp_min(1.0)
-                q_mean = q_mean / q_mean.norm().clamp_min(1e-6)
+                b_slots = hopf_project_s2(soc_unit)
+                b_creat = (b_slots * soc_act.unsqueeze(-1)).sum(dim=0) / soc_act.sum().clamp_min(1.0)
+                b_norm = b_creat.norm().clamp_min(1e-6)
                 y_creat = clamp_poincare_rational(
-                    su2_to_poincare_cayley(q_mean, c=self.curvature_c),
+                    (0.65 / (self.curvature_c ** 0.5)) * (b_creat / b_norm),
                     c=self.curvature_c,
                     max_sq=0.75,
                 )

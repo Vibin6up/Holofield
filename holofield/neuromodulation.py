@@ -257,10 +257,20 @@ def closed_form_efe(
 
     ss64 = sigma_state.to(dtype=torch.float64)
     io64 = obs_info_matrix.to(dtype=torch.float64)
-    eye = torch.eye(ss64.shape[0], dtype=torch.float64, device=ss64.device)
-    mat = eye + ss64 @ io64
-    _, logdet = torch.linalg.slogdet(mat)
-    epistemic_gain = 0.5 * float(logdet.item())
+    d = ss64.shape[0]
+    if d == 2:
+        # Fast closed-form 2x2 det(I + Sigma_s @ I_o) without LAPACK slogdet overhead
+        m00 = 1.0 + float(ss64[0, 0] * io64[0, 0] + ss64[0, 1] * io64[1, 0])
+        m01 = float(ss64[0, 0] * io64[0, 1] + ss64[0, 1] * io64[1, 1])
+        m10 = float(ss64[1, 0] * io64[0, 0] + ss64[1, 1] * io64[1, 0])
+        m11 = 1.0 + float(ss64[1, 0] * io64[0, 1] + ss64[1, 1] * io64[1, 1])
+        det2 = max(1e-18, abs(m00 * m11 - m01 * m10))
+        epistemic_gain = 0.5 * math.log(det2)
+    else:
+        eye = torch.eye(d, dtype=torch.float64, device=ss64.device)
+        mat = eye + ss64 @ io64
+        _, logdet = torch.linalg.slogdet(mat)
+        epistemic_gain = 0.5 * float(logdet.item())
     return pragmatic - epistemic_gain + action_cost
 
 

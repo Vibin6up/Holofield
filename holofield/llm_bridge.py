@@ -90,10 +90,12 @@ class LLMBridgeConfig:
 
 
 def encode_situation_key(state_summary: Dict[str, object], d_k: int = 32) -> Tensor:
-    """Hash discretized live room/drive situation into a deterministic unit FP64 key."""
+    """Hash discretized live room/drive situation into a deterministic unit FP64 key.
+
+    Excludes `stage` so certified hints recall seamlessly across D5 -> D6 promotions.
+    """
     sig = (
-        f"stage={state_summary.get('stage', '')}"
-        f"|layout={state_summary.get('layout', '')}"
+        f"layout={state_summary.get('layout', '')}"
         f"|h={int(float(state_summary.get('hunger', 0.0)) >= 0.55)}"
         f"|t={int(float(state_summary.get('thirst', 0.0)) >= 0.55)}"
         f"|door={int(bool(state_summary.get('door_locked', False)))}"
@@ -287,6 +289,8 @@ class QwenHolofieldBridge:
         self.last_verdict: str = "IDLE"
         self._pending_quarantine_idx: Optional[int] = None
         self._pending_holon: Optional[Holon] = None
+        self._pending_by_agent: Dict[str, Tuple[int, Holon]] = {}
+        self._last_call_by_agent: Dict[str, int] = {}
 
     def set_enabled(self, enabled: bool) -> None:
         self.cfg.enabled = bool(enabled)
@@ -362,7 +366,9 @@ class QwenHolofieldBridge:
         if not self.cfg.enabled and not force:
             return {"called": False, "verdict": "DISABLED"}
 
-        if not force and not unknown_word and (int(step) - self.last_call_step) < self.cfg.cooldown_steps:
+        ag_name = agent.brain.name
+        last_ag_step = self._last_call_by_agent.get(ag_name, -10_000)
+        if not force and not unknown_word and (int(step) - last_ag_step) < self.cfg.cooldown_steps:
             return {"called": False, "verdict": "COOLDOWN"}
 
         mean_unc = (
@@ -600,6 +606,9 @@ class QwenHolofieldBridge:
                 q_idx = int(q_res["quarantine_idx"])
                 self._pending_quarantine_idx = q_idx
                 self._pending_holon = lex_h
+                self._pending_by_agent[agent.brain.name] = (q_idx, lex_h)
+        self.last_call_step = int(step)
+        self._last_call_by_agent[agent.brain.name] = int(step)
 
         self.accepted_proposals += 1
         self.last_verdict = "QUARANTINED_ACCEPTED"
@@ -651,14 +660,24 @@ class QwenHolofieldBridge:
         delta_surprise: float,
         step: int = 0,
         ledger: Optional[EvidenceLedger] = None,
+        agent_name: Optional[str] = None,
     ) -> Dict[str, object]:
-        """Certify the most recent quarantined LLM_PROPOSAL after physical verification."""
-        if self._pending_quarantine_idx is None:
-            return {"certified": False, "status": "NONE_PENDING"}
-        target_holon = self._pending_holon if self._pending_holon is not None else holon
-        idx = self._pending_quarantine_idx
-        self._pending_quarantine_idx = None
-        self._pending_holon = None
+        """Certify the most recent quarantined LLM_PROPOSAL for agent_name after physical verification."""
+        if agent_name is not None:
+            entry = self._pending_by_agent.pop(agent_name, None)
+            if entry is None:
+                return {"certified": False, "status": "NONE_PENDING"}
+            idx, target_holon = entry
+            if self._pending_quarantine_idx == idx and self._pending_holon is target_holon:
+                self._pending_quarantine_idx = None
+                self._pending_holon = None
+        else:
+            if self._pending_quarantine_idx is None:
+                return {"certified": False, "status": "NONE_PENDING"}
+            target_holon = self._pending_holon if self._pending_holon is not None else holon
+            idx = self._pending_quarantine_idx
+            self._pending_quarantine_idx = None
+            self._pending_holon = None
         if idx < 0 or idx >= len(target_holon.quarantine_episodes):
             return {"certified": False, "status": "NONE_PENDING"}
         res = target_holon.certify_quarantined_proposal(
@@ -696,6 +715,9 @@ class QwenHolofieldBridge:
             "mdl_sleep": self.mdl_gate.wakes_suppressed,
             "mdl_wakes": self.mdl_gate.wakes_allowed,
             "trust": round(self.reliability.reliability, 3),
+            "trust_alpha": float(self.reliability.alpha),
+            "trust_beta": float(self.reliability.beta),
+            "last_call_step": int(self.last_call_step),
             "last_verdict": self.last_verdict,
             "last_proposal": self.last_proposal[:80],
         }

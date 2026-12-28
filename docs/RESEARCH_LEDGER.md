@@ -84,7 +84,7 @@ This ledger permanently records every verified upstream baseline, primary resear
 | **Frady et al. (2020)** | *Neural Comput.* 32(12):2311–2388 | Iterative $O(FDM)$ Resonator factorization | 3–5 step PGO-seeded REM operator extraction | `ADOPTED_CORE` |
 | **Schneider & Vinck (2021)** | *Neuron* | Coherence tracks sender power (broadcast capture risk) | Active TRN mask + slow astrocytic normalization | `ADOPTED_SAFEGUARD` |
 | **Keller, Lyle, & Welling (2024)** | ICLR, `arXiv:2309.08045` | Traveling-wave PDE acts as spatial delay-line buffer | 1D phase shift $e^{i k_g x_g}$ on `wave_bus` | `ADOPTED_CORE` |
-| **Kymn et al. (2024)** | NeurIPS, `arXiv:2406.18808` (*RNS-FHRR*) | Co-prime modular residue phase clocks (zero drift) | `L=8` primes `{3..23}` (`>2.23e8` period) | `ADOPTED_CORE` |
+| **Kymn et al. (2024)** | NeurIPS, `arXiv:2406.18808` (*RNS-FHRR*) | Co-prime modular residue phase clocks (zero drift) | `L=8` primes `{3..23}` (`111,546,435 > 1.11e8` period) | `ADOPTED_CORE` |
 | **Yeung et al. (2024/2026)** | `arXiv:2405.09689` (*GHRR*) | Non-commutative $U(m)$ ($m=2$, $\mathrm{SU}(2)$) binding | `512` $\mathrm{SU}(2)$ wave-bus blocks & thematic codec | `ADOPTED_CORE` |
 | **Miller, Brincat, & Roy (Sept 2026)** | *J. Neurosci.* 46(33), e0711262026 | Slow $\alpha/\beta$ waves act as inhibitory stencils for fast $\gamma$ | Spatial phase gradients + biphasic stencil gating | `ADOPTED_CORE` |
 | **Herculano-Houzel et al. (2007)** | *PNAS* 104(9):3562–3567 | `~636M` total / `~245M` cortical marmoset neurons | Biological scaling reference | `ADOPTED_CORE` |

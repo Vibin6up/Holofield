@@ -151,10 +151,10 @@ def mobius_add_poincare(x: Tensor, y: Tensor, c: float = 1.0) -> Tensor:
 def clamp_poincare_rational(y: Tensor, c: float = 1.0, max_sq: float = 0.995) -> Tensor:
     """Smooth zero-sqrt rational radial clamp enforcing c * ||y||^2 <= max_sq."""
     cy2 = c * (y * y).sum(dim=-1, keepdim=True)
-    # Only rescale points exceeding max_sq, using rational bound sqrt-free approximation:
-    # if cy2 > max_sq, scale by max_sq / cy2 (strictly <= sqrt(max_sq / cy2) < 1).
+    if cy2.numel() == 0:
+        return y
     over = cy2 > max_sq
-    scale = torch.where(over, max_sq / cy2.clamp_min(1e-12), torch.ones_like(cy2))
+    scale = torch.where(over, torch.sqrt(max_sq / cy2.clamp_min(1e-12)), torch.ones_like(cy2))
     return y * scale
 
 
@@ -312,11 +312,12 @@ def baoab_step_s2(
     Returns (s_next, v_next, eq_res) where eq_res is the D'Alembert equilibrium residual.
     """
     half_dt_mu = 0.5 * dt * mu
-    quarter_dt = 0.25 * dt
+    # cayley_su2(w) rotates 3-vectors via Ad(q) by ~4*||w||, so 0.125*dt gives true 0.5*dt half-steps
+    eighth_dt = 0.125 * dt
     # B1
     v1 = tangent_project_sd(s, v) + half_dt_mu * torch.linalg.cross(s, h_eff, dim=-1)
     # A1 (with Levi-Civita parallel transport)
-    q1 = cayley_su2(quarter_dt * v1)
+    q1 = cayley_su2(eighth_dt * v1)
     s_mid = quat_apply_vec(q1, s)
     v1_mid = tangent_project_sd(s_mid, quat_apply_vec(q1, v1))
     # O (Coriolis swirl + Ornstein-Uhlenbeck friction)
@@ -328,7 +329,7 @@ def baoab_step_s2(
         + torch.sin(theta) * torch.linalg.cross(s_mid, v1_mid, dim=-1)
     )
     # A2 (with Levi-Civita parallel transport)
-    q2 = cayley_su2(quarter_dt * v2)
+    q2 = cayley_su2(eighth_dt * v2)
     s_next = quat_apply_vec(q2, s_mid)
     v2_next = tangent_project_sd(s_next, quat_apply_vec(q2, v2))
     # B2

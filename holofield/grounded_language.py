@@ -357,7 +357,7 @@ class LexicalAnchorMemory:
                 max_d = d
         return max_d
 
-    def teach_alias(self, word: str, parts: Sequence[str]) -> Dict[str, object]:
+    def teach_alias(self, word: str, parts: Sequence[str], source_tag: str = "HUMAN_TEACHER") -> Dict[str, object]:
         """Teach a 1..6-word compositional alias via AutoMitosis with 0.0 base anchor drift."""
         toks = [p for p in parts if p in self.word_keys]
         if not toks:
@@ -370,7 +370,7 @@ class LexicalAnchorMemory:
             tap_name="lex",
             raw_key=k_new,
             value=v_comp,
-            source_tag="HUMAN_TEACHER",
+            source_tag=source_tag,  # type: ignore[arg-type]
             gloss=f"{word}:={defn}",
             protect_anchor=True,
             allow_mitosis=True,

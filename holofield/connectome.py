@@ -40,6 +40,7 @@ from holofield.holon import Holon
 from holofield.holosphere import Holosphere, HolosphereConfig, ManifoldKind
 from holofield.neuromodulation import HomeostaticDrives, OpALStarGate
 from holofield.sleep_controller import HomeostaticSleepController
+from holofield.spinor_math import poincare_to_su2_cayley, quat_mul
 from holofield.vision import VISION_CLASSES, BinocularS2VisualCortex, encode_rgb_b64
 from holofield.wave_bus import (
     EventBoundaryStamp,
@@ -220,6 +221,11 @@ class MarmosetBrain:
             self.ganglion_index[spec.name] = idx
 
         self.wave_bus = HolographicWaveBus(n_blocks=512, n_ganglia=len(self.specs), k_active=4, dtype=dtype)
+        self._wave_roles: Dict[str, Tensor] = self.wave_bus.make_role_codebook(
+            [s.name for s in self.specs], seed=seed + 71
+        )
+        self.last_wave_samples: List[float] = [0.0] * 64
+        self.last_wave_energy: float = 0.0
         self.drives = HomeostaticDrives()
         self.opal = OpALStarGate(n_actions=8)
         self.torus = ToroidalGridAttractor(spatial_dim=spatial_dim)
@@ -248,6 +254,8 @@ class MarmosetBrain:
         self.last_visual_acc: float = 0.0
         self.last_eye_l_b64: str = ""
         self.last_eye_r_b64: str = ""
+        self._last_eye_l_t: Tensor | None = None
+        self._last_eye_r_t: Tensor | None = None
         self.last_visual_probs: Dict[str, float] = {}
         self._vis_hits: int = 0
         self._vis_att: int = 0
@@ -314,6 +322,8 @@ class MarmosetBrain:
         learn_readout: bool = True,
         gt_offsets: Dict[str, Tuple[float, float]] | None = None,
         door_is_blue: float | None = None,
+        door_is_locked: float | None = None,
+        switch_is_locked: float | None = None,
         width: float = 16.0,
         height: float = 12.0,
     ) -> Dict[str, object]:
@@ -334,8 +344,8 @@ class MarmosetBrain:
             s1_l: Tensor = out["s1_l"]  # type: ignore[assignment]
             s1_r: Tensor = out["s1_r"]  # type: ignore[assignment]
             disp = float(out["disparity"].mean().item())  # type: ignore[union-attr]
-            gl = float(out["glial_l"])  # type: ignore[arg-type]
-            gr = float(out["glial_r"])  # type: ignore[arg-type]
+            gl = float(out["glial_l"].item()) if isinstance(out["glial_l"], Tensor) else float(out["glial_l"])  # type: ignore[arg-type]
+            gr = float(out["glial_r"].item()) if isinstance(out["glial_r"], Tensor) else float(out["glial_r"])  # type: ignore[arg-type]
             feat: Tensor = out["feat"]  # type: ignore[assignment]
             dorsal_xy_feat: Tensor = out["dorsal_xy_feat"]  # type: ignore[assignment]
             probs = torch.sigmoid(out["logits"].reshape(-1))  # type: ignore[union-attr]
@@ -344,7 +354,8 @@ class MarmosetBrain:
             for g_name, s_eye in (("visual_v1_left", s1_l), ("visual_v1_right", s1_r)):
                 g = self.ganglia.get(g_name)
                 if g is not None:
-                    flat_s = s_eye[0].mean(dim=2).reshape(-1, 3).to(dtype=g.last_anchor.dtype)
+                    # s_eye is BC3HW (B, C, 3, H, W) -> average over channels C -> (3, H, W) -> (H*W, 3)
+                    flat_s = s_eye[0].mean(dim=0).permute(1, 2, 0).reshape(-1, 3).to(dtype=g.last_anchor.dtype)
                     n_tot = g.last_anchor.shape[0]
                     reps = (n_tot + flat_s.shape[0] - 1) // flat_s.shape[0]
                     tiled = flat_s.repeat(reps, 1)[:n_tot]
@@ -360,8 +371,10 @@ class MarmosetBrain:
             self.last_visual_disparity = disp
             self.last_visual_glial_l = gl
             self.last_visual_glial_r = gr
-            self.last_eye_l_b64 = encode_rgb_b64(eye_l)
-            self.last_eye_r_b64 = encode_rgb_b64(eye_r)
+            self._last_eye_l_t = eye_l.detach()
+            self._last_eye_r_t = eye_r.detach()
+            self.last_eye_l_b64 = ""
+            self.last_eye_r_b64 = ""
             self.last_visual_probs = {
                 cls: round(float(probs[i].item()), 3) for i, cls in enumerate(VISION_CLASSES)
             }
@@ -381,6 +394,8 @@ class MarmosetBrain:
                         dorsal_xy_feat=dorsal_xy_feat,
                         gt_offsets=gt_offsets,
                         door_is_blue=door_is_blue,
+                        door_is_locked=door_is_locked,
+                        switch_is_locked=switch_is_locked,
                     )
 
             max_p = float(probs.max().item())
@@ -457,8 +472,6 @@ class MarmosetBrain:
         sal = saliences or {s.name: 0.25 for s in self.specs}
         winners, gains = self.wave_bus.trn_gate(sal)
         self.last_trn_winners = winners
-        self.last_phase = self.wave_bus.clock.phase_name
-        self.wave_bus.clock.tick()
 
         # Real bidirectional corpus-callosum anchor coupling (Logic H^3 <-> Creative SU(2))
         if "granular_pfc_planner" in self.ganglia and "social_other_tracker" in self.ganglia:
@@ -513,10 +526,55 @@ class MarmosetBrain:
                 curvature_c=exec_g.cfg.curvature_c,
             )
 
+            # Advance real SU(2)^(M/2) GHRR HolographicWaveBus cycle (ENCODE winners / RETRIEVE Holon)
+            encode_packets: Dict[str, Tensor] = {}
+            for w_name in winners:
+                g_w = self.ganglia.get(w_name)
+                if g_w is None:
+                    continue
+                st_mean = g_w.state.detach().to(dtype=self.dtype).mean(dim=0)
+                if g_w.cfg.manifold == "h3":
+                    q_val = poincare_to_su2_cayley(st_mean, c=g_w.cfg.curvature_c)
+                elif g_w.cfg.manifold == "s2":
+                    q_val = torch.cat([st_mean.new_zeros(1), st_mean], dim=-1)
+                else:
+                    q_val = st_mean
+                q_unit = q_val / q_val.norm().clamp_min(1e-8)
+                role = self._wave_roles[w_name].to(device=q_unit.device, dtype=self.dtype)
+                # Bind mean ganglion state with its unitary role basis across all M/2=512 blocks
+                pkt = quat_mul(role, q_unit.unsqueeze(0).expand_as(role))
+                encode_packets[w_name] = pkt * float(max(0.05, min(1.0, self.last_firing.get(w_name, 0.25))))
+
+            holon_pkt: Tensor | None = None
+            primary_h = self.holons.get("LexicalSemanticHolon") or self.holons.get("HippocampalHolon") or self.holons.get("SubcorticalHolon")
+            if primary_h is not None and primary_h.channels:
+                w0 = primary_h.channels[0].weight.detach().to(dtype=self.dtype)
+                w_norm = float(w0.norm().item())
+                if w_norm > 1e-6:
+                    flat = w0.reshape(-1)
+                    n_need = self.wave_bus.n_blocks * 4
+                    reps = (n_need + flat.numel() - 1) // flat.numel()
+                    raw_h = flat.repeat(reps)[:n_need].view(self.wave_bus.n_blocks, 4)
+                    holon_pkt = (raw_h / raw_h.norm(dim=-1, keepdim=True).clamp_min(1e-8)) * min(0.5, 0.08 * w_norm)
+
+            wb_stats = self.wave_bus.step_cycle(
+                encode_packets=encode_packets,
+                holon_retrieve_packet=holon_pkt,
+                saliences=sal,
+                ganglion_indices=self.ganglion_index,
+                precomputed_winners=(winners, gains),
+            )
+            self.last_phase = wb_stats.phase
+            self.last_order_r = wb_stats.order_parameter_r
+            self.last_wave_energy = wb_stats.bus_energy
+            # Downsample real field_fast scalar band (512 -> 64 samples) for Observatory canvas
+            wave_vec = self.wave_bus.field_fast.detach()[:, 0]
+            self.last_wave_samples = [
+                round(float(v), 4) for v in wave_vec[:: max(1, wave_vec.numel() // 64)][:64].tolist()
+            ]
+
         # Update drives & adenosine smoothly
         self.drives.sleep_pressure = self.sleep.astro.mean_adenosine
-        bus_e = float(sum(self.last_firing.values()) / max(1, len(self.last_firing)))
-        self.last_order_r = max(0.1, min(1.0, 0.55 + 0.35 * (len(winners) / max(1, self.wave_bus.k_active))))
         return {
             "name": self.name,
             "layer": self.layer,
@@ -571,6 +629,8 @@ class MarmosetBrain:
             "sleep_mode": self.sleep.mode,
             "phase": self.last_phase,
             "order_r": round(self.last_order_r, 3),
+            "wave_energy": round(self.last_wave_energy, 4),
+            "wave_samples": list(self.last_wave_samples),
             "da_rpe": round(self.last_da_rpe, 3),
             "drives": {
                 "hunger": round(self.drives.hunger, 3),
@@ -597,8 +657,16 @@ class MarmosetBrain:
                     "glial_l": round(self.last_visual_glial_l, 3),
                     "glial_r": round(self.last_visual_glial_r, 3),
                     "acc": round(self.last_visual_acc, 3),
-                    "eye_l": self.last_eye_l_b64,
-                    "eye_r": self.last_eye_r_b64,
+                    "eye_l": (
+                        self.last_eye_l_b64
+                        if self.last_eye_l_b64
+                        else (encode_rgb_b64(self._last_eye_l_t) if self._last_eye_l_t is not None else "")
+                    ),
+                    "eye_r": (
+                        self.last_eye_r_b64
+                        if self.last_eye_r_b64
+                        else (encode_rgb_b64(self._last_eye_r_t) if self._last_eye_r_t is not None else "")
+                    ),
                     "probs": dict(self.last_visual_probs),
                 }
                 if self.vision is not None

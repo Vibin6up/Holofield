@@ -14,7 +14,7 @@
 """HolographicWaveBus: RNS-FHRR co-prime clock, SU(2)^(M/2) GHRR field, TRN/Haar/OMP-1.
 
 Implements:
-  - RNSPhaseClock: L=8 co-prime moduli {3,5,7,11,13,17,19,23} (>2.23e8 collision-free steps).
+  - RNSPhaseClock: L=8 co-prime moduli {3,5,7,11,13,17,19,23} (>1.11e8 collision-free steps, exact 111,546,435).
   - Non-commutative SU(2)^(M/2) GHRR wave field (M=1024 complex modes = 512 SU(2) blocks = 8 KiB FP32).
   - 1D traveling-wave spatial phase shift e^{i k_g x_g} (Keller et al., 2024).
   - OMP-1 zero-SFU conduction-delay myelin rotor per tract (Pajevic et al., eLife 2023).
@@ -51,7 +51,7 @@ RNS_MODULI: Tuple[int, ...] = (3, 5, 7, 11, 13, 17, 19, 23)
 
 
 class RNSPhaseClock:
-    """Exact drift-free co-prime residue phase clock (U(1)^L torus, period > 2.23e8)."""
+    """Exact drift-free co-prime residue phase clock (U(1)^L torus, period = 111,546,435 > 1.11e8)."""
 
     def __init__(self, moduli: Sequence[int] = RNS_MODULI, dtype: torch.dtype = torch.float64) -> None:
         self.moduli: Tuple[int, ...] = tuple(int(m) for m in moduli)
@@ -307,6 +307,7 @@ class HolographicWaveBus(nn.Module):
         ganglion_indices: Dict[str, int] | None = None,
         load_stretch: float = 1.0,
         force_phase: str | None = None,
+        precomputed_winners: Tuple[List[str], Dict[str, float]] | None = None,
     ) -> WaveBusStats:
         """DIWD two-stage cycle: (1) unitary phase-split interference, (2) decoupled ZOH decay."""
         phase = force_phase or self.clock.phase_name
@@ -314,7 +315,10 @@ class HolographicWaveBus(nn.Module):
 
         # Stage 1: Unitary interference with strict biphasic Encode/Retrieve attenuation
         sal = saliences or {k: 1.0 for k in encode_packets}
-        winners, _ = self.trn_gate(sal)
+        if precomputed_winners is not None:
+            winners, _ = precomputed_winners
+        else:
+            winners, _ = self.trn_gate(sal)
         g_map = ganglion_indices or {k: i % self.n_ganglia for i, k in enumerate(encode_packets)}
 
         echo_gain = 0.0

@@ -100,9 +100,33 @@ class HolonTap:
     procrustes_r: Tensor  # (d_in, d_k)
     procrustes_scale: float
     context_spinor: Rank2CayleyContextSpinor
-    protected_keys: List[Tensor] = field(default_factory=list)
-    protected_vals: List[Tensor] = field(default_factory=list)
+    protected_keys: List[Tensor] = field(default_factory=list)  # channel 0 alias for compat
+    protected_vals: List[Tensor] = field(default_factory=list)  # channel 0 alias for compat
+    channel_keys: Dict[int, List[Tensor]] = field(default_factory=dict)
+    channel_vals: Dict[int, List[Tensor]] = field(default_factory=dict)
     shared_post_norm: bool = False  # Hard invariant: MUST remain False
+
+    def __post_init__(self) -> None:
+        if 0 not in self.channel_keys:
+            self.channel_keys[0] = self.protected_keys
+        else:
+            self.protected_keys = self.channel_keys[0]
+        if 0 not in self.channel_vals:
+            self.channel_vals[0] = self.protected_vals
+        else:
+            self.protected_vals = self.channel_vals[0]
+
+    def keys_for(self, channel_id: int) -> List[Tensor]:
+        if channel_id == 0:
+            self.channel_keys[0] = self.protected_keys
+            return self.protected_keys
+        return self.channel_keys.setdefault(channel_id, [])
+
+    def vals_for(self, channel_id: int) -> List[Tensor]:
+        if channel_id == 0:
+            self.channel_vals[0] = self.protected_vals
+            return self.protected_vals
+        return self.channel_vals.setdefault(channel_id, [])
 
 
 @dataclass
@@ -212,6 +236,16 @@ class Holon:
         self.budget = MoRAMBudget(max_hot_slots=max_hot_slots, hot_slots=1, cold_slots=0)
         self.spawn_count: int = 0
         self.prune_count: int = 0
+        self._rank_cache: Dict[int, int] = {}
+        self._pjoint_cache: Dict[int, Tensor] = {}
+
+    def _invalidate_cache(self, channel_id: int | None = None) -> None:
+        if channel_id is None:
+            self._rank_cache.clear()
+            self._pjoint_cache.clear()
+        else:
+            self._rank_cache.pop(channel_id, None)
+            self._pjoint_cache.pop(channel_id, None)
 
     def attach_tap(self, name: str, d_in: int | None = None, align_r: Tensor | None = None) -> HolonTap:
         """Attach an isolated linear tap (zero shared post-tap normalization)."""
@@ -241,33 +275,69 @@ class Holon:
         tap = self.taps[tap_name]
         return tap.procrustes_scale * (raw_key.to(dtype=torch.float64) @ tap.procrustes_r)
 
-    def read(self, tap_name: str, raw_key: Tensor, channel_id: int = 0) -> Tensor:
+    def read(self, tap_name: str, raw_key: Tensor, channel_id: int | None = 0) -> Tensor:
         """Retrieve memory vector through isolated tap (zero cross-tap norm coupling)."""
         k = self.project_key(tap_name, raw_key)
-        w = self.channels[channel_id].weight
+        if channel_id is None:
+            w = sum(ch.weight for ch in self.channels)
+        else:
+            w = self.channels[channel_id].weight
         return (w @ k.T).T if k.ndim == 2 else (w @ k)
 
-    def _stack_protected_keys(self, exclude_tap: str | None = None) -> Tensor:
+    def _stack_protected_keys(self, exclude_tap: str | None = None, channel_id: int = 0) -> Tensor:
         cols: List[Tensor] = []
         for t_name, tap in self.taps.items():
             if exclude_tap is not None and t_name == exclude_tap:
                 continue
-            for k in tap.protected_keys:
+            for k in tap.keys_for(channel_id):
                 cols.append(k.reshape(self.d_k, 1).to(dtype=torch.float64))
         if not cols:
             return torch.zeros((self.d_k, 0), dtype=torch.float64)
         return torch.cat(cols, dim=1)
 
-    def protected_rank(self) -> int:
-        k_all = self._stack_protected_keys()
+    def _ensure_channel_svd(self, channel_id: int = 0) -> Tuple[int, Tensor]:
+        if channel_id in self._rank_cache and channel_id in self._pjoint_cache:
+            return self._rank_cache[channel_id], self._pjoint_cache[channel_id]
+        k_all = self._stack_protected_keys(channel_id=channel_id)
         if k_all.shape[1] == 0:
-            return 0
-        s = torch.linalg.svdvals(k_all)
-        return int((s > 1e-10 * max(1.0, float(s[0].item()))).sum().item())
+            rk = 0
+            pj = torch.eye(self.d_k, dtype=torch.float64)
+        else:
+            u, s, _ = torch.linalg.svd(k_all, full_matrices=True)
+            rk = int((s > 1e-10 * max(1.0, float(s[0].item()))).sum().item()) if s.numel() > 0 else 0
+            if rk == 0:
+                pj = torch.eye(self.d_k, dtype=torch.float64, device=k_all.device)
+            elif rk >= self.d_k:
+                pj = torch.zeros((self.d_k, self.d_k), dtype=torch.float64, device=k_all.device)
+            else:
+                u_null = u[:, rk:]
+                pj = u_null @ u_null.T
+        self._rank_cache[channel_id] = rk
+        self._pjoint_cache[channel_id] = pj
+        return rk, pj
 
-    def joint_nullspace_projector(self) -> Tensor:
-        """FedAlphaEdit joint intersection nullspace projector across ALL protected taps."""
-        return nullspace_projector(self._stack_protected_keys())
+    def protected_rank(self, channel_id: int = 0) -> int:
+        rk, _ = self._ensure_channel_svd(channel_id)
+        return rk
+
+    def joint_nullspace_projector(self, channel_id: int = 0) -> Tensor:
+        """FedAlphaEdit joint intersection nullspace projector across ALL taps in channel_id."""
+        _, pj = self._ensure_channel_svd(channel_id)
+        return pj
+
+    def _select_active_channel(self, allow_mitosis: bool, surprise_exceeded: bool, gloss: str, source_tag: SourceTag) -> Tuple[int, bool]:
+        """Route default writes to the latest open channel; spawn only when THAT channel hits split_rank_frac."""
+        ch_id = 0
+        if (self.protected_rank(0) / float(self.d_k)) >= self.split_rank_frac:
+            if len(self.channels) > 1:
+                ch_id = len(self.channels) - 1
+            elif allow_mitosis and surprise_exceeded:
+                ch_id = self.auto_mitosis(gloss=gloss or f"nursery_{self.spawn_count + 1}", source_tag=source_tag)
+                return ch_id, True
+        if allow_mitosis and surprise_exceeded and (self.protected_rank(ch_id) / float(self.d_k)) >= self.split_rank_frac:
+            ch_id = self.auto_mitosis(gloss=gloss or f"nursery_{self.spawn_count + 1}", source_tag=source_tag)
+            return ch_id, True
+        return ch_id, False
 
     def write_episode(
         self,
@@ -282,10 +352,15 @@ class Holon:
         surprise_exceeded: bool = True,
         event_boundary_id: int | None = None,
         wave_phase_stamp: Tuple[int, ...] | None = None,
+        key_is_projected: bool = False,
     ) -> Dict[str, object]:
-        """Apply joint-nullspace AlphaEdit / delta-rule write with source-tag quarantine."""
+        """Apply per-channel joint-nullspace AlphaEdit write with source-tag quarantine."""
         self.assert_no_shared_post_tap_norm()
-        k = self.project_key(tap_name, raw_key).reshape(self.d_k)
+        k = (
+            raw_key.to(dtype=torch.float64).reshape(self.d_k)
+            if key_is_projected
+            else self.project_key(tap_name, raw_key).reshape(self.d_k)
+        )
         v = value.to(dtype=torch.float64).reshape(self.d_out)
 
         # Sperber epistemic vigilance quarantine: PARTNER_TESTIMONY / LLM_PROPOSAL never write MATURE_ANCHOR
@@ -303,32 +378,26 @@ class Holon:
                 self.quarantine_episodes = self.quarantine_episodes[-256:]
             return {"status": "QUARANTINED", "channel_id": -1, "spawned": False, "quarantine_idx": len(self.quarantine_episodes) - 1}
 
-        # Check NORACL dual saturation trigger before writing to channel 0
-        rank_now = self.protected_rank()
         spawned = False
-        if (
-            allow_mitosis
-            and channel_id == 0
-            and (rank_now / float(self.d_k)) >= self.split_rank_frac
-            and surprise_exceeded
-        ):
-            channel_id = self.auto_mitosis(gloss=gloss or f"nursery_{self.spawn_count + 1}", source_tag=source_tag)
-            spawned = True
+        if channel_id == 0:
+            channel_id, spawned = self._select_active_channel(allow_mitosis, surprise_exceeded, gloss, source_tag)
 
         ch = self.channels[channel_id]
-        p_joint = self.joint_nullspace_projector()
+        p_joint = self.joint_nullspace_projector(channel_id)
         k_proj = p_joint @ k
         denom = float((k_proj * k_proj).sum().item())
-        if denom > 1e-12:
-            err = v - (ch.weight @ k)
-            # Update lies strictly inside P_joint: Delta_W K_protected == 0 identically
-            delta_w = torch.outer(err, k_proj) / denom
-            ch.weight = ch.weight + delta_w
+        if denom <= 1e-12:
+            return {"status": "RANK_SATURATED", "channel_id": channel_id, "spawned": spawned}
+        err = v - (ch.weight @ k)
+        # Update lies strictly inside P_joint: Delta_W K_protected == 0 identically
+        delta_w = torch.outer(err, k_proj) / denom
+        ch.weight = ch.weight + delta_w
 
         if protect_anchor:
             tap = self.taps[tap_name]
-            tap.protected_keys.append(k.clone())
-            tap.protected_vals.append(v.clone())
+            tap.keys_for(channel_id).append(k.clone())
+            tap.vals_for(channel_id).append(v.clone())
+            self._invalidate_cache(channel_id)
         if gloss and not ch.gloss:
             ch.gloss = gloss
         if event_boundary_id is not None or wave_phase_stamp is not None or gloss:
@@ -459,11 +528,12 @@ class Holon:
         for j in range(k_mat.shape[1]):
             res = self.write_episode(
                 tap_name=tap_name,
-                raw_key=k_mat[:, j] if tap_name not in self.taps else (k_mat[:, j] @ self.taps[tap_name].procrustes_r.T),
+                raw_key=k_mat[:, j],
                 value=v_mat[:, j],
                 protect_anchor=True,
                 allow_mitosis=True,
                 surprise_exceeded=True,
+                key_is_projected=True,
             )
             if res["status"] == "WRITTEN":
                 written += 1
@@ -506,13 +576,14 @@ class Holon:
     ) -> Dict[str, object]:
         """0.85 rank-guarded oblique nullspace forgetting preserving all sibling anchors."""
         tap = self.taps[tap_name]
-        k_target = tap.protected_keys[anchor_idx].reshape(self.d_k)
-        v_target = tap.protected_vals[anchor_idx].reshape(self.d_out)
+        ch_keys = tap.keys_for(channel_id)
+        ch_vals = tap.vals_for(channel_id)
+        k_target = ch_keys[anchor_idx].reshape(self.d_k)
 
-        # Build K_keep containing ALL sibling anchors across ALL taps except the forgotten one
+        # Build K_keep containing ALL sibling anchors across ALL taps in channel_id
         keep_cols: List[Tensor] = []
         for t_name, t_obj in self.taps.items():
-            for i, pk in enumerate(t_obj.protected_keys):
+            for i, pk in enumerate(t_obj.keys_for(channel_id)):
                 if t_name == tap_name and i == anchor_idx:
                     continue
                 keep_cols.append(pk.reshape(self.d_k, 1))
@@ -531,11 +602,12 @@ class Holon:
         k_obl = p_keep @ k_target
         denom = float((k_obl * k_obl).sum().item())
         if denom > 1e-12:
-            # Erase projection of v_target strictly along null(K_keep^T)
+            # Erase W @ k_obl strictly along null(K_keep^T) (avoids ||W||_F blowup on correlated keys)
             ch = self.channels[channel_id]
-            ch.weight = ch.weight - torch.outer(v_target, k_obl) / denom
-        tap.protected_keys.pop(anchor_idx)
-        tap.protected_vals.pop(anchor_idx)
+            ch.weight = ch.weight - torch.outer(ch.weight @ k_obl, k_obl) / denom
+        ch_keys.pop(anchor_idx)
+        ch_vals.pop(anchor_idx)
+        self._invalidate_cache(channel_id)
         self.prune_count += 1
         return {"pre_split": pre_split, "rank_keep": rank_keep, "erased": denom > 1e-12}
 
@@ -611,23 +683,26 @@ class Holon:
         tap_name = str(rec["tap"])
         k = rec["key"].to(dtype=torch.float64).reshape(self.d_k)  # type: ignore[union-attr]
         v = rec["value"].to(dtype=torch.float64).reshape(self.d_out)  # type: ignore[union-attr]
-        rank_now = self.protected_rank()
-        channel_id = 0
-        spawned = False
-        if (rank_now / float(self.d_k)) >= self.split_rank_frac:
-            channel_id = self.auto_mitosis(gloss=str(rec.get("gloss", "certified_llm")), source_tag="SELF_PERCEPT")
-            spawned = True
+        channel_id, spawned = self._select_active_channel(
+            allow_mitosis=True,
+            surprise_exceeded=True,
+            gloss=str(rec.get("gloss", "certified_llm")),
+            source_tag="SELF_PERCEPT",
+        )
 
         ch = self.channels[channel_id]
-        p_joint = self.joint_nullspace_projector()
+        p_joint = self.joint_nullspace_projector(channel_id)
         k_proj = p_joint @ k
         denom = float((k_proj * k_proj).sum().item())
-        if denom > 1e-12:
-            err = v - (ch.weight @ k)
-            ch.weight = ch.weight + torch.outer(err, k_proj) / denom
+        if denom <= 1e-12:
+            rec["status"] = "RANK_SATURATED"
+            return {"status": "RANK_SATURATED", "certified": False, "channel_id": channel_id, "spawned": spawned, "mdl": mdl_info}
+        err = v - (ch.weight @ k)
+        ch.weight = ch.weight + torch.outer(err, k_proj) / denom
         tap = self.taps[tap_name]
-        tap.protected_keys.append(k.clone())
-        tap.protected_vals.append(v.clone())
+        tap.keys_for(channel_id).append(k.clone())
+        tap.vals_for(channel_id).append(v.clone())
+        self._invalidate_cache(channel_id)
         rec["status"] = "CERTIFIED_ANCHOR"
         self.episode_metadata.append(
             {
@@ -745,6 +820,7 @@ class Holon:
         self.spawn_count = int(snap["spawn_count"])  # type: ignore[arg-type]
         self.prune_count = int(snap["prune_count"])  # type: ignore[arg-type]
         self.budget = snap["budget"]  # type: ignore[assignment]
+        self._invalidate_cache()
 
 
 __all__ = [

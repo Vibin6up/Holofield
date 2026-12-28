@@ -532,8 +532,8 @@ class DualMarmosetWorld:
         if not re.match(r"^[a-z][a-z0-9_]{0,23}$", w) or not (1 <= len(clean_parts) <= 6):
             return {"ok": False, "reason": "USE_FORMAT: word := seed1 [seed2 ... up to 6]"}
         self.codec.register_alias(w, tuple(clean_parts))
-        ra = self.lex_a.teach_alias(w, clean_parts)
-        rb = self.lex_b.teach_alias(w, clean_parts)
+        ra = self.lex_a.teach_alias(w, clean_parts, source_tag=src_tag)
+        rb = self.lex_b.teach_alias(w, clean_parts, source_tag=src_tag)
         self.judge.allowed_vocab.add(w)
         self.agent_a.teach_spoken_word(w, clean_parts)
         self.agent_b.teach_spoken_word(w, clean_parts)
@@ -879,6 +879,9 @@ class DualMarmosetWorld:
         vis_res_a: Dict[str, object] = {"disparity": 0.0, "v1_l_sal": 0.25, "v1_r_sal": 0.25, "ventral_sal": 0.25, "dorsal_sal": 0.60, "vis_acc": 0.0, "pixel_vis_objs": [], "pixel_partner_pos": None}
         vis_res_b: Dict[str, object] = {"disparity": 0.0, "v1_l_sal": 0.25, "v1_r_sal": 0.25, "ventral_sal": 0.25, "dorsal_sal": 0.60, "vis_acc": 0.0, "pixel_vis_objs": [], "pixel_partner_pos": None}
         door_is_blue_f = 1.0 if door.color == "blue" else 0.0
+        door_is_locked_f = 1.0 if door.locked else 0.0
+        sw_obj = next((o for o in self.objects if o.kind == "switch"), None)
+        sw_is_locked_f: float | None = (1.0 if sw_obj.locked else 0.0) if sw_obj is not None else None
         if self.brain_a.vision is not None:
             if self.pixel_only:
                 el_a, er_a, _ = render_binocular_eye_views(
@@ -894,6 +897,8 @@ class DualMarmosetWorld:
                 vis_res_a = self.brain_a.observe_binocular_eyes(
                     el_a, er_a, gt_present=gt_a, learn_readout=True, gt_offsets=off_a,
                     door_is_blue=(door_is_blue_f if gt_a.get("door", 0.0) > 0.5 else None),
+                    door_is_locked=(door_is_locked_f if gt_a.get("door", 0.0) > 0.5 else None),
+                    switch_is_locked=(sw_is_locked_f if (sw_is_locked_f is not None and gt_a.get("switch", 0.0) > 0.5) else None),
                     width=float(self.width), height=float(self.height),
                 )
         if self.brain_b.vision is not None:
@@ -911,6 +916,8 @@ class DualMarmosetWorld:
                 vis_res_b = self.brain_b.observe_binocular_eyes(
                     el_b, er_b, gt_present=gt_b, learn_readout=True, gt_offsets=off_b,
                     door_is_blue=(door_is_blue_f if gt_b.get("door", 0.0) > 0.5 else None),
+                    door_is_locked=(door_is_locked_f if gt_b.get("door", 0.0) > 0.5 else None),
+                    switch_is_locked=(sw_is_locked_f if (sw_is_locked_f is not None and gt_b.get("switch", 0.0) > 0.5) else None),
                     width=float(self.width), height=float(self.height),
                 )
 
@@ -924,7 +931,13 @@ class DualMarmosetWorld:
             vis_a = self._visible_objects_for(self.brain_a)
             vis_b = self._visible_objects_for(self.brain_b)
             p_dist = math.hypot(self.brain_a.position[0] - self.brain_b.position[0], self.brain_a.position[1] - self.brain_b.position[1])
-            can_see_partner = (not door.locked) or p_dist <= 2.6
+            across_h_vis = (self.brain_a.position[1] < self.wall_y < self.brain_b.position[1]) or (self.brain_b.position[1] < self.wall_y < self.brain_a.position[1])
+            across_v_vis = self.wall_x is not None and (
+                (self.brain_a.position[0] < self.wall_x < self.brain_b.position[0])
+                or (self.brain_b.position[0] < self.wall_x < self.brain_a.position[0])
+            )
+            blocked_ab_vis = (door.locked and across_h_vis) or (self.gates_locked and across_v_vis)
+            can_see_partner = (not blocked_ab_vis) or p_dist <= 2.6
             partner_a = tuple(self.brain_b.position) if can_see_partner else None
             partner_b = tuple(self.brain_a.position) if can_see_partner else None
         ctx_a, _, targets_a = self.agent_a.update_perception(
@@ -1133,8 +1146,12 @@ class DualMarmosetWorld:
 
         # Cooperative resource barter (allowed whenever no locked wall separates A and B)
         partner_dist = math.hypot(self.brain_a.position[0] - self.brain_b.position[0], self.brain_a.position[1] - self.brain_b.position[1])
-        across_ab = (self.brain_a.position[1] < 2.0 < self.brain_b.position[1]) or (self.brain_b.position[1] < 2.0 < self.brain_a.position[1])
-        can_reach_ab = (not door.locked) or (not across_ab)
+        across_h = (self.brain_a.position[1] < self.wall_y < self.brain_b.position[1]) or (self.brain_b.position[1] < self.wall_y < self.brain_a.position[1])
+        across_v = self.wall_x is not None and (
+            (self.brain_a.position[0] < self.wall_x < self.brain_b.position[0])
+            or (self.brain_b.position[0] < self.wall_x < self.brain_a.position[0])
+        )
+        can_reach_ab = not ((door.locked and across_h) or (self.gates_locked and across_v))
         if self.control_mode != "mute" and can_reach_ab and partner_dist < 3.4:
             if self.agent_a.belief.partner_needs_food:
                 if self.brain_b.drives.hunger > 0.18:
@@ -1189,13 +1206,17 @@ class DualMarmosetWorld:
         ):
             self._ticks_since_progress = 0
             if self.llm_bridge.cfg.enabled:
-                lex_h = self.brain_a.holons.get("LexicalSemanticHolon")
+                lex_h = br.holons.get("LexicalSemanticHolon")
                 if lex_h is not None:
                     cert_res = self.llm_bridge.verify_and_certify_latest(
-                        lex_h, delta_surprise=0.85, step=t, ledger=self.brain_a.evidence_ledger
+                        lex_h,
+                        delta_surprise=0.85,
+                        step=t,
+                        ledger=br.evidence_ledger,
+                        agent_name=br.name,
                     )
                     if cert_res.get("certified"):
-                        self.milestones.append({"step": t, "text": "ADVISOR PROPOSAL CERTIFIED -> MATURE_ANCHOR"})
+                        self.milestones.append({"step": t, "text": f"{br.name} ADVISOR PROPOSAL CERTIFIED -> MATURE_ANCHOR"})
                         if len(self.milestones) > 100:
                             self.milestones = self.milestones[-100:]
         else:
@@ -1275,7 +1296,10 @@ class DualMarmosetWorld:
         grounded_acc = (sum(self._stage_hits[-16:]) / len(self._stage_hits[-16:])) if self._stage_hits else (
             float(self._total_hits) / float(max(1, self._total_attempts))
         )
-        ledger_ok = self.brain_a.evidence_ledger.verify_chain()[0] and self.brain_b.evidence_ledger.verify_chain()[0]
+        if self.step_num % 256 == 0:
+            ledger_ok = self.brain_a.evidence_ledger.verify_chain()[0] and self.brain_b.evidence_ledger.verify_chain()[0]
+        else:
+            ledger_ok = self.brain_a.evidence_ledger.verify_chain_fast()[0] and self.brain_b.evidence_ledger.verify_chain_fast()[0]
         frame = {
             "step": self.step_num,
             "stage": self.stage,
