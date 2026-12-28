@@ -52,7 +52,7 @@ PRIM_SLATTED_FENCE: int = 4
 PRIM_RAMP: int = 5
 PRIM_PARTNER_HEAD: int = 6
 
-MAX_PRIMS: int = 16
+MAX_PRIMS: int = 32
 FLAG_SOLID: int = 1
 FLAG_CLIMBABLE: int = 2
 FLAG_ANIMATE: int = 4
@@ -252,12 +252,15 @@ if _HAS_WARP:
         prim_data: wp.array3d(dtype=float),
         b: int,
         p: int,
+        ignore_group: int,
     ) -> wp.vec4:
         kind = int(prim_data[b, p, 0] + 0.5)
         if kind == 0:
             return wp.vec4(-1.0, 0.0, 1.0, 0.0)
         flags = int(prim_data[b, p, 11] + 0.5)
         if (flags & 8) == 0:
+            return wp.vec4(-1.0, 0.0, 1.0, 0.0)
+        if ignore_group > 0 and int(prim_data[b, p, 15] + 0.5) == ignore_group:
             return wp.vec4(-1.0, 0.0, 1.0, 0.0)
         c = wp.vec3(prim_data[b, p, 1], prim_data[b, p, 2], prim_data[b, p, 3])
         he = wp.vec3(prim_data[b, p, 4], prim_data[b, p, 5], prim_data[b, p, 6])
@@ -285,6 +288,7 @@ if _HAS_WARP:
         tan_half_fov: float,
         eye_baseline: float,
         room_h: float,
+        ignore_group: int,
     ):
         tid = wp.tid()
         hw = H * W
@@ -340,13 +344,13 @@ if _HAS_WARP:
         bnx = float(0.0)
         bny = float(1.0)
         bnz = float(0.0)
-        hit_kind = 0
-        hit_p = -1
+        hit_kind = int(0)
+        hit_p = int(-1)
         alb_r = float(0.35)
         alb_g = float(0.37)
         alb_b = float(0.40)
-        tex_id = 0
-        emissive = 0
+        tex_id = int(0)
+        emissive = int(0)
 
         if rd[1] < -1.0e-5:
             tf = (0.0 - ro[1]) / rd[1]
@@ -399,9 +403,9 @@ if _HAS_WARP:
                 alb_g = 0.49
                 alb_b = 0.52
 
-        # Intersect up to 16 dynamic primitives
-        for p in range(16):
-            h = _wp_hit_prim(ro, rd, prim_data, b, p)
+        # Intersect up to 32 dynamic primitives
+        for p in range(32):
+            h = _wp_hit_prim(ro, rd, prim_data, b, p, ignore_group)
             if h[0] > 0.01 and h[0] < best_t:
                 best_t = h[0]
                 bnx = h[1]
@@ -460,9 +464,9 @@ if _HAS_WARP:
         shadow = float(1.0)
         if ndotl > 0.001 and emissive == 0:
             sro = hp_pos + hn * 0.025
-            for p in range(16):
+            for p in range(32):
                 if p != hit_p:
-                    sh = _wp_hit_prim(sro, ldir, prim_data, b, p)
+                    sh = _wp_hit_prim(sro, ldir, prim_data, b, p, 0)
                     if sh[0] > 0.01 and sh[0] < dist_l - 0.03:
                         shadow = 0.18
                         break
@@ -480,6 +484,186 @@ if _HAS_WARP:
         out_rgb[rgb_base + 1] = out_g
         out_rgb[rgb_base + 2] = out_b
         out_depth[tid] = best_t
+
+    @wp.kernel
+    def render_mono_camera_warp_kernel(
+        prim_data: wp.array3d(dtype=float),
+        lights: wp.array2d(dtype=float),
+        out_rgb: wp.array(dtype=float),
+        b: int,
+        H: int,
+        W: int,
+        pos_x: float,
+        pos_y: float,
+        pos_z: float,
+        yaw: float,
+        pitch: float,
+        gamma_fov: float,
+        tan_half_fov: float,
+        room_hw: float,
+        room_hd: float,
+        room_h: float,
+        ignore_group: int,
+    ):
+        tid = wp.tid()
+        iy = tid // W
+        ix = tid - iy * W
+        if iy >= H:
+            return
+
+        xi_x = (2.0 * (float(ix) + 0.5) / float(W)) - 1.0
+        xi_y = (2.0 * (float(iy) + 0.5) / float(H)) - 1.0
+        if gamma_fov > 1.0e-4:
+            inv_s = 1.0 / _wp_sinh(gamma_fov)
+            u = _wp_sinh(gamma_fov * xi_x) * inv_s
+            v = _wp_sinh(gamma_fov * xi_y) * inv_s
+        else:
+            u = xi_x
+            v = xi_y
+
+        aspect = float(W) / wp.max(1.0, float(H))
+        hy = 0.5 * yaw
+        hp = 0.5 * pitch
+        q_cam = _wp_qmul(wp.cos(hy), 0.0, wp.sin(hy), 0.0, wp.cos(hp), wp.sin(hp), 0.0, 0.0)
+        ro = wp.vec3(pos_x, pos_y, pos_z)
+        ray_local = wp.normalize(wp.vec3(u * tan_half_fov * aspect, -v * tan_half_fov, 1.0))
+        rd = wp.normalize(_wp_qrot(q_cam[0], q_cam[1], q_cam[2], q_cam[3], ray_local))
+
+        best_t = float(1.0e20)
+        bnx = float(0.0)
+        bny = float(1.0)
+        bnz = float(0.0)
+        hit_kind = int(0)
+        hit_p = int(-1)
+        alb_r = float(0.35)
+        alb_g = float(0.37)
+        alb_b = float(0.40)
+        tex_id = int(0)
+        emissive = int(0)
+
+        if rd[1] < -1.0e-5:
+            tf = (0.0 - ro[1]) / rd[1]
+            if tf > 0.01 and tf < best_t:
+                best_t = tf
+                bnx = 0.0
+                bny = 1.0
+                bnz = 0.0
+                hit_kind = 100
+                tex_id = 1
+                alb_r = 0.34
+                alb_g = 0.36
+                alb_b = 0.38
+        elif rd[1] > 1.0e-5:
+            tc = (room_h - ro[1]) / rd[1]
+            if tc > 0.01 and tc < best_t:
+                best_t = tc
+                bnx = 0.0
+                bny = -1.0
+                bnz = 0.0
+                hit_kind = 101
+                tex_id = 0
+                alb_r = 0.48
+                alb_g = 0.50
+                alb_b = 0.54
+
+        if wp.abs(rd[0]) > 1.0e-5:
+            tx = wp.where(rd[0] > 0.0, (room_hw - ro[0]) / rd[0], (-room_hw - ro[0]) / rd[0])
+            if tx > 0.01 and tx < best_t:
+                best_t = tx
+                bnx = wp.where(rd[0] > 0.0, -1.0, 1.0)
+                bny = 0.0
+                bnz = 0.0
+                hit_kind = 102
+                tex_id = 3
+                alb_r = 0.52
+                alb_g = 0.50
+                alb_b = 0.48
+
+        if wp.abs(rd[2]) > 1.0e-5:
+            tz = wp.where(rd[2] > 0.0, (room_hd - ro[2]) / rd[2], (-room_hd - ro[2]) / rd[2])
+            if tz > 0.01 and tz < best_t:
+                best_t = tz
+                bnx = 0.0
+                bny = 0.0
+                bnz = wp.where(rd[2] > 0.0, -1.0, 1.0)
+                hit_kind = 103
+                tex_id = 3
+                alb_r = 0.46
+                alb_g = 0.49
+                alb_b = 0.52
+
+        for p in range(32):
+            h = _wp_hit_prim(ro, rd, prim_data, b, p, ignore_group)
+            if h[0] > 0.01 and h[0] < best_t:
+                best_t = h[0]
+                bnx = h[1]
+                bny = h[2]
+                bnz = h[3]
+                hit_p = p
+                hit_kind = int(prim_data[b, p, 0] + 0.5)
+                alb_r = prim_data[b, p, 7]
+                alb_g = prim_data[b, p, 8]
+                alb_b = prim_data[b, p, 9]
+                tex_id = int(prim_data[b, p, 10] + 0.5)
+                flags_p = int(prim_data[b, p, 11] + 0.5)
+                emissive = flags_p & 16
+
+        hp_pos = ro + rd * best_t
+        hn = wp.vec3(bnx, bny, bnz)
+
+        if tex_id == 1:
+            ck = (int(wp.floor(hp_pos[0] * 1.5)) + int(wp.floor(hp_pos[2] * 1.5))) & 1
+            mult = wp.where(ck == 0, 0.78, 1.12)
+            alb_r = alb_r * mult
+            alb_g = alb_g * mult
+            alb_b = alb_b * mult
+        elif tex_id == 2:
+            grain = 0.90 + 0.14 * wp.sin(hp_pos[1] * 18.0 + hp_pos[0] * 5.0)
+            alb_r = alb_r * grain
+            alb_g = alb_g * grain
+            alb_b = alb_b * grain
+        elif tex_id == 3:
+            sp = 0.92 + 0.10 * wp.sin(hp_pos[0] * 9.0) * wp.cos(hp_pos[1] * 9.0 + hp_pos[2] * 9.0)
+            alb_r = alb_r * sp
+            alb_g = alb_g * sp
+            alb_b = alb_b * sp
+
+        if hit_kind == 6 and hit_p >= 0:
+            pc = wp.vec3(prim_data[b, hit_p, 1], prim_data[b, hit_p, 2], prim_data[b, hit_p, 3])
+            pr = prim_data[b, hit_p, 4]
+            pyaw = prim_data[b, hit_p, 12]
+            ppitch = prim_data[b, hit_p, 13]
+            ld = wp.normalize(hp_pos - pc)
+            cp = wp.cos(ppitch)
+            gaze_dir = wp.vec3(wp.sin(pyaw) * cp, wp.sin(ppitch), wp.cos(pyaw) * cp)
+            if wp.dot(ld, gaze_dir) > 0.86 and pr > 0.01:
+                alb_r = 0.08
+                alb_g = 0.10
+                alb_b = 0.12
+
+        lpos = wp.vec3(lights[b, 0], lights[b, 1], lights[b, 2])
+        to_l = lpos - hp_pos
+        dist_l = wp.length(to_l)
+        ldir = to_l / wp.max(dist_l, 1.0e-5)
+        ndotl = wp.max(0.0, wp.dot(hn, ldir))
+        shadow = float(1.0)
+        if ndotl > 0.001 and emissive == 0:
+            sro = hp_pos + hn * 0.025
+            for p in range(32):
+                if p != hit_p:
+                    sh = _wp_hit_prim(sro, ldir, prim_data, b, p, 0)
+                    if sh[0] > 0.01 and sh[0] < dist_l - 0.03:
+                        shadow = 0.18
+                        break
+
+        amb = lights[b, 6]
+        illum = amb + shadow * ndotl
+        if emissive != 0:
+            illum = 1.15
+        rgb_base = tid * 3
+        out_rgb[rgb_base + 0] = wp.clamp(alb_r * lights[b, 3] * illum, 0.0, 1.0)
+        out_rgb[rgb_base + 1] = wp.clamp(alb_g * lights[b, 4] * illum, 0.0, 1.0)
+        out_rgb[rgb_base + 2] = wp.clamp(alb_b * lights[b, 5] * illum, 0.0, 1.0)
 
     @wp.kernel
     def step_3d_physics_warp_kernel(
@@ -529,7 +713,7 @@ if _HAS_WARP:
 
         # Collision sliding & ramp height query
         floor_y = float(0.0)
-        for p in range(16):
+        for p in range(32):
             kind = int(prim_data[b, p, 0] + 0.5)
             flags = int(prim_data[b, p, 11] + 0.5)
             if kind == 0 or (flags & 8) == 0:
@@ -643,6 +827,7 @@ def _render_stereo_3d_torch(
     tan_half_fov: float = 0.72,
     eye_baseline: float = 0.065,
     room_h: float = 2.6,
+    ignore_group: int = 0,
 ) -> Tuple[Tensor, Tensor]:
     """Exact PyTorch fallback matching `render_stereo_3d_warp_kernel`."""
     B = prim_data.shape[0]
@@ -736,6 +921,9 @@ def _render_stereo_3d_torch(
             kind = (pd[:, 0] + 0.5).long()
             flags = (pd[:, 11] + 0.5).long()
             vis = (kind > 0) & ((flags & FLAG_VISIBLE) != 0)
+            if ignore_group > 0:
+                grp = (pd[:, 15] + 0.5).long()
+                vis = vis & (grp != int(ignore_group))
             if not bool(vis.any()):
                 continue
             c = pd[:, 1:4][:, None, None, :].expand(B, height, width, 3)
@@ -854,6 +1042,9 @@ def _render_stereo_3d_torch(
             kind = (pd[:, 0] + 0.5).long()
             flags = (pd[:, 11] + 0.5).long()
             vis = (kind > 0) & ((flags & FLAG_VISIBLE) != 0)
+            if ignore_group > 0:
+                grp = (pd[:, 15] + 0.5).long()
+                vis = vis & (grp != int(ignore_group))
             if not bool(vis.any()):
                 continue
             not_self = (best_p != p) & vis[:, None, None]
@@ -1159,7 +1350,7 @@ class WarpWorld3D:
                 eye_height=self.eye_height,
             )
 
-    def _render_internal(self) -> Tuple[Tensor, Tensor]:
+    def _render_internal(self, ignore_group: int = 0) -> Tuple[Tensor, Tensor]:
         if self.use_warp:
             total = self.batch_size * 2 * self.height * self.width
             wp.launch(
@@ -1178,6 +1369,7 @@ class WarpWorld3D:
                     self.tan_half_fov,
                     self.eye_baseline,
                     self.room_h,
+                    int(ignore_group),
                 ],
                 device=self._wp_dev,
             )
@@ -1192,20 +1384,226 @@ class WarpWorld3D:
             tan_half_fov=self.tan_half_fov,
             eye_baseline=self.eye_baseline,
             room_h=self.room_h,
+            ignore_group=int(ignore_group),
         )
         self._rgb_buf.copy_(rgb)
         self._depth_buf.copy_(depth)
         return self._rgb_buf, self._depth_buf
 
-    def render_binocular(self) -> Tuple[Tensor, Tensor]:
+    def render_binocular(self, ignore_group: int = 0) -> Tuple[Tensor, Tensor]:
         """Return `(eye_l, eye_r)` each `(B, H, W, 3)` FP32 in [0, 1] (zero depth/oracle leak)."""
-        rgb, _ = self._render_internal()
+        rgb, _ = self._render_internal(ignore_group=ignore_group)
         return rgb[:, 0].contiguous(), rgb[:, 1].contiguous()
 
-    def render_audit_depth(self) -> Tuple[Tensor, Tensor]:
+    def render_audit_depth(self, ignore_group: int = 0) -> Tuple[Tensor, Tensor]:
         """Audit-only metric depth `(depth_l, depth_r)` (blocked by `StrictPixelProxy`)."""
-        _, depth = self._render_internal()
+        _, depth = self._render_internal(ignore_group=ignore_group)
         return depth[:, 0].contiguous(), depth[:, 1].contiguous()
+
+    def render_camera(
+        self,
+        pos: Tuple[float, float, float],
+        yaw: float,
+        pitch: float,
+        *,
+        width: int = 320,
+        height: int = 200,
+        gamma_fov: float = 0.0,
+        tan_half_fov: float = 0.72,
+        ignore_group: int = 0,
+        room_idx: int = 0,
+    ) -> Tensor:
+        """Render a single `(H, W, 3)` spectator/visitor camera (outside StrictPixelProxy)."""
+        H, W = int(height), int(width)
+        b = int(room_idx)
+        out = torch.empty((H, W, 3), device=self.device, dtype=torch.float32)
+        if self.use_warp:
+            wp.launch(
+                kernel=render_mono_camera_warp_kernel,
+                dim=H * W,
+                inputs=[
+                    wp.from_torch(self.prim_data),
+                    wp.from_torch(self.lights),
+                    wp.from_torch(out.view(-1)),
+                    b,
+                    H,
+                    W,
+                    float(pos[0]),
+                    float(pos[1]),
+                    float(pos[2]),
+                    float(yaw),
+                    float(pitch),
+                    float(gamma_fov),
+                    float(tan_half_fov),
+                    self.room_half_w,
+                    self.room_half_d,
+                    self.room_h,
+                    int(ignore_group),
+                ],
+                device=self._wp_dev,
+            )
+            return out
+
+        # PyTorch CPU/fallback renderer (respects aspect ratio + ignore_group)
+        dev = self.device
+        dt = torch.float32
+        aspect = float(W) / max(1.0, float(H))
+        xi_x = torch.linspace(-1.0 + 1.0 / W, 1.0 - 1.0 / W, W, device=dev, dtype=dt)
+        xi_y = torch.linspace(-1.0 + 1.0 / H, 1.0 - 1.0 / H, H, device=dev, dtype=dt)
+        if gamma_fov > 1e-4:
+            inv_s = 1.0 / math.sinh(gamma_fov)
+            u = torch.sinh(gamma_fov * xi_x) * inv_s
+            v = torch.sinh(gamma_fov * xi_y) * inv_s
+        else:
+            u, v = xi_x, xi_y
+        gv, gu = torch.meshgrid(v, u, indexing="ij")
+        ray_local = torch.stack([gu * tan_half_fov * aspect, -gv * tan_half_fov, torch.ones_like(gu)], dim=-1)
+        ray_local = ray_local / ray_local.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+
+        hy, hp = 0.5 * float(yaw), 0.5 * float(pitch)
+        q_yaw = torch.tensor([math.cos(hy), 0.0, math.sin(hy), 0.0], device=dev, dtype=dt)
+        q_pitch = torch.tensor([math.cos(hp), math.sin(hp), 0.0, 0.0], device=dev, dtype=dt)
+        q_cam = _qmul_torch(q_yaw, q_pitch).view(1, 1, 4).expand(H, W, 4)
+        ro = torch.tensor(pos, device=dev, dtype=dt).view(1, 1, 3).expand(H, W, 3)
+        rd = _qrot_torch(q_cam, ray_local)
+        rd = rd / rd.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+
+        pd_b = self.prim_data[b : b + 1]
+        lt_b = self.lights[b : b + 1]
+        # Reuse stereo fallback geometry via single-eye dummy agent pose isn't aspect-aware; do concise vectorized pass
+        best_t = torch.full((H, W), 1e20, device=dev, dtype=dt)
+        best_n = torch.zeros((H, W, 3), device=dev, dtype=dt)
+        best_n[..., 1] = 1.0
+        best_alb = torch.full((H, W, 3), 0.35, device=dev, dtype=dt)
+        best_tex = torch.zeros((H, W), device=dev, dtype=torch.long)
+        best_kind = torch.zeros((H, W), device=dev, dtype=torch.long)
+        best_p = torch.full((H, W), -1, device=dev, dtype=torch.long)
+        best_emissive = torch.zeros((H, W), device=dev, dtype=torch.bool)
+
+        tf = torch.where(rd[..., 1] < -1e-5, -ro[..., 1] / rd[..., 1].clamp_max(-1e-5), torch.full_like(best_t, 1e20))
+        mf = (tf > 0.01) & (tf < best_t)
+        best_t = torch.where(mf, tf, best_t)
+        best_n = torch.where(mf[..., None], torch.tensor([0.0, 1.0, 0.0], device=dev, dtype=dt), best_n)
+        best_alb = torch.where(mf[..., None], torch.tensor([0.34, 0.36, 0.38], device=dev, dtype=dt), best_alb)
+        best_tex = torch.where(mf, torch.ones_like(best_tex), best_tex)
+
+        tc = torch.where(rd[..., 1] > 1e-5, (self.room_h - ro[..., 1]) / rd[..., 1].clamp_min(1e-5), torch.full_like(best_t, 1e20))
+        mc = (tc > 0.01) & (tc < best_t)
+        best_t = torch.where(mc, tc, best_t)
+        best_n = torch.where(mc[..., None], torch.tensor([0.0, -1.0, 0.0], device=dev, dtype=dt), best_n)
+        best_alb = torch.where(mc[..., None], torch.tensor([0.48, 0.50, 0.54], device=dev, dtype=dt), best_alb)
+        best_tex = torch.where(mc, torch.zeros_like(best_tex), best_tex)
+
+        sx = torch.where(rd[..., 0].abs() < 1e-5, torch.full_like(rd[..., 0], 1e-5), rd[..., 0])
+        tx = torch.where(rd[..., 0] > 0, (self.room_half_w - ro[..., 0]) / sx, (-self.room_half_w - ro[..., 0]) / sx)
+        mx = (rd[..., 0].abs() > 1e-5) & (tx > 0.01) & (tx < best_t)
+        nx_w = torch.stack([torch.where(rd[..., 0] > 0, -1.0, 1.0), torch.zeros_like(tx), torch.zeros_like(tx)], dim=-1)
+        best_t = torch.where(mx, tx, best_t)
+        best_n = torch.where(mx[..., None], nx_w, best_n)
+        best_alb = torch.where(mx[..., None], torch.tensor([0.52, 0.50, 0.48], device=dev, dtype=dt), best_alb)
+        best_tex = torch.where(mx, torch.full_like(best_tex, 3), best_tex)
+
+        sz = torch.where(rd[..., 2].abs() < 1e-5, torch.full_like(rd[..., 2], 1e-5), rd[..., 2])
+        tz = torch.where(rd[..., 2] > 0, (self.room_half_d - ro[..., 2]) / sz, (-self.room_half_d - ro[..., 2]) / sz)
+        mz = (rd[..., 2].abs() > 1e-5) & (tz > 0.01) & (tz < best_t)
+        nz_w = torch.stack([torch.zeros_like(tz), torch.zeros_like(tz), torch.where(rd[..., 2] > 0, -1.0, 1.0)], dim=-1)
+        best_t = torch.where(mz, tz, best_t)
+        best_n = torch.where(mz[..., None], nz_w, best_n)
+        best_alb = torch.where(mz[..., None], torch.tensor([0.46, 0.49, 0.52], device=dev, dtype=dt), best_alb)
+        best_tex = torch.where(mz, torch.full_like(best_tex, 3), best_tex)
+
+        for p in range(pd_b.shape[1]):
+            pd = pd_b[0, p]
+            kind = int(pd[0].item() + 0.5)
+            flags = int(pd[11].item() + 0.5)
+            if kind == 0 or (flags & FLAG_VISIBLE) == 0:
+                continue
+            if ignore_group > 0 and int(pd[15].item() + 0.5) == int(ignore_group):
+                continue
+            c = pd[1:4].view(1, 1, 3).expand(H, W, 3)
+            he = pd[4:7].view(1, 1, 3).expand(H, W, 3)
+            t_hit = torch.full_like(best_t, 1e20)
+            n_hit = torch.zeros_like(best_n)
+            n_hit[..., 1] = 1.0
+            if kind in (PRIM_SPHERE, PRIM_PARTNER_HEAD):
+                oc = ro - c
+                b_ = (oc * rd).sum(dim=-1)
+                r_ = float(pd[4].item())
+                disc = b_ * b_ - ((oc * oc).sum(dim=-1) - r_ * r_)
+                sq = torch.sqrt(disc.clamp_min(0.0))
+                t0, t1 = -b_ - sq, -b_ + sq
+                ts = torch.where(t0 > 0.01, t0, torch.where(t1 > 0.01, t1, torch.full_like(t0, 1e20)))
+                valid = disc >= 0.0
+                ps = ro + rd * ts[..., None]
+                ns = (ps - c) / max(r_, 1e-6)
+                t_hit = torch.where(valid, ts, t_hit)
+                n_hit = torch.where(valid[..., None], ns, n_hit)
+            elif kind in (PRIM_BOX, PRIM_RAMP):
+                t_hit, n_hit = _hit_aabb_torch(ro, rd, c, he)
+            elif kind == PRIM_CYLINDER:
+                ox, oz = ro[..., 0] - c[..., 0], ro[..., 2] - c[..., 2]
+                r_, hh = float(pd[4].item()), float(pd[5].item())
+                a = rd[..., 0] ** 2 + rd[..., 2] ** 2
+                bc = ox * rd[..., 0] + oz * rd[..., 2]
+                cc = ox * ox + oz * oz - r_ * r_
+                disc = bc * bc - a * cc
+                sq = torch.sqrt(disc.clamp_min(0.0))
+                t0 = (-bc - sq) / a.clamp_min(1e-8)
+                py0 = ro[..., 1] + rd[..., 1] * t0
+                ok_s = (a > 1e-8) & (disc >= 0.0) & (t0 > 0.01) & ((py0 - c[..., 1]).abs() <= hh)
+                t_hit = torch.where(ok_s, t0, t_hit)
+                n_hit = torch.where(ok_s[..., None], torch.stack([(ox + rd[..., 0] * t0) / max(r_, 1e-6), torch.zeros_like(t0), (oz + rd[..., 2] * t0) / max(r_, 1e-6)], dim=-1), n_hit)
+                t_top = (c[..., 1] + hh - ro[..., 1]) / torch.where(rd[..., 1].abs() < 1e-7, torch.full_like(rd[..., 1], 1e-7), rd[..., 1])
+                pxt, pzt = ro[..., 0] + rd[..., 0] * t_top - c[..., 0], ro[..., 2] + rd[..., 2] * t_top - c[..., 2]
+                ok_t = (rd[..., 1].abs() > 1e-7) & (t_top > 0.01) & (t_top < t_hit) & (pxt * pxt + pzt * pzt <= r_ * r_)
+                t_hit = torch.where(ok_t, t_top, t_hit)
+                n_hit = torch.where(ok_t[..., None], torch.tensor([0.0, 1.0, 0.0], device=dev, dtype=dt), n_hit)
+            elif kind == PRIM_SLATTED_FENCE:
+                sp_ = float(pd[14].item())
+                period = sp_ if sp_ > 0.05 else (2.0 * float(pd[4].item())) / 7.0
+                for si in range(7):
+                    sx = float(pd[1].item()) - float(pd[4].item()) + (si + 0.5) * period
+                    if sx <= float(pd[1].item()) + float(pd[4].item()) + 0.01:
+                        sc = torch.tensor([sx, float(pd[2].item()), float(pd[3].item())], device=dev, dtype=dt).view(1, 1, 3).expand(H, W, 3)
+                        she = torch.tensor([0.24 * period, float(pd[5].item()), float(pd[6].item())], device=dev, dtype=dt).view(1, 1, 3).expand(H, W, 3)
+                        tsl, nsl = _hit_aabb_torch(ro, rd, sc, she)
+                        better = (tsl > 0.01) & (tsl < t_hit)
+                        t_hit = torch.where(better, tsl, t_hit)
+                        n_hit = torch.where(better[..., None], nsl, n_hit)
+            take = (t_hit > 0.01) & (t_hit < best_t)
+            best_t = torch.where(take, t_hit, best_t)
+            best_n = torch.where(take[..., None], n_hit, best_n)
+            best_alb = torch.where(take[..., None], pd[7:10].view(1, 1, 3), best_alb)
+            best_tex = torch.where(take, int(pd[10].item() + 0.5), best_tex)
+            best_kind = torch.where(take, kind, best_kind)
+            best_p = torch.where(take, p, best_p)
+            best_emissive = torch.where(take, (flags & FLAG_EMISSIVE) != 0, best_emissive)
+
+        hp_pos = ro + rd * best_t[..., None]
+        ck = (torch.floor(hp_pos[..., 0] * 1.5).long() + torch.floor(hp_pos[..., 2] * 1.5).long()) & 1
+        m1 = torch.where(ck == 0, 0.78, 1.12)
+        m2 = 0.90 + 0.14 * torch.sin(hp_pos[..., 1] * 18.0 + hp_pos[..., 0] * 5.0)
+        m3 = 0.92 + 0.10 * torch.sin(hp_pos[..., 0] * 9.0) * torch.cos(hp_pos[..., 1] * 9.0 + hp_pos[..., 2] * 9.0)
+        tex_m = torch.where(best_tex == 1, m1, torch.where(best_tex == 2, m2, torch.where(best_tex == 3, m3, torch.ones_like(m1))))
+        best_alb = best_alb * tex_m[..., None]
+
+        is_ph = best_kind == PRIM_PARTNER_HEAD
+        if bool(is_ph.any()):
+            p_g = pd_b[0][best_p.clamp_min(0)]
+            ld = hp_pos - p_g[..., 1:4]
+            ld = ld / ld.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+            pyaw, ppitch = p_g[..., 12], p_g[..., 13]
+            cp = torch.cos(ppitch)
+            gaze_dir = torch.stack([torch.sin(pyaw) * cp, torch.sin(ppitch), torch.cos(pyaw) * cp], dim=-1)
+            best_alb = torch.where((is_ph & ((ld * gaze_dir).sum(dim=-1) > 0.86))[..., None], torch.tensor([0.08, 0.10, 0.12], device=dev, dtype=dt), best_alb)
+
+        lpos = lt_b[0, 0:3].view(1, 1, 3)
+        to_l = lpos - hp_pos
+        dist_l = to_l.norm(dim=-1).clamp_min(1e-5)
+        ldir = to_l / dist_l[..., None]
+        ndotl = (best_n * ldir).sum(dim=-1).clamp_min(0.0)
+        illum = torch.where(best_emissive, torch.full_like(ndotl, 1.15), float(lt_b[0, 6].item()) + ndotl)
+        return (best_alb * lt_b[0, 3:6].view(1, 1, 3) * illum[..., None]).clamp(0.0, 1.0)
 
     def as_pixel_proxy(self) -> StrictPixelProxy:
         """Return a read-only `StrictPixelProxy` blocking all symbolic/oracle/depth access."""

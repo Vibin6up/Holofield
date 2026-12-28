@@ -1,0 +1,849 @@
+# Copyright 2026 Vibin6up
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Phase 2C interactive 3D Observatory Portal for visiting & talking to marmosets.
+
+Launch:
+  python3 -m holofield.observatory --web --world 3d --lan --port 8766
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import math
+import secrets
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Dict, List, Literal, Optional, Tuple
+from urllib.parse import urlparse
+
+import torch
+from torch import Tensor
+
+from holofield.avatars3d import (
+    MARMOSET_PRIM_COUNT,
+    VISITOR_PRIM_COUNT,
+    HumanVisitorAvatar3D,
+    MarmosetAvatar3D,
+    _set_prim,
+    encode_rgb_png,
+)
+from holofield.marmoset_world import DualMarmosetWorld
+from holofield.warp_world3d import (
+    FLAG_CLIMBABLE,
+    FLAG_EMISSIVE,
+    FLAG_SOLID,
+    FLAG_VISIBLE,
+    MAX_PRIMS,
+    PRIM_BOX,
+    PRIM_CYLINDER,
+    PRIM_RAMP,
+    PRIM_SLATTED_FENCE,
+    PRIM_SPHERE,
+    WarpWorld3D,
+    has_warp_cuda,
+)
+
+CameraMode = Literal["spectator", "visitor", "eye_a", "eye_b"]
+
+SLOT_MARM_A = 0
+SLOT_MARM_B = SLOT_MARM_A + MARMOSET_PRIM_COUNT  # 7
+SLOT_VISITOR = SLOT_MARM_B + MARMOSET_PRIM_COUNT  # 14
+SLOT_OBJECTS = SLOT_VISITOR + VISITOR_PRIM_COUNT  # 19 (19..31 = 13 interactive objects)
+
+
+def _is_private_client(ip_str: str) -> bool:
+    raw = ip_str.strip()
+    if raw.startswith("::ffff:"):
+        raw = raw[7:]
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return False
+    return bool(addr.is_loopback or addr.is_private)
+
+
+def _clamp_angle_diff(target: float, current: float) -> float:
+    return (target - current + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def _upscale_nearest(img_hwc: Tensor, scale: int) -> Tensor:
+    s = max(1, int(scale))
+    return img_hwc.repeat_interleave(s, dim=0).repeat_interleave(s, dim=1)
+
+
+class InteractiveWorld3D:
+    """Live 3D room hosting two articulated marmosets, a Human Visitor avatar & chat."""
+
+    def __init__(
+        self,
+        seed: int = 20261227,
+        device: str | None = None,
+        checkpoint_dir: str | Path | None = None,
+        llm_config: object | None = None,
+        enable_rule_flips: bool = False,
+        pragmatic_only: bool = False,
+    ) -> None:
+        self.seed = int(seed)
+        if device is None:
+            dev = "cuda" if has_warp_cuda() else "cpu"
+        else:
+            dev = device
+        self.world = WarpWorld3D(
+            batch_size=1,
+            height=32,
+            width=32,
+            gamma_fov=1.6,
+            room_half_w=3.2,
+            room_half_d=3.2,
+            room_h=2.7,
+            device=dev,
+            use_warp=(dev == "cuda" and has_warp_cuda()),
+            seed=self.seed,
+        )
+        self.brain_world = DualMarmosetWorld(
+            seed=self.seed,
+            checkpoint_dir=checkpoint_dir,
+            enable_rule_flips=enable_rule_flips,
+            pragmatic_only=pragmatic_only,
+            llm_config=llm_config,  # type: ignore[arg-type]
+        )
+        self.cct_kelvin: float = 5500.0
+        self.camera_mode: CameraMode = "spectator"
+        self.cam_pos: Tuple[float, float, float] = (0.0, 1.35, -2.55)
+        self.cam_yaw: float = 0.0
+        self.cam_pitch: float = -0.26
+
+        self.marm_a = MarmosetAvatar3D(
+            name="Marmoset-A",
+            owner_group=1,
+            pos=(-0.78, 0.0, 0.72),
+            body_yaw=math.pi * 0.85,
+            fur_rgb=(0.64, 0.46, 0.30),
+            face_rgb=(0.79, 0.65, 0.53),
+            tail_rgb=(0.42, 0.34, 0.28),
+        )
+        self.marm_b = MarmosetAvatar3D(
+            name="Marmoset-B",
+            owner_group=2,
+            pos=(0.82, 0.0, 0.78),
+            body_yaw=-math.pi * 0.85,
+            fur_rgb=(0.58, 0.54, 0.64),
+            face_rgb=(0.80, 0.70, 0.66),
+            tail_rgb=(0.40, 0.36, 0.46),
+        )
+        self.visitor = HumanVisitorAvatar3D(
+            present=False,
+            owner_group=3,
+            pos=(0.0, 0.88, -1.75),
+            yaw=0.0,
+            pitch=-0.16,
+        )
+
+        self._next_obj_slot: int = SLOT_OBJECTS + 5
+        self._tick: int = 0
+        self._eye_a_l = torch.zeros((32, 32, 3), dtype=torch.float32)
+        self._eye_a_r = torch.zeros((32, 32, 3), dtype=torch.float32)
+        self._eye_b_l = torch.zeros((32, 32, 3), dtype=torch.float32)
+        self._eye_b_r = torch.zeros((32, 32, 3), dtype=torch.float32)
+        self._dropped_count: int = 0
+        self._last_object_kind: str = "fruit"
+        self.reset()
+
+    def reset(self) -> None:
+        self._tick = 0
+        self.cct_kelvin = 5500.0
+        self.world.prim_data.zero_()
+        self.world.set_illuminant_cct(self.cct_kelvin, light_pos=(0.6, 2.3, -0.4), ambient=0.34)
+        self.marm_a.pos = (-0.78, 0.0, 0.72)
+        self.marm_a.body_yaw = math.pi * 0.85
+        self.marm_a.head_yaw = 0.0
+        self.marm_a.head_pitch = 0.0
+        self.marm_b.pos = (0.82, 0.0, 0.78)
+        self.marm_b.body_yaw = -math.pi * 0.85
+        self.marm_b.head_yaw = 0.0
+        self.marm_b.head_pitch = 0.0
+        self.visitor.present = (self.camera_mode == "visitor")
+        self.visitor.pos = (0.0, 0.88, -1.75)
+        self.visitor.yaw = 0.0
+        self.visitor.pitch = -0.16
+        self.visitor.wave_timer = 0.0
+        self.visitor.pointing = False
+        self.visitor.held_kind = ""
+
+        # Default interactive room objects (slots 19..23)
+        _set_prim(
+            self.world.prim_data, 0, SLOT_OBJECTS + 0, PRIM_SPHERE,
+            (-0.12, 0.22, 1.05), (0.22, 0.22, 0.22), (0.94, 0.22, 0.18),
+            tex_id=0, flags=FLAG_SOLID | FLAG_VISIBLE, owner_group=0,
+        )
+        _set_prim(
+            self.world.prim_data, 0, SLOT_OBJECTS + 1, PRIM_CYLINDER,
+            (1.18, 0.28, 1.25), (0.16, 0.28, 0.0), (0.18, 0.48, 0.94),
+            tex_id=3, flags=FLAG_SOLID | FLAG_VISIBLE, owner_group=0,
+        )
+        _set_prim(
+            self.world.prim_data, 0, SLOT_OBJECTS + 2, PRIM_SLATTED_FENCE,
+            (0.0, 0.36, -0.20), (0.78, 0.36, 0.04), (0.64, 0.46, 0.28),
+            tex_id=2, flags=FLAG_SOLID | FLAG_VISIBLE, aux14=0.22, owner_group=0,
+        )
+        _set_prim(
+            self.world.prim_data, 0, SLOT_OBJECTS + 3, PRIM_RAMP,
+            (-1.85, 0.14, 1.15), (0.48, 0.14, 0.65), (0.56, 0.58, 0.62),
+            tex_id=3, flags=FLAG_CLIMBABLE | FLAG_VISIBLE, owner_group=0,
+        )
+        _set_prim(
+            self.world.prim_data, 0, SLOT_OBJECTS + 4, PRIM_BOX,
+            (1.65, 0.22, -0.35), (0.16, 0.22, 0.16), (0.96, 0.74, 0.18),
+            tex_id=0, flags=FLAG_SOLID | FLAG_VISIBLE | FLAG_EMISSIVE, owner_group=0,
+        )
+        self._next_obj_slot = SLOT_OBJECTS + 5
+        self._sync_avatars()
+        self._render_marmoset_eyes()
+
+    def _sync_avatars(self) -> None:
+        self.marm_a.write_to_prim_data(self.world.prim_data, 0, SLOT_MARM_A)
+        self.marm_b.write_to_prim_data(self.world.prim_data, 0, SLOT_MARM_B)
+        self.visitor.write_to_prim_data(self.world.prim_data, 0, SLOT_VISITOR)
+
+    def _render_marmoset_eyes(self) -> None:
+        for marm, is_a in ((self.marm_a, True), (self.marm_b, False)):
+            eye_c, wyaw, wpitch, verg = marm.eye_pose()
+            self.world.agent_state[0, 0] = eye_c[0]
+            self.world.agent_state[0, 1] = eye_c[1]
+            self.world.agent_state[0, 2] = eye_c[2]
+            self.world.agent_state[0, 6] = wyaw
+            self.world.agent_state[0, 7] = wpitch
+            self.world.agent_state[0, 8] = verg
+            el, er = self.world.render_binocular(ignore_group=marm.owner_group)
+            if is_a:
+                self._eye_a_l = el[0].detach().cpu().clone()
+                self._eye_a_r = er[0].detach().cpu().clone()
+            else:
+                self._eye_b_l = el[0].detach().cpu().clone()
+                self._eye_b_r = er[0].detach().cpu().clone()
+
+    def _aim_marmoset_at(self, marm: MarmosetAvatar3D, target: Tuple[float, float, float], dt: float) -> None:
+        dx = target[0] - marm.pos[0]
+        dy = target[1] - (marm.pos[1] + 0.52)
+        dz = target[2] - marm.pos[2]
+        dist_xz = max(1e-4, math.hypot(dx, dz))
+        desired_yaw = math.atan2(dx, dz)
+        desired_pitch = max(-0.55, min(0.55, math.atan2(dy, dist_xz)))
+        rel_yaw = _clamp_angle_diff(desired_yaw, marm.body_yaw)
+        # Smooth body turn if target lies past comfortable neck range
+        if abs(rel_yaw) > 0.75:
+            marm.body_yaw += 0.20 * _clamp_angle_diff(desired_yaw, marm.body_yaw)
+            rel_yaw = _clamp_angle_diff(desired_yaw, marm.body_yaw)
+        clamped_head = max(-0.85, min(0.85, rel_yaw))
+        marm.head_yaw += min(1.0, 4.0 * dt) * (clamped_head - marm.head_yaw)
+        marm.head_pitch += min(1.0, 4.0 * dt) * (desired_pitch - marm.head_pitch)
+        # Vergence reflex tracks target distance gently
+        marm.vergence = max(0.03, min(0.50, 2.0 * math.atan2(0.0325, max(0.25, dist_xz))))
+
+    def step(self, dt: float = 0.08, step_brain: bool = True) -> Dict[str, object]:
+        self._tick += 1
+        t = self._tick * dt
+
+        # Gentle lively idle sway + reaching hands + tail wag
+        self.marm_a.tail_phase = t * 2.1
+        self.marm_b.tail_phase = t * 2.4 + 1.1
+        self.marm_a.pos = (-0.78 + 0.14 * math.sin(t * 0.45), 0.0, 0.72 + 0.10 * math.cos(t * 0.35))
+        self.marm_b.pos = (0.82 + 0.12 * math.cos(t * 0.40), 0.0, 0.78 + 0.12 * math.sin(t * 0.32))
+
+        if self.visitor.wave_timer > 0.0:
+            self.visitor.wave_timer = max(0.0, self.visitor.wave_timer - dt)
+
+        # Social gaze: track Human Visitor immediately when present, otherwise alternate fruit / partner
+        if self.visitor.present:
+            target_a = self.visitor.pos
+            target_b = self.visitor.pos
+            reach_boost = 0.38 if self.visitor.wave_timer > 0.0 else 0.31
+            self.marm_a.right_hand_reach = (reach_boost, 0.34 + 0.06 * math.sin(t * 5.0), 0.18)
+            self.marm_b.left_hand_reach = (reach_boost, 0.34 + 0.06 * math.cos(t * 5.0), -0.18)
+        else:
+            fruit = (
+                float(self.world.prim_data[0, SLOT_OBJECTS, 1].item()),
+                float(self.world.prim_data[0, SLOT_OBJECTS, 2].item()),
+                float(self.world.prim_data[0, SLOT_OBJECTS, 3].item()),
+            )
+            target_a = fruit if (self._tick // 18) % 2 == 0 else (self.marm_b.pos[0], 0.52, self.marm_b.pos[2])
+            target_b = fruit if (self._tick // 18) % 2 == 1 else (self.marm_a.pos[0], 0.52, self.marm_a.pos[2])
+            self.marm_a.right_hand_reach = (0.28, 0.30 + 0.03 * math.sin(t * 2.0), 0.18)
+            self.marm_b.left_hand_reach = (0.28, 0.30 + 0.03 * math.cos(t * 2.0), -0.18)
+
+        self._aim_marmoset_at(self.marm_a, target_a, dt)
+        self._aim_marmoset_at(self.marm_b, target_b, dt)
+
+        self._sync_avatars()
+        self._render_marmoset_eyes()
+        if step_brain:
+            self.brain_world.step()
+        return self.state_dict()
+
+    def set_camera_mode(self, mode: str) -> CameraMode:
+        m = str(mode).strip().lower()
+        if m not in ("spectator", "visitor", "eye_a", "eye_b"):
+            raise ValueError(f"Unknown camera mode: {mode!r}")
+        self.camera_mode = m  # type: ignore[assignment]
+        if m == "visitor":
+            self.visitor.present = True
+        elif m == "spectator":
+            self.visitor.present = False
+        self._sync_avatars()
+        self._render_marmoset_eyes()
+        return self.camera_mode
+
+    def move_camera(
+        self,
+        fwd: float = 0.0,
+        strafe: float = 0.0,
+        up: float = 0.0,
+        dyaw: float = 0.0,
+        dpitch: float = 0.0,
+    ) -> None:
+        bound_x = self.world.room_half_w - 0.38
+        bound_z = self.world.room_half_d - 0.38
+        if self.camera_mode == "visitor":
+            self.visitor.present = True
+            self.visitor.yaw += float(dyaw)
+            self.visitor.pitch = max(-1.05, min(0.95, self.visitor.pitch + float(dpitch)))
+            sy, cy = math.sin(self.visitor.yaw), math.cos(self.visitor.yaw)
+            vx, vy, vz = self.visitor.pos
+            nx = max(-bound_x, min(bound_x, vx + float(fwd) * sy + float(strafe) * cy))
+            nz = max(-bound_z, min(bound_z, vz + float(fwd) * cy - float(strafe) * sy))
+            self.visitor.pos = (nx, 0.88, nz)
+        else:
+            self.cam_yaw += float(dyaw)
+            self.cam_pitch = max(-1.20, min(1.00, self.cam_pitch + float(dpitch)))
+            sy, cy = math.sin(self.cam_yaw), math.cos(self.cam_yaw)
+            cx, cy_p, cz = self.cam_pos
+            nx = max(-bound_x, min(bound_x, cx + float(fwd) * sy + float(strafe) * cy))
+            ny = max(0.28, min(self.world.room_h - 0.28, cy_p + float(up)))
+            nz = max(-bound_z, min(bound_z, cz + float(fwd) * cy - float(strafe) * sy))
+            self.cam_pos = (nx, ny, nz)
+        self._sync_avatars()
+        self._render_marmoset_eyes()
+
+    def trigger_wave(self, duration: float = 2.5) -> None:
+        self.visitor.wave_timer = float(duration)
+        self.visitor.pointing = True
+        self._sync_avatars()
+        self._render_marmoset_eyes()
+
+    def set_cct(self, kelvin: float) -> float:
+        self.cct_kelvin = max(2200.0, min(7500.0, float(kelvin)))
+        self.world.set_illuminant_cct(self.cct_kelvin, light_pos=(0.6, 2.3, -0.4), ambient=0.34)
+        self._render_marmoset_eyes()
+        return self.cct_kelvin
+
+    def drop_object(self, kind: str = "fruit") -> Dict[str, object]:
+        k = str(kind).strip().lower()
+        if self.camera_mode == "visitor":
+            ox, _, oz = self.visitor.pos
+            yaw = self.visitor.yaw
+        else:
+            ox, _, oz = self.cam_pos
+            yaw = self.cam_yaw
+        dist = 1.15
+        bx = max(-self.world.room_half_w + 0.35, min(self.world.room_half_w - 0.35, ox + dist * math.sin(yaw)))
+        bz = max(-self.world.room_half_d + 0.35, min(self.world.room_half_d - 0.35, oz + dist * math.cos(yaw)))
+
+        slot = self._next_obj_slot
+        self._next_obj_slot = SLOT_OBJECTS + ((slot - SLOT_OBJECTS + 1) % (MAX_PRIMS - SLOT_OBJECTS))
+        if k == "drink":
+            _set_prim(self.world.prim_data, 0, slot, PRIM_CYLINDER, (bx, 0.26, bz), (0.15, 0.26, 0.0), (0.18, 0.50, 0.96), tex_id=3, flags=FLAG_SOLID | FLAG_VISIBLE)
+        elif k == "cube":
+            _set_prim(self.world.prim_data, 0, slot, PRIM_BOX, (bx, 0.20, bz), (0.18, 0.20, 0.18), (0.28, 0.80, 0.44), tex_id=1, flags=FLAG_SOLID | FLAG_VISIBLE)
+        elif k == "fence":
+            _set_prim(self.world.prim_data, 0, slot, PRIM_SLATTED_FENCE, (bx, 0.34, bz), (0.55, 0.34, 0.04), (0.64, 0.46, 0.28), tex_id=2, flags=FLAG_SOLID | FLAG_VISIBLE, aux14=0.18)
+        elif k == "switch":
+            _set_prim(self.world.prim_data, 0, slot, PRIM_BOX, (bx, 0.22, bz), (0.16, 0.22, 0.16), (0.98, 0.78, 0.18), tex_id=0, flags=FLAG_SOLID | FLAG_VISIBLE | FLAG_EMISSIVE)
+        else:
+            k = "fruit"
+            _set_prim(self.world.prim_data, 0, slot, PRIM_SPHERE, (bx, 0.20, bz), (0.20, 0.20, 0.20), (0.95, 0.22, 0.18), tex_id=0, flags=FLAG_SOLID | FLAG_VISIBLE)
+        self.visitor.held_kind = k
+        self._dropped_count += 1
+        self._last_object_kind = k
+        self._sync_avatars()
+        self._render_marmoset_eyes()
+        return {"ok": True, "kind": k, "slot": slot, "pos": [round(bx, 3), 0.20, round(bz, 3)]}
+
+    def human_say(self, text: str, target: str = "both") -> Dict[str, object]:
+        tgt = target if target in ("both", "A", "B") else "both"
+        res = self.brain_world.human_say(text, target=tgt)  # type: ignore[arg-type]
+        if res.get("ok") and self.visitor.present:
+            self.trigger_wave(duration=1.6)
+        return res
+
+    def render_view_png(self, width: int = 320, height: int = 200) -> bytes:
+        if self.camera_mode == "eye_a":
+            bar = torch.full((32, 2, 3), 0.12, dtype=torch.float32)
+            pair = torch.cat([self._eye_a_l, bar, self._eye_a_r], dim=1)
+            return encode_rgb_png(_upscale_nearest(pair, scale=4))
+        if self.camera_mode == "eye_b":
+            bar = torch.full((32, 2, 3), 0.12, dtype=torch.float32)
+            pair = torch.cat([self._eye_b_l, bar, self._eye_b_r], dim=1)
+            return encode_rgb_png(_upscale_nearest(pair, scale=4))
+        if self.camera_mode == "visitor":
+            rgb = self.world.render_camera(
+                self.visitor.pos,
+                self.visitor.yaw,
+                self.visitor.pitch,
+                width=width,
+                height=height,
+                ignore_group=self.visitor.owner_group,
+            )
+            return encode_rgb_png(rgb)
+        rgb = self.world.render_camera(
+            self.cam_pos,
+            self.cam_yaw,
+            self.cam_pitch,
+            width=width,
+            height=height,
+            ignore_group=0,
+        )
+        return encode_rgb_png(rgb)
+
+    def render_eyes_png(self) -> bytes:
+        bar = torch.full((32, 2, 3), 0.16, dtype=torch.float32)
+        mid = torch.full((32, 6, 3), 0.08, dtype=torch.float32)
+        strip = torch.cat(
+            [self._eye_a_l, bar, self._eye_a_r, mid, self._eye_b_l, bar, self._eye_b_r], dim=1
+        )
+        return encode_rgb_png(_upscale_nearest(strip, scale=3))
+
+    def state_dict(self) -> Dict[str, object]:
+        return {
+            "tick": self._tick,
+            "step": self.brain_world.step_num,
+            "stage": self.brain_world.stage,
+            "camera_mode": self.camera_mode,
+            "cct_kelvin": round(self.cct_kelvin, 0),
+            "warp_enabled": self.world.use_warp,
+            "dropped_count": self._dropped_count,
+            "last_object_kind": self._last_object_kind,
+            "marm_a": {
+                "pos": [round(x, 3) for x in self.marm_a.pos],
+                "yaw": round(self.marm_a.body_yaw + self.marm_a.head_yaw, 3),
+                "pitch": round(self.marm_a.head_pitch, 3),
+            },
+            "marm_b": {
+                "pos": [round(x, 3) for x in self.marm_b.pos],
+                "yaw": round(self.marm_b.body_yaw + self.marm_b.head_yaw, 3),
+                "pitch": round(self.marm_b.head_pitch, 3),
+            },
+            "visitor": {
+                "present": self.visitor.present,
+                "pos": [round(x, 3) for x in self.visitor.pos],
+                "yaw": round(self.visitor.yaw, 3),
+                "pitch": round(self.visitor.pitch, 3),
+                "waving": self.visitor.wave_timer > 0.0,
+            },
+            "dialogue": list(self.brain_world.dialogue_log[-18:]),
+            "milestones": list(self.brain_world.milestones[-6:]),
+        }
+
+
+_PORTAL3D_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Holofield 3D Observatory Portal</title>
+<style>
+  :root { --bg:#0d1117; --card:#161b22; --bd:#30363d; --tx:#e6edf3; --mut:#8b949e; --ac:#58a6ff; --gr:#3fb950; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:ui-sans-serif,system-ui,sans-serif; background:var(--bg); color:var(--tx); }
+  header { display:flex; align-items:center; justify-content:space-between; padding:10px 16px; border-bottom:1px solid var(--bd); background:#0b0f14; flex-wrap:wrap; gap:8px; }
+  h1 { font-size:16px; margin:0; }
+  .pill { font-size:12px; padding:3px 8px; border-radius:999px; border:1px solid var(--bd); color:var(--mut); }
+  main { display:grid; grid-template-columns:minmax(320px,1.5fr) minmax(290px,1fr); gap:12px; padding:12px; max-width:1280px; margin:0 auto; }
+  @media (max-width:860px) { main { grid-template-columns:1fr; } }
+  .card { background:var(--card); border:1px solid var(--bd); border-radius:10px; padding:12px; display:flex; flex-direction:column; gap:10px; }
+  #view { width:100%; border-radius:8px; border:1px solid var(--bd); background:#000; image-rendering:auto; cursor:grab; touch-action:none; }
+  #eyes { width:100%; border-radius:6px; border:1px solid var(--bd); background:#000; image-rendering:pixelated; }
+  .row { display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
+  button, select, input[type=text] { background:#21262d; color:var(--tx); border:1px solid var(--bd); border-radius:6px; padding:6px 10px; font-size:13px; cursor:pointer; }
+  button:hover { border-color:var(--ac); }
+  button.active { background:#1f6feb; border-color:#388bfd; }
+  input[type=text] { flex:1; cursor:text; min-width:120px; }
+  .chat-log { height:250px; overflow-y:auto; background:#0d1117; border:1px solid var(--bd); border-radius:8px; padding:8px; font-size:13px; display:flex; flex-direction:column; gap:6px; }
+  .msg { padding:5px 8px; border-radius:6px; background:#1c2128; }
+  .msg.human { border-left:3px solid var(--gr); }
+  .msg.a { border-left:3px solid #d29922; }
+  .msg.b { border-left:3px solid #a371f7; }
+  .mut { color:var(--mut); font-size:12px; }
+  .dpad { display:grid; grid-template-columns:repeat(3,44px); gap:4px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Holofield 3D Observatory Portal</h1>
+  <div class="row">
+    <span class="pill" id="stat-mode">mode: spectator</span>
+    <span class="pill" id="stat-tick">tick: 0</span>
+    <span class="pill" id="stat-warp">warp: -</span>
+  </div>
+</header>
+<main>
+  <section class="card">
+    <div class="row">
+      <button onclick="setMode('spectator')" id="m-spectator" class="active">Spectator Fly-Cam</button>
+      <button onclick="setMode('visitor')" id="m-visitor">Enter as Visitor</button>
+      <button onclick="setMode('eye_a')" id="m-eye_a">Marmoset-A Eyes</button>
+      <button onclick="setMode('eye_b')" id="m-eye_b">Marmoset-B Eyes</button>
+      <button onclick="doControl('toggle')" id="btn-pause">Pause</button>
+      <button onclick="doControl('reset')">Reset Room</button>
+    </div>
+    <img id="view" alt="3D World View" src="/api/3d/frame" />
+    <div>
+      <div class="mut" style="margin-bottom:4px;">Live Stereo Retina Strip: A-L | A-R &nbsp;&nbsp; B-L | B-R</div>
+      <img id="eyes" alt="Marmoset Stereo Eyes" src="/api/3d/eyes" />
+    </div>
+    <div class="row" style="justify-content:space-between;">
+      <div class="dpad">
+        <div></div><button onclick="mv(0.35,0,0,0,0)">W</button><div></div>
+        <button onclick="mv(0,-0.35,0,0,0)">A</button>
+        <button onclick="mv(-0.35,0,0,0,0)">S</button>
+        <button onclick="mv(0,0.35,0,0,0)">D</button>
+      </div>
+      <div class="row">
+        <button onclick="mv(0,0,0,-0.2,0)">Turn L</button>
+        <button onclick="mv(0,0,0,0.2,0)">Turn R</button>
+        <button onclick="post('/api/3d/wave',{})">Wave / Point</button>
+      </div>
+    </div>
+    <div class="row">
+      <span class="mut">Drop:</span>
+      <button onclick="post('/api/3d/drop',{kind:'fruit'})">Fruit</button>
+      <button onclick="post('/api/3d/drop',{kind:'drink'})">Drink</button>
+      <button onclick="post('/api/3d/drop',{kind:'cube'})">Cube</button>
+      <button onclick="post('/api/3d/drop',{kind:'fence'})">Fence</button>
+      <button onclick="post('/api/3d/drop',{kind:'switch'})">Switch</button>
+    </div>
+    <div class="row">
+      <span class="mut">Illuminant CCT (Von Kries):</span>
+      <input type="range" id="cct" min="2200" max="7500" step="100" value="5500" oninput="setCct(this.value)" />
+      <span class="pill" id="cct-val">5500K</span>
+    </div>
+  </section>
+  <section class="card">
+    <div class="row" style="justify-content:space-between;">
+      <strong>SharedTextChannel · Micro-English Chat</strong>
+      <span class="mut">WASD move · Drag to look</span>
+    </div>
+    <div class="chat-log" id="chat-log"></div>
+    <div class="row">
+      <select id="chat-tgt">
+        <option value="both">Both</option>
+        <option value="A">Marmoset-A</option>
+        <option value="B">Marmoset-B</option>
+      </select>
+      <input type="text" id="chat-in" placeholder="hello / go food / word := red fruit" onkeydown="if(event.key==='Enter')sendChat()" />
+      <button onclick="sendChat()">Send</button>
+    </div>
+    <div class="mut" id="pose-info"></div>
+  </section>
+</main>
+<script>
+const CSRF = "__HOLOFIELD_CSRF__";
+async function post(url, body) {
+  const r = await fetch(url, {
+    method: "POST",
+    headers: {"Content-Type": "application/json", "X-Holofield-CSRF": CSRF},
+    body: JSON.stringify(body || {})
+  });
+  return r.json();
+}
+function mv(fwd, strafe, up, dyaw, dpitch) {
+  post("/api/3d/move", {fwd, strafe, up, dyaw, dpitch});
+}
+async function setMode(mode) {
+  await post("/api/3d/mode", {mode});
+  for (const m of ["spectator","visitor","eye_a","eye_b"]) {
+    document.getElementById("m-"+m).classList.toggle("active", m === mode);
+  }
+}
+async function doControl(cmd) {
+  const r = await post("/api/3d/control", {cmd});
+  if (cmd === "toggle") document.getElementById("btn-pause").textContent = r.paused ? "Resume" : "Pause";
+}
+function setCct(v) {
+  document.getElementById("cct-val").textContent = v + "K";
+  post("/api/3d/cct", {kelvin: Number(v)});
+}
+async function sendChat() {
+  const inp = document.getElementById("chat-in");
+  const txt = inp.value.trim();
+  if (!txt) return;
+  const tgt = document.getElementById("chat-tgt").value;
+  await post("/api/3d/chat", {text: txt, target: tgt});
+  inp.value = "";
+}
+window.addEventListener("keydown", (e) => {
+  if (document.activeElement && document.activeElement.tagName === "INPUT") return;
+  const k = e.key.toLowerCase();
+  if (k === "w" || k === "arrowup") mv(0.28, 0, 0, 0, 0);
+  else if (k === "s" || k === "arrowdown") mv(-0.28, 0, 0, 0, 0);
+  else if (k === "a" || k === "arrowleft") mv(0, -0.28, 0, 0, 0);
+  else if (k === "d" || k === "arrowright") mv(0, 0.28, 0, 0, 0);
+  else if (k === "q") mv(0, 0, 0, -0.16, 0);
+  else if (k === "e") mv(0, 0, 0, 0.16, 0);
+});
+let drag = null;
+const view = document.getElementById("view");
+view.addEventListener("pointerdown", (e) => { drag = {x: e.clientX, y: e.clientY}; view.setPointerCapture(e.pointerId); });
+view.addEventListener("pointerup", () => { drag = null; });
+view.addEventListener("pointermove", (e) => {
+  if (!drag) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  drag = {x: e.clientX, y: e.clientY};
+  mv(0, 0, 0, dx * 0.008, -dy * 0.006);
+});
+async function refresh() {
+  const ts = Date.now();
+  view.src = "/api/3d/frame?t=" + ts;
+  document.getElementById("eyes").src = "/api/3d/eyes?t=" + ts;
+  try {
+    const s = await (await fetch("/api/3d/state")).json();
+    document.getElementById("stat-mode").textContent = "mode: " + s.camera_mode;
+    document.getElementById("stat-tick").textContent = "tick: " + s.tick + " · step: " + s.step;
+    document.getElementById("stat-warp").textContent = "warp: " + (s.warp_enabled ? "CUDA" : "CPU");
+    const log = document.getElementById("chat-log");
+    log.innerHTML = (s.dialogue || []).map(d => {
+      const sp = String(d.speaker || "");
+      const cls = sp === "Human" ? "human" : (sp.endsWith("A") ? "a" : "b");
+      return `<div class="msg ${cls}"><b>${sp}</b>: ${String(d.text || "").replace(/</g,"&lt;")}</div>`;
+    }).join("");
+    log.scrollTop = log.scrollHeight;
+    document.getElementById("pose-info").textContent =
+      `A ${JSON.stringify(s.marm_a.pos)} | B ${JSON.stringify(s.marm_b.pos)} | Visitor present=${s.visitor.present} ${JSON.stringify(s.visitor.pos)}`;
+  } catch (_) {}
+}
+setInterval(refresh, 110);
+refresh();
+</script>
+</body>
+</html>
+"""
+
+
+def create_3d_portal_server(
+    host: str = "127.0.0.1",
+    port: int = 8766,
+    seed: int = 20261227,
+    device: str | None = None,
+    auto_step: bool = True,
+    step_interval: float = 0.12,
+    checkpoint_dir: str | Path | None = None,
+    enable_rule_flips: bool = False,
+    pragmatic_only: bool = False,
+    llm_config: object | None = None,
+):
+    """Create a zero-dependency private-LAN + CSRF-guarded 3D Observatory Portal server."""
+    portal = InteractiveWorld3D(
+        seed=seed,
+        device=device,
+        checkpoint_dir=checkpoint_dir,
+        llm_config=llm_config,
+        enable_rule_flips=enable_rule_flips,
+        pragmatic_only=pragmatic_only,
+    )
+    world_lock = threading.RLock()
+    csrf_token = secrets.token_hex(16)
+    html_bytes = _PORTAL3D_HTML.replace("__HOLOFIELD_CSRF__", csrf_token).encode("utf-8")
+    state_flag = {"paused": False, "interval": float(step_interval)}
+    stop_event = threading.Event()
+
+    def _loop() -> None:
+        n = 0
+        while not stop_event.is_set():
+            if auto_step and not state_flag["paused"]:
+                with world_lock:
+                    # Smooth 8-10 Hz 3D animation; tick cognitive world every 4th frame
+                    portal.step(dt=float(state_flag["interval"]), step_brain=(n % 4 == 0))
+                    n += 1
+            time.sleep(max(0.05, float(state_flag["interval"])))
+
+    worker = threading.Thread(target=_loop, daemon=True)
+    worker.start()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+        def _check_private(self) -> bool:
+            if not _is_private_client(str(self.client_address[0])):
+                body = b"403 Forbidden: private LAN or loopback access only\n"
+                self.send_response(403)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return False
+            return True
+
+        def _check_csrf(self) -> bool:
+            sec_fetch = str(self.headers.get("Sec-Fetch-Site", "")).strip().lower()
+            if sec_fetch == "cross-site":
+                self.send_response(403)
+                self.end_headers()
+                return False
+            origin = str(self.headers.get("Origin", "")).strip()
+            host_hdr = str(self.headers.get("Host", "")).strip().lower()
+            token = str(self.headers.get("X-Holofield-CSRF", "")).strip()
+            if origin:
+                orig_netloc = urlparse(origin).netloc.lower()
+                if orig_netloc and host_hdr and orig_netloc != host_hdr:
+                    self.send_response(403)
+                    self.end_headers()
+                    return False
+                if not secrets.compare_digest(token, csrf_token):
+                    self.send_response(403)
+                    self.end_headers()
+                    return False
+            elif token and not secrets.compare_digest(token, csrf_token):
+                self.send_response(403)
+                self.end_headers()
+                return False
+            return True
+
+        def _send_json(self, obj: Dict[str, object], status: int = 200) -> None:
+            data = json.dumps(obj).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _send_png(self, png: bytes) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(png)))
+            self.end_headers()
+            self.wfile.write(png)
+
+        def _read_json(self) -> Optional[Dict[str, object]]:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length < 0 or length > 4096:
+                return None
+            if length == 0:
+                return {}
+            try:
+                return json.loads(self.rfile.read(length).decode("utf-8"))
+            except Exception:
+                return None
+
+        def do_GET(self) -> None:  # noqa: N802
+            if not self._check_private():
+                return
+            path = urlparse(self.path).path
+            if path == "/api/3d/state":
+                with world_lock:
+                    st = portal.state_dict()
+                st["paused"] = state_flag["paused"]
+                self._send_json(st)
+                return
+            if path == "/api/3d/frame":
+                with world_lock:
+                    png = portal.render_view_png(width=320, height=200)
+                self._send_png(png)
+                return
+            if path == "/api/3d/eyes":
+                with world_lock:
+                    png = portal.render_eyes_png()
+                self._send_png(png)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(html_bytes)))
+            self.end_headers()
+            self.wfile.write(html_bytes)
+
+        def do_POST(self) -> None:  # noqa: N802
+            if not self._check_private() or not self._check_csrf():
+                return
+            path = urlparse(self.path).path
+            req = self._read_json()
+            if req is None:
+                self._send_json({"ok": False, "reason": "INVALID_JSON"}, status=400)
+                return
+            with world_lock:
+                if path == "/api/3d/move":
+                    portal.move_camera(
+                        fwd=float(req.get("fwd", 0.0)),
+                        strafe=float(req.get("strafe", 0.0)),
+                        up=float(req.get("up", 0.0)),
+                        dyaw=float(req.get("dyaw", 0.0)),
+                        dpitch=float(req.get("dpitch", 0.0)),
+                    )
+                    self._send_json({"ok": True, **portal.state_dict()})
+                    return
+                if path == "/api/3d/mode":
+                    try:
+                        mode = portal.set_camera_mode(str(req.get("mode", "spectator")))
+                    except ValueError as exc:
+                        self._send_json({"ok": False, "reason": str(exc)}, status=400)
+                        return
+                    self._send_json({"ok": True, "camera_mode": mode, "visitor_present": portal.visitor.present})
+                    return
+                if path == "/api/3d/drop":
+                    self._send_json(portal.drop_object(str(req.get("kind", "fruit"))))
+                    return
+                if path == "/api/3d/wave":
+                    portal.trigger_wave(duration=float(req.get("duration", 2.5)))
+                    self._send_json({"ok": True, "waving": True})
+                    return
+                if path == "/api/3d/cct":
+                    k = portal.set_cct(float(req.get("kelvin", 5500.0)))
+                    self._send_json({"ok": True, "cct_kelvin": k})
+                    return
+                if path == "/api/3d/chat":
+                    res = portal.human_say(str(req.get("text", "")), target=str(req.get("target", "both")))
+                    self._send_json(res)
+                    return
+                if path == "/api/3d/control":
+                    cmd = str(req.get("cmd", ""))
+                    if cmd == "toggle":
+                        state_flag["paused"] = not state_flag["paused"]
+                    elif cmd == "step":
+                        portal.step()
+                    elif cmd == "reset":
+                        portal.reset()
+                    self._send_json({"ok": True, "paused": state_flag["paused"], **portal.state_dict()})
+                    return
+            self._send_json({"ok": False, "reason": "NOT_FOUND"}, status=404)
+
+    class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+
+    server = ReusableThreadingHTTPServer((host, port), Handler)
+    server.stop_event = stop_event  # type: ignore[attr-defined]
+    server.portal = portal  # type: ignore[attr-defined]
+    server.world_lock = world_lock  # type: ignore[attr-defined]
+    server.csrf_token = csrf_token  # type: ignore[attr-defined]
+    return server
+
+
+__all__ = [
+    "CameraMode",
+    "InteractiveWorld3D",
+    "create_3d_portal_server",
+]

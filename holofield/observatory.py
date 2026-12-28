@@ -1473,7 +1473,7 @@ def main(argv: List[str] | None = None) -> None:
     parser.add_argument("--rule-flips", action="store_true", help="Enable periodic MATCH_COLOR <-> INVERT_COLOR rule reversals")
     parser.add_argument("--pragmatic-only", action="store_true", help="Pure pragmatic language rewards (zero perceptual-target grading)")
     parser.add_argument("--pixel-only", action="store_true", help="Drive perception strictly from binocular 24x24 RGB eyes (zero symbolic coordinates)")
-    parser.add_argument("--world", type=str, choices=("2room", "4room"), default="", help="Optional room layout override (2room or 4room)")
+    parser.add_argument("--world", type=str, choices=("2room", "4room", "3d"), default="", help="Optional room layout override (2room, 4room, or 3d portal)")
     parser.add_argument("--llm-mock", action="store_true", help="Enable offline deterministic mock Qwen advisor")
     parser.add_argument("--llm-url", type=str, default="", help="Optional OpenAI-compatible local LLM base URL (e.g. http://127.0.0.1:11434/v1)")
     parser.add_argument("--llm-model", type=str, default="qwen2.5:7b", help="Model name for --llm-url")
@@ -1498,6 +1498,31 @@ def main(argv: List[str] | None = None) -> None:
                 base_url=args.llm_url,
                 model=args.llm_model,
             )
+        if args.world == "3d":
+            from holofield.portal3d import create_3d_portal_server
+
+            srv = create_3d_portal_server(
+                host=bind_host,
+                port=args.port,
+                seed=args.seed,
+                step_interval=min(float(args.interval), 0.14),
+                checkpoint_dir=ckpt_dir,
+                enable_rule_flips=args.rule_flips,
+                pragmatic_only=args.pragmatic_only,
+                llm_config=llm_cfg,
+            )
+            display_ip = detect_lan_ip() if bind_host == "0.0.0.0" else bind_host
+            print(f"Holofield 3D Portal live at http://{display_ip}:{args.port}/ (private LAN/loopback only, Ctrl+C to stop)")
+            try:
+                srv.serve_forever()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                if ckpt_dir is not None:
+                    srv.portal.brain_world.save_checkpoint()  # type: ignore[attr-defined]
+                srv.stop_event.set()  # type: ignore[attr-defined]
+                srv.server_close()
+            return
         srv = create_web_server(
             host=bind_host,
             port=args.port,
