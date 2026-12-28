@@ -100,8 +100,14 @@ def _eval_batch(
             if bool(dm.any().item())
             else 0.0
         )
-        norm_err = float((s1_l.norm(dim=-1) - 1.0).abs().max().item())
+        norm_err = max(float((h.norm(dim=-1) - 1.0).abs().max().item()) for h in out["hiddens"])  # type: ignore[union-attr]
+        outlier = max(
+            float(h.abs().max().item()) / max(float(torch.sqrt((h * h).mean()).item()), 1e-12)
+            for h in out["hiddens"]  # type: ignore[union-attr]
+        )
         disp = float(out["disparity"].mean().item())  # type: ignore[union-attr]
+        eq_loss = float(out["eq_loss"].item())  # type: ignore[union-attr]
+        fp_loss = float(out["fp_loss"].item())  # type: ignore[union-attr]
         w8 = quantize_visual_cortex_w8a8(cortex, el, er, gt_p) if do_w8 else None
     return {
         "det_acc": det_acc,
@@ -109,7 +115,10 @@ def _eval_batch(
         "mae_tiles": mae_tiles,
         "door_color_acc": dc_acc,
         "s2_norm_err": norm_err,
+        "outlier_ratio": outlier,
         "disparity": disp,
+        "eq_loss": eq_loss,
+        "fp_loss": fp_loss,
         "w8_comp": float(w8["compression_ratio"]) if w8 is not None else 0.0,
         "w8_cos": float(w8["cosine_sim"]) if w8 is not None else 0.0,
         "w8_drop_pp": float(w8["acc_drop_pp"]) if w8 is not None else 0.0,
@@ -137,7 +146,7 @@ def main() -> None:
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     torch.manual_seed(args.seed)
-    cortex = BinocularS2VisualCortex(c0=6, c1=8, k_ticks=2, seed=args.seed).to(dev)
+    cortex = BinocularS2VisualCortex(c0=4, c1=5, k_ticks=2, seed=args.seed).to(dev)
     opt = torch.optim.AdamW(cortex.parameters(), lr=args.lr, weight_decay=1e-4)
     gen = torch.Generator(device=dev).manual_seed(args.seed + 11)
 
@@ -147,7 +156,7 @@ def main() -> None:
         lp.parent.mkdir(parents=True, exist_ok=True)
         jsonl_fh = open(lp, "w", encoding="utf-8")
 
-    print(f"=== Phase 5A-2 GPU Binocular S^2 Visual Cortex Trainer ===")
+    print(f"=== Phase 5A-2 GPU Binocular S^2-V2 Visual Cortex Trainer ===")
     print(
         f"Device: {dev} | Duration: {run_s:.1f}s | Batch: {B} stereo eye-pairs | "
         f"LR: {args.lr:.2e}->{min_lr:.2e} (cosine) | Eval: every {eval_every:.1f}s ({eval_B} fixed OOD) | "
@@ -194,7 +203,9 @@ def main() -> None:
             loss_bear = (F.smooth_l1_loss(bxy, gt_off, reduction="none") * mask_o).sum() / mask_o.sum().clamp_min(1.0)
             dm = gt_dm > 0.5
             loss_dc = F.binary_cross_entropy_with_logits(dc_logit[dm], gt_db[dm]) if bool(dm.any().item()) else logits.sum() * 0.0
-            loss = loss_det + 1.2 * loss_bear + 0.5 * loss_dc
+            eq_loss = out["eq_loss"]  # type: ignore[assignment]
+            fp_loss = out["fp_loss"]  # type: ignore[assignment]
+            loss = loss_det + 1.2 * loss_bear + 0.5 * loss_dc + 0.35 * eq_loss + 0.25 * fp_loss
 
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -270,15 +281,27 @@ def main() -> None:
             f"(det={best_meta['det_acc']:.2f}%, mae={best_meta['mae_tiles']:.3f}t)"
         )
 
-    # Final held-out unseen OOD eval + lossless W8A8 INT8 audit
+    # Final held-out unseen OOD eval + full end-to-end W8A8 INT8 + K=2x audit
     ev = _eval_batch(cortex, dev, eval_seed, B=eval_B, do_w8=True)
+    cortex.eval()
+    with torch.no_grad():
+        g_k = torch.Generator(device=dev).manual_seed(eval_seed)
+        el_k, er_k, gt_pk, gt_offk, _, _ = generate_gpu_binocular_batch(eval_B, dev, g_k)
+        o4 = cortex(el_k, er_k, k_override=4)
+        p4 = (torch.sigmoid(o4["logits"]) >= 0.5).float()  # type: ignore[arg-type]
+        k4_det = float((p4 == gt_pk).float().mean().item()) * 100.0
+        m_ok = gt_pk.unsqueeze(-1)
+        k4_mae = float(((o4["bearing_xy"] - gt_offk).abs() * m_ok).sum().item() / m_ok.sum().clamp_min(1.0).item()) * 4.8  # type: ignore[operator]
+        k4_eq = float(o4["eq_loss"].item())  # type: ignore[union-attr]
+        k4_fp = float(o4["fp_loss"].item())  # type: ignore[union-attr]
     print("-" * 124)
     print(f"Final Best Held-out Unseen Stereo Eval ({eval_B} fixed rooms, seed={eval_seed}):")
     print(f"  Detection Acc:  {ev['det_acc']:.2f}%  |  F1: {ev['f1']:.2f}%")
     print(f"  Door Color Acc: {ev['door_color_acc']:.2f}%")
     print(f"  Bearing MAE:    {ev['mae_tiles']:.3f} tiles")
-    print(f"  S^2 Norm Err:   {ev['s2_norm_err']:.2e}  |  Mean Disparity: {ev['disparity']:.3f}")
-    print(f"  W8A8 INT8:      {ev['w8_comp']:.2f}x compress | cos={ev['w8_cos']:.6f} | drop={ev['w8_drop_pp']:+.3f} pp")
+    print(f"  S^2 Norm Err:   {ev['s2_norm_err']:.2e}  |  Outlier max/rms: {ev['outlier_ratio']:.3f}x  |  Mean Disparity: {ev['disparity']:.3f}")
+    print(f"  K=2x (k:2->4):  Det={k4_det:.2f}% | MAE={k4_mae:.3f}t | eq: {ev['eq_loss']:.4f}->{k4_eq:.4f} | fp: {ev['fp_loss']:.5f}->{k4_fp:.5f}")
+    print(f"  Full W8A8 INT8: {ev['w8_comp']:.2f}x compress | cos={ev['w8_cos']:.6f} | drop={ev['w8_drop_pp']:+.3f} pp")
     print(f"  RSS: {_rss_mib():.1f} MiB | Total Seen: {seen:,d} pairs | Classes: {', '.join(VISION_CLASSES)}")
 
     # Save best weights if requested

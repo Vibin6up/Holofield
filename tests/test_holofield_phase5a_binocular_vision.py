@@ -264,6 +264,39 @@ class TestPhase5ABinocularVision(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_p5a_11_s2v2_damping_equilibrium_k2x_and_full_w8a8(self) -> None:
+        cortex = BinocularS2VisualCortex(k_ticks=2, seed=511)
+        self.assertEqual(sum(p.numel() for p in cortex.parameters()), 5797)
+        self.assertAlmostEqual(cortex.stage0.alpha, 2.2)
+        self.assertAlmostEqual(cortex.stage1.alpha, 2.2)
+        self.assertAlmostEqual(cortex.stage2.alpha, 2.2)
+        for mod in cortex.modules():
+            self.assertNotIsInstance(mod, (nn.LayerNorm, nn.BatchNorm1d, nn.BatchNorm2d, nn.GroupNorm))
+
+        gen = torch.Generator().manual_seed(511)
+        el, er, gt_p, _, _, _ = generate_gpu_binocular_batch(8, torch.device("cpu"), gen)
+        with torch.no_grad():
+            out2 = cortex(el, er)
+            self.assertTrue(torch.isfinite(out2["eq_loss"]))  # type: ignore[arg-type]
+            self.assertTrue(torch.isfinite(out2["fp_loss"]))  # type: ignore[arg-type]
+            self.assertEqual(tuple(out2["glial_ps"].shape), (8,))  # type: ignore[union-attr]
+            for h in out2["hiddens"]:  # type: ignore[union-attr]
+                rms = float(torch.sqrt((h * h).mean()).item())
+                self.assertLessEqual(float(h.abs().max().item()) / max(rms, 1e-12), math.sqrt(3.0) + 1e-4)
+                self.assertLess(float((h.norm(dim=-1) - 1.0).abs().max().item()), 1e-5)
+
+            # K=2x test-time extrapolation (k_ticks: 2 -> 4) keeps exact S^2 norms
+            out4 = cortex(el, er, k_override=4)
+            for h in out4["hiddens"]:  # type: ignore[union-attr]
+                self.assertLess(float((h.norm(dim=-1) - 1.0).abs().max().item()), 1e-5)
+
+            # Full end-to-end PTQ W8A8 INT8 stays strictly finite
+            out_q = cortex(el, er, quantize=True)
+            self.assertTrue(torch.isfinite(out_q["logits"]).all())  # type: ignore[arg-type]
+            rep = quantize_visual_cortex_w8a8(cortex, el, er, gt_p)
+            self.assertGreaterEqual(rep["compression_ratio"], 3.5)
+            self.assertGreater(rep["cosine_sim"], 0.99)
+
 
 if __name__ == "__main__":
     unittest.main()

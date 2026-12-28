@@ -280,15 +280,31 @@ def render_binocular_eye_views(
     return eye_l, eye_r, present, offsets
 
 
-class KadanoffS2Stage(nn.Module):
-    """One pure-physics S^2 grid stage: BAOAB (mu=6.0) + 2D WK stiffening + Glial projection.
+def _q_sym_int8(x: Tensor) -> Tensor:
+    """Fake-quantized symmetric per-tensor INT8 ([-127, 127], no QAT/SmoothQuant)."""
+    xf = x.to(dtype=torch.float32)
+    max_abs = float(xf.abs().max().item())
+    if max_abs < 1e-12:
+        return torch.zeros_like(xf)
+    scale = max_abs / 127.0
+    return torch.clamp(torch.round(xf / scale), -127.0, 127.0) * scale
 
-    Zero LayerNorm, zero BatchNorm, zero buried MLPs.
+
+def _norm_s2_nchw(z: Tensor) -> Tensor:
+    """Normalize (B, C*3, H, W) tensor per spin channel along the 3D vector axis."""
+    B, D, H, W = z.shape
+    s = z.view(B, D // 3, 3, H, W).permute(0, 3, 4, 1, 2).contiguous()
+    return _norm_s2(s)
+
+
+class S2ConvStage(nn.Module):
+    """Pure-physics 2D S^2 stage: directional 3x3 spin exchange + WK + Glial + BAOAB (alpha=2.2).
+
+    Zero LayerNorm, zero BatchNorm, zero GroupNorm, zero buried MLPs.
     """
 
     def __init__(
         self,
-        d_in: int,
         n_channels: int,
         k_ticks: int = 2,
         dt: float = 0.1,
@@ -298,96 +314,129 @@ class KadanoffS2Stage(nn.Module):
         seed: int = 17,
     ) -> None:
         super().__init__()
-        self.d_in = int(d_in)
         self.n_channels = int(n_channels)
+        self.d_spin = self.n_channels * 3
         self.k_ticks = int(k_ticks)
         self.dt = float(dt)
         self.mu = float(mu)
         self.alpha = float(alpha)
         self.wk_kappa = float(wk_kappa)
 
-        gen = torch.Generator(device="cpu").manual_seed(seed)
-        self.proj = nn.Linear(self.d_in, self.n_channels * 3, bias=True)
-        with torch.no_grad():
-            self.proj.weight.copy_(torch.randn(self.proj.weight.shape, generator=gen) * (0.6 / math.sqrt(self.d_in)))
-            self.proj.bias.zero_()
-        self.w_ctr = nn.Parameter(torch.full((self.n_channels,), 0.45))
-        self.w_ort = nn.Parameter(torch.full((self.n_channels,), 0.14))
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(seed)
+            self.ex_dw = nn.Conv2d(
+                self.d_spin, self.d_spin, kernel_size=3, padding=1, groups=self.d_spin, bias=False
+            )
+            self.ex_pw = nn.Conv2d(self.d_spin, self.d_spin, kernel_size=1, bias=False)
+        self.aniso = nn.Parameter(torch.full((1, 1, 1, self.n_channels, 3), 0.35))
         self.bias_s = nn.Parameter(torch.zeros((1, 1, 1, self.n_channels, 3)))
 
-    def forward(self, x: Tensor) -> Tuple[Tensor, float]:
-        """Input x: (B, H, W, D_in) -> settled spins s: (B, H, W, C, 3), mean_glial_tension."""
-        B, H, W, _ = x.shape
-        raw = self.proj(x).view(B, H, W, self.n_channels, 3)
-        h_ext = _norm_s2(raw)
+    def forward(
+        self,
+        h_ext_bhwc3: Tensor,
+        *,
+        quantize: bool = False,
+        k_override: Optional[int] = None,
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Return (settled_s_bhwc3, tens_per_sample, eq_loss, fp_loss)."""
+        qf = _q_sym_int8 if quantize else (lambda t: t)
+        B, H, W, C, _ = h_ext_bhwc3.shape
+        h_ext = qf(h_ext_bhwc3)
         s = h_ext.clone()
         v = torch.zeros_like(s)
         dt = self.dt
-        damp = math.exp(-(2.0 * 0.25 + 0.5) * dt)
-        last_tens = 0.0
+        damp = math.exp(-(2.0 * self.alpha + 0.5) * dt)
+        k_ticks = self.k_ticks if k_override is None else int(k_override)
 
-        for _ in range(self.k_ticks):
-            # 4-neighbor orthogonal spin sums via zero-padded shifts
-            s_perm = s.permute(0, 3, 4, 1, 2).reshape(B, self.n_channels * 3, H, W)
-            pad = F.pad(s_perm, (1, 1, 1, 1), mode="replicate")
-            n_sum = (
-                pad[:, :, :-2, 1:-1]
-                + pad[:, :, 2:, 1:-1]
-                + pad[:, :, 1:-1, :-2]
-                + pad[:, :, 1:-1, 2:]
-            )
-            n_sum = n_sum.reshape(B, self.n_channels, 3, H, W).permute(0, 3, 4, 1, 2)
+        ex_dw_w = qf(self.ex_dw.weight.detach()) if quantize else self.ex_dw.weight
+        ex_pw_w = qf(self.ex_pw.weight.detach()) if quantize else self.ex_pw.weight
+        aniso_p = qf(self.aniso.detach()) if quantize else self.aniso
+        bias_p = qf(self.bias_s.detach()) if quantize else self.bias_s
+
+        s_prev = s
+        h_eff = torch.zeros_like(s)
+        tens_ps = torch.zeros((B,), device=s.device, dtype=torch.float32)
+
+        for _ in range(k_ticks):
+            s_prev = s
+            s_nchw = s.permute(0, 3, 4, 1, 2).reshape(B, C * 3, H, W)
             # 2D Woinowsky-Krieger stiffening from mean orthogonal spin deformation
-            e_def = ((s - 0.25 * n_sum) ** 2).sum(dim=-1).mean()
+            pad = F.pad(s_nchw, (1, 1, 1, 1), mode="replicate")
+            n_avg = 0.25 * (
+                pad[:, :, :-2, 1:-1] + pad[:, :, 2:, 1:-1] + pad[:, :, 1:-1, :-2] + pad[:, :, 1:-1, 2:]
+            )
+            e_def = ((s_nchw - n_avg) ** 2).view(B, C, 3, H, W).sum(dim=2).mean()
             g_wk = 1.0 + self.wk_kappa * e_def
 
-            h_raw = (
-                h_ext
-                + self.bias_s
-                + self.w_ctr.view(1, 1, 1, -1, 1) * s
-                + g_wk * self.w_ort.view(1, 1, 1, -1, 1) * n_sum
-            )
-            h_eff, tens = glial_unit_ball_project(h_raw)
-            last_tens = float(tens.detach().mean().item())
+            # Directional 3x3 factorized spin exchange (INT8 conv weights + spin activations in PTQ)
+            s_ex_in = qf(s_nchw) if quantize else s_nchw
+            ex_d = F.conv2d(s_ex_in, ex_dw_w, padding=1, groups=self.d_spin)
+            ex_nchw = F.conv2d(ex_d, ex_pw_w)
+            ex = ex_nchw.view(B, C, 3, H, W).permute(0, 3, 4, 1, 2)
 
-            # Critically damped BAOAB step on S^2 (mu = 6.0)
+            h_raw = h_ext + bias_p + aniso_p * s + g_wk * ex
+            h_eff, tens = glial_unit_ball_project(h_raw)
+            tens_ps = tens.mean(dim=(1, 2))
+
+            # Critically damped BAOAB on S^2 (mu = 6.0, alpha = 2.2, FP32 geometry)
             v1 = _project_tangent_s2(s, v) + (0.5 * dt * self.mu) * torch.cross(s, h_eff, dim=-1)
             s_mid = _cayley_s2_rotate(s, (0.25 * dt) * v1)
             v1_t = _parallel_transport_s2(s, s_mid, v1)
-            # O step: energy-conserving swirl + friction
             theta = dt * 0.25 * (s_mid * h_eff).sum(dim=-1, keepdim=True)
             v2 = damp * (torch.cos(theta) * v1_t + torch.sin(theta) * torch.cross(s_mid, v1_t, dim=-1))
             s = _cayley_s2_rotate(s_mid, (0.25 * dt) * v2)
             v2_t = _parallel_transport_s2(s_mid, s, v2)
             v = _project_tangent_s2(s, v2_t + (0.5 * dt * self.mu) * torch.cross(s, h_eff, dim=-1))
 
-        return s, last_tens
+        eq_loss = (torch.cross(s, h_eff, dim=-1) ** 2).sum(dim=-1).mean() + (v ** 2).sum(dim=-1).mean() / self.mu
+        fp_loss = ((s - s_prev) ** 2).sum(dim=-1).mean()
+        s_out = qf(s) if quantize else s
+        return s_out, tens_ps, eq_loss, fp_loss
+
+
+# Backward-compatible export name
+KadanoffS2Stage = S2ConvStage
 
 
 class BinocularS2VisualCortex(nn.Module):
-    """Symmetric Left & Right V1 S^2 Kadanoff visual cortex (24x24 -> 8x8 -> 4x4).
+    """Fixed pure-physics binocular S^2 visual cortex (S^2-V2, 5,797 params default).
 
-    Extracts binocular stereo disparity directly via s_L x s_R on S^2.
+    - Shared Siamese Left & Right V1 (24x24 -> 12x12, single batched 2B pass).
+    - Early geometric stereo disparity (s_L x s_R on S^2) fused into 12x12 -> 6x6 stage.
+    - 6x6 factorized refinement stage with alpha=2.2 critical damping & L_eq + L_fp.
+    - Zero LayerNorm, zero BatchNorm, zero GroupNorm, zero buried MLPs.
     """
 
-    def __init__(self, c0: int = 6, c1: int = 8, k_ticks: int = 2, seed: int = 37) -> None:
+    def __init__(self, c0: int = 4, c1: int = 5, k_ticks: int = 2, seed: int = 37) -> None:
         super().__init__()
         self.c0 = int(c0)
         self.c1 = int(c1)
-        # Stage 0: 24x24x3 -> 8x8 non-overlapping 3x3 patches (27 dims)
-        self.l_stage0 = KadanoffS2Stage(d_in=27, n_channels=c0, k_ticks=k_ticks, seed=seed)
-        self.r_stage0 = KadanoffS2Stage(d_in=27, n_channels=c0, k_ticks=k_ticks, seed=seed + 101)
-        # Stage 1: Kadanoff 2x2 block-spin pooling: 8x8 -> 4x4 (4 * c0 * 3 dims)
-        self.l_stage1 = KadanoffS2Stage(d_in=4 * c0 * 3, n_channels=c1, k_ticks=k_ticks, seed=seed + 17)
-        self.r_stage1 = KadanoffS2Stage(d_in=4 * c0 * 3, n_channels=c1, k_ticks=k_ticks, seed=seed + 118)
-        # Unburied linear readouts directly off pooled binocular spins + stereo cross-product
-        self.readout = nn.Linear(c1 * 6, len(VISION_CLASSES), bias=True)
-        self.bearing_head = nn.Linear(c1 * 6, len(VISION_CLASSES) * 2, bias=True)
-        self.door_color_head = nn.Linear(c1 * 6, 1, bias=True)
-        g_lin = torch.linspace(-1.0, 1.0, 4, dtype=torch.float32)
+        d0 = self.c0 * 3
+        d1 = self.c1 * 3
+
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(seed)
+            # Stage 0: Shared Siamese L/R V1 (24x24 -> 12x12)
+            self.proj0 = nn.Conv2d(3, d0, kernel_size=3, stride=2, padding=1, bias=True)
+            self.stage0 = S2ConvStage(n_channels=self.c0, k_ticks=k_ticks, alpha=2.2, seed=seed + 1)
+
+            # Stage 1: Early binocular fusion (12x12 -> 6x6, cat([0.5*(sL+sR), sL x sR]))
+            self.proj1 = nn.Conv2d(2 * d0, d1, kernel_size=3, stride=2, padding=1, bias=True)
+            self.stage1 = S2ConvStage(n_channels=self.c1, k_ticks=k_ticks, alpha=2.2, seed=seed + 17)
+
+            # Stage 2: 6x6 -> 6x6 factorized refinement
+            self.proj2_dw = nn.Conv2d(d1, d1, kernel_size=3, padding=1, groups=d1, bias=False)
+            self.proj2_pw = nn.Conv2d(d1, d1, kernel_size=1, bias=True)
+            self.stage2 = S2ConvStage(n_channels=self.c1, k_ticks=k_ticks, alpha=2.2, seed=seed + 37)
+
+        # Unburied linear readouts directly off settled 6x6 S^2 spins (6*c1 dims = 30 default)
+        self.readout = nn.Linear(self.c1 * 6, len(VISION_CLASSES), bias=True)
+        self.bearing_head = nn.Linear(self.c1 * 6, len(VISION_CLASSES) * 2, bias=True)
+        self.door_color_head = nn.Linear(self.c1 * 6, 1, bias=True)
+        g_lin = torch.linspace(-1.0, 1.0, 6, dtype=torch.float32)
         gy, gx = torch.meshgrid(g_lin, g_lin, indexing="ij")
-        self.register_buffer("grid_x", gx.contiguous().view(1, 4, 4, 1))
-        self.register_buffer("grid_y", gy.contiguous().view(1, 4, 4, 1))
+        self.register_buffer("grid_x", gx.contiguous().view(1, 1, 6, 6))
+        self.register_buffer("grid_y", gy.contiguous().view(1, 1, 6, 6))
         with torch.no_grad():
             self.readout.weight.zero_()
             self.readout.bias.fill_(-0.5)
@@ -400,51 +449,83 @@ class BinocularS2VisualCortex(nn.Module):
     def core_bytes(self) -> int:
         return int(sum(p.numel() * 2 for p in self.parameters()))  # FP16 active footprint
 
-    @staticmethod
-    def _patch3x3(img: Tensor) -> Tensor:
-        """(B, 24, 24, 3) -> (B, 8, 8, 27)."""
-        B, H, W, C = img.shape
-        ph, pw = H // 3, W // 3
-        p = img[:, : ph * 3, : pw * 3, :].reshape(B, ph, 3, pw, 3, C)
-        return p.permute(0, 1, 3, 2, 4, 5).reshape(B, ph, pw, 27)
-
-    @staticmethod
-    def _kadanoff_2x2(s: Tensor) -> Tensor:
-        """(B, 8, 8, C0, 3) -> (B, 4, 4, 4*C0*3)."""
-        B, H, W, C, _ = s.shape
-        bh, bw = H // 2, W // 2
-        b = s[:, : bh * 2, : bw * 2, :, :].reshape(B, bh, 2, bw, 2, C, 3)
-        return b.permute(0, 1, 3, 2, 4, 5, 6).reshape(B, bh, bw, 4 * C * 3)
-
-    def forward(self, eye_left: Tensor, eye_right: Tensor) -> Dict[str, object]:
+    def forward(
+        self,
+        eye_left: Tensor,
+        eye_right: Tensor,
+        *,
+        quantize: bool = False,
+        k_override: Optional[int] = None,
+    ) -> Dict[str, object]:
         """Forward pass for binocular (B, 24, 24, 3) stereo eye tensors."""
-        pl = self._patch3x3(eye_left)
-        pr = self._patch3x3(eye_right)
-        s0_l, tl0 = self.l_stage0(pl)
-        s0_r, tr0 = self.r_stage0(pr)
-        s1_l, tl1 = self.l_stage1(self._kadanoff_2x2(s0_l))
-        s1_r, tr1 = self.r_stage1(self._kadanoff_2x2(s0_r))
+        qf = _q_sym_int8 if quantize else (lambda t: t)
+        B = eye_left.shape[0]
+        d0 = self.c0 * 3
+        d1 = self.c1 * 3
 
-        # Geometric binocular stereo disparity: cross product on S^2
-        stereo_vec = torch.cross(s1_l, s1_r, dim=-1)  # (B, 4, 4, C1, 3)
+        # Stage 0: single batched Siamese pass for both eyes (2B, 3, 24, 24)
+        eyes_cat = torch.cat([eye_left, eye_right], dim=0).permute(0, 3, 1, 2).contiguous()
+        p0_w = qf(self.proj0.weight.detach()) if quantize else self.proj0.weight
+        p0_b = qf(self.proj0.bias.detach()) if quantize else self.proj0.bias
+        h0 = F.conv2d(qf(eyes_cat), p0_w, p0_b, stride=2, padding=1)
+        s0_all, t0_all, eq0, fp0 = self.stage0(_norm_s2_nchw(h0), quantize=quantize, k_override=k_override)
+        s0_l, s0_r = s0_all[:B], s0_all[B:]
+        tl0_ps, tr0_ps = t0_all[:B], t0_all[B:]
+        t0_ps = 0.5 * (tl0_ps + tr0_ps)
+
+        # Early geometric binocular stereo disparity (cross product on S^2)
+        stereo_vec = torch.cross(s0_l, s0_r, dim=-1)  # (B, 12, 12, C0, 3)
         disparity_mag = stereo_vec.norm(dim=-1).mean(dim=(1, 2, 3))  # (B,)
+        m0 = 0.5 * (s0_l + s0_r)
+        fuse0 = torch.cat([m0, stereo_vec], dim=3).permute(0, 3, 4, 1, 2).reshape(B, 2 * d0, 12, 12)
 
-        ventral_feat = (0.5 * (s1_l + s1_r)).mean(dim=(1, 2)).reshape(eye_left.shape[0], -1)
-        dorsal_feat = stereo_vec.mean(dim=(1, 2)).reshape(eye_left.shape[0], -1)
-        feat = torch.cat([ventral_feat, dorsal_feat], dim=-1)
-        logits = self.readout(feat)
+        # Stage 1: Early binocular fusion (12x12 -> 6x6)
+        p1_w = qf(self.proj1.weight.detach()) if quantize else self.proj1.weight
+        p1_b = qf(self.proj1.bias.detach()) if quantize else self.proj1.bias
+        h1 = F.conv2d(qf(fuse0), p1_w, p1_b, stride=2, padding=1)
+        s1, t1_ps, eq1, fp1 = self.stage1(_norm_s2_nchw(h1), quantize=quantize, k_override=k_override)
+        s1_nchw = s1.permute(0, 3, 4, 1, 2).reshape(B, d1, 6, 6)
 
-        # Retinotopic spatial moments over settled 4x4 S^2 grid for (dx, dy) bearing
-        s_mean = (0.5 * (s1_l + s1_r)).reshape(eye_left.shape[0], 4, 4, -1)
-        mx = (s_mean * self.grid_x).mean(dim=(1, 2))
-        my = (s_mean * self.grid_y).mean(dim=(1, 2))
-        dorsal_xy_feat = torch.cat([mx, my], dim=-1)  # (B, C1*6)
-        bearing_xy = torch.tanh(self.bearing_head(dorsal_xy_feat)).view(eye_left.shape[0], len(VISION_CLASSES), 2)
-        door_color_logit = self.door_color_head(feat).squeeze(-1)
+        # Stage 2: 6x6 factorized refinement
+        p2dw_w = qf(self.proj2_dw.weight.detach()) if quantize else self.proj2_dw.weight
+        p2pw_w = qf(self.proj2_pw.weight.detach()) if quantize else self.proj2_pw.weight
+        p2pw_b = qf(self.proj2_pw.bias.detach()) if quantize else self.proj2_pw.bias
+        h2 = F.conv2d(F.conv2d(qf(s1_nchw), p2dw_w, padding=1, groups=d1), p2pw_w, p2pw_b)
+        s2, t2_ps, eq2, fp2 = self.stage2(_norm_s2_nchw(h2), quantize=quantize, k_override=k_override)
+        s2_nchw = s2.permute(0, 3, 4, 1, 2).reshape(B, d1, 6, 6)
+
+        # Unburied pooled & retinotopic spatial moment readouts (6x6 grid)
+        ventral_feat = s2_nchw.mean(dim=(2, 3))
+        dorsal_feat = s2_nchw.amax(dim=(2, 3))
+        feat = qf(torch.cat([ventral_feat, dorsal_feat], dim=-1))
+
+        mx = (s2_nchw * self.grid_x).mean(dim=(2, 3))
+        my = (s2_nchw * self.grid_y).mean(dim=(2, 3))
+        dorsal_xy_feat = qf(torch.cat([mx, my], dim=-1))
+
+        rw = qf(self.readout.weight.detach()) if quantize else self.readout.weight
+        rb = qf(self.readout.bias.detach()) if quantize else self.readout.bias
+        bw = qf(self.bearing_head.weight.detach()) if quantize else self.bearing_head.weight
+        bb = qf(self.bearing_head.bias.detach()) if quantize else self.bearing_head.bias
+        dw = qf(self.door_color_head.weight.detach()) if quantize else self.door_color_head.weight
+        db = qf(self.door_color_head.bias.detach()) if quantize else self.door_color_head.bias
+
+        logits = F.linear(feat, rw, rb)
+        bearing_xy = torch.tanh(F.linear(dorsal_xy_feat, bw, bb)).view(B, len(VISION_CLASSES), 2)
+        door_color_logit = F.linear(feat, dw, db).squeeze(-1)
+
+        glial_ps = (t0_ps + t1_ps + t2_ps) / 3.0
+        gl_mean = float(((tl0_ps + t1_ps + t2_ps) / 3.0).detach().mean().item())
+        gr_mean = float(((tr0_ps + t1_ps + t2_ps) / 3.0).detach().mean().item())
 
         return {
-            "s1_l": s1_l,
-            "s1_r": s1_r,
+            "s0_l": s0_l,
+            "s0_r": s0_r,
+            "s1_l": s0_l,  # alias for connectome V1-L anchor & legacy consumers
+            "s1_r": s0_r,  # alias for connectome V1-R anchor & legacy consumers
+            "s1": s1,
+            "s2": s2,
+            "hiddens": [s0_all, s1, s2],
             "stereo_vec": stereo_vec,
             "disparity": disparity_mag,
             "ventral_feat": ventral_feat,
@@ -454,8 +535,11 @@ class BinocularS2VisualCortex(nn.Module):
             "logits": logits,
             "bearing_xy": bearing_xy,
             "door_color_logit": door_color_logit,
-            "glial_l": 0.5 * (tl0 + tl1),
-            "glial_r": 0.5 * (tr0 + tr1),
+            "glial_l": gl_mean,
+            "glial_r": gr_mean,
+            "glial_ps": glial_ps,
+            "eq_loss": (eq0 + eq1 + eq2) / 3.0,
+            "fp_loss": (fp0 + fp1 + fp2) / 3.0,
         }
 
     def online_visual_update(
@@ -629,25 +713,13 @@ def quantize_visual_cortex_w8a8(
     eye_right: Tensor,
     gt_present: Tensor,
 ) -> Dict[str, float]:
-    """Audit lossless per-tensor symmetric W8A8 INT8 quantization on visual readouts."""
-    from holofield.quantization import dequantize_symmetric_int8, quantize_symmetric_int8
-
+    """Full end-to-end symmetric per-tensor W8A8 INT8 audit across all stages & heads."""
     with torch.no_grad():
-        out = cortex(eye_left, eye_right)
-        feat_fp = out["feat"].to(dtype=torch.float32)  # type: ignore[union-attr]
-        w_fp = cortex.readout.weight.to(dtype=torch.float32)
-        b_fp = cortex.readout.bias.to(dtype=torch.float32)
-        logits_fp = feat_fp @ w_fp.T + b_fp
+        out_fp = cortex(eye_left, eye_right, quantize=False)
+        out_q = cortex(eye_left, eye_right, quantize=True)
+        logits_fp = out_fp["logits"].to(dtype=torch.float32)  # type: ignore[union-attr]
+        logits_q = out_q["logits"].to(dtype=torch.float32)  # type: ignore[union-attr]
 
-        q_f, sc_f = quantize_symmetric_int8(feat_fp)
-        q_w, sc_w = quantize_symmetric_int8(w_fp)
-        q_b, sc_b = quantize_symmetric_int8(b_fp)
-        logits_q = (
-            dequantize_symmetric_int8(q_f, sc_f) @ dequantize_symmetric_int8(q_w, sc_w).T
-            + dequantize_symmetric_int8(q_b, sc_b)
-        )
-
-        # Also count packed INT8 bytes across all 3 heads + stage projections
         all_fp = [p for p in cortex.parameters()]
         fp32_bytes = sum(p.numel() * 4 for p in all_fp)
         int8_bytes = sum(p.numel() * 1 for p in all_fp) + 4 * len(all_fp)
@@ -679,6 +751,7 @@ __all__ = [
     "render_binocular_eye_views",
     "generate_gpu_binocular_batch",
     "quantize_visual_cortex_w8a8",
+    "S2ConvStage",
     "KadanoffS2Stage",
     "BinocularS2VisualCortex",
 ]
