@@ -3,15 +3,15 @@
 **Brain-inspired modular neural architecture uniting specialized [Helion](https://github.com/Vibin6up/Helion) S² / `SU(2)` / `S^(D-1)` spinor `Holospheres` with orthogonal [Solis](https://github.com/Vibin6up/Solis) memory `Holons` through a shared holographic wave field—enabling natural temporal ordering, zero-forgetting cross-modal binding, and self-paced Wake/NREM/REM consolidation on consumer GPUs.**
 
 > [!TIP]
-> **Project Status: PHASE 3D SPINORFLOW PHYSICS & KERNELS (`70/70` Tests Passing on CPU & RTX 3090 CUDA, `BAOAB` + `Glial` + `WK` + `SM_86` Static CUDA Graph `Adaptive-K` `0 B` Spills, `W8A8 INT8` Lossless Quantization, Trap-5 Plasticity, `O(1)` Equivalence, Lean `v4.14.0` Proofs) — `v2.4.0`.**
-> All clean-room modules in `holofield/` (`spinor_math`, `frame_readout`, `holosphere`, `wave_bus`, `holon`, `evidence_ledger`, `checkpoint`, `cuda_kernels`, `quantization`, `gpu_batched_world`, `hemispheres`, `growth`, `neuromodulation`, `verify`, `sleep_controller`, `connectome`, `grounded_language`, `developmental_agent`, `marmoset_world`, and `observatory`) pass **`70/70` deterministic proof & falsification tests** on both CPU-only and RTX 3090 CUDA, backed by **4 self-contained Lean `v4.14.0` formal proof modules** (`lean/HolofieldInvariants/`, zero Mathlib, zero `sorry`), plus an interactive zoom/pan desktop & mobile Observatory with **4-room cooperative puzzles**, **dual-hemisphere `Logic`/`Creative` callosal control**, **live `Glial Tension` OOD sensing**, **dynamic spoken vocabulary**, **human epistemic vigilance**, **neurogenesis graduation**, and **`--pragmatic-only` mode**.
+> **Project Status: PHASE 3D SPINORFLOW PHYSICS & KERNELS (`72/72` Tests Passing on CPU & RTX 3090 CUDA, `BAOAB` + `Glial` + `WK` + `SM_86` Static CUDA Graph `Adaptive-K` `0 B` Spills, `W8A8 INT8` Lossless Quantization, Trap-5 Plasticity, `O(1)` Equivalence, Bidirectional Corpus Callosum, Lean `v4.14.0` Proofs) — `v2.4.1`.**
+> All clean-room modules in `holofield/` (`spinor_math`, `frame_readout`, `holosphere`, `wave_bus`, `holon`, `evidence_ledger`, `checkpoint`, `cuda_kernels`, `quantization`, `gpu_batched_world`, `hemispheres`, `growth`, `neuromodulation`, `verify`, `sleep_controller`, `connectome`, `grounded_language`, `developmental_agent`, `marmoset_world`, and `observatory`) pass **`72/72` deterministic proof & falsification tests** on both CPU-only and RTX 3090 CUDA, backed by **4 self-contained Lean `v4.14.0` formal proof modules** (`lean/HolofieldInvariants/`, zero Mathlib, zero `sorry`), plus an interactive zoom/pan desktop & mobile Observatory with **4-room cooperative puzzles**, **fiber-invariant bidirectional `Logic`/`Creative` callosal coupling**, **live `Glial Tension` OOD sensing**, **dynamic spoken vocabulary**, **human epistemic vigilance**, **neurogenesis graduation**, and **`--pragmatic-only` mode**.
 
 ---
 
 ## Watch Both Marmoset Brains Live (Observatory Quickstart)
 
 ```bash
-# 1. Run all 70 proof & falsification gates (Phase 0 + 1B + 1C + 2A + 2B CUDA/Lean + 3A/3B/3C/3D)
+# 1. Run all 72 proof & falsification gates (Phase 0 + 1B + 1C + 2A + 2B CUDA/Lean + 3A/3B/3C/3D)
 python3 -m unittest discover -s tests -v
 
 # 2. Live multi-pane Terminal TUI (Rich): firing ganglia, myelin bars, 2D room & dialogue
@@ -176,6 +176,7 @@ See [`NOTICE`](NOTICE) and [`BLUEPRINT.md`](BLUEPRINT.md) Part II for complete c
 | [`docs/NEURAL_GROWTH_AND_MORPHOGENESIS.md`](docs/NEURAL_GROWTH_AND_MORPHOGENESIS.md) | Critical-period cascading / PNN lock, Dual `GradMax` unit-sphere birth, `SRigL` REM spine triage, `< 256 B` `OMP-1` myelination, and `NORACL` `AutoMitosis`. |
 | [`docs/NEUROMODULATION_AND_LOCAL_CREDIT.md`](docs/NEUROMODULATION_AND_LOCAL_CREDIT.md) | Three-factor Yagishita eligibility, multi-drive HRL + oxytocin-VTA reward, `OpAL*` D1/D2 gate, Tashiro NMDA survival, and zero-BPTT `JFB` + `e-prop`/`G3F` credit. |
 | [`docs/FRONTIER_BRIDGES_AND_SAFEGUARDS.md`](docs/FRONTIER_BRIDGES_AND_SAFEGUARDS.md) | Zero-SFU Gudermannian–Cayley `h3 <-> SU(2)` bridge, Doya–Caligiore + closed-form `EFE`, 1-step corollary `RSA` + epistemic vigilance, and `96 B` astrocytic `A1R` homeostasis. |
+| [`docs/MARMOSET_LIVE_ANALYSIS_STEP14K.md`](docs/MARMOSET_LIVE_ANALYSIS_STEP14K.md) | Step-14K empirical analysis of the live evolved pair: head-to-head intelligence, emergent dialect split, grammar audit, recurring proto-phrases, and Phase 4 readiness. |
 | [`docs/RESEARCH_LEDGER.md`](docs/RESEARCH_LEDGER.md) | Permanent 9-table Git research ledger archiving every verified citation, upstream baseline, bibliographic correction, and `ADOPT`/`SAFEGUARD`/`REJECT` decision. |
 | [`NOTICE`](NOTICE) | Apache-2.0 attribution and clean-room conceptual citations. |
 | [`LICENSE`](LICENSE) | Apache License, Version 2.0 (`Copyright 2026 Vibin6up`). |
