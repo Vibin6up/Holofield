@@ -69,6 +69,7 @@ from holofield.growth import (
 )
 from holofield.llm_bridge import LLMBridgeConfig, QwenHolofieldBridge
 from holofield.verify import SheafEpistemicArbitrator
+from holofield.vision import render_binocular_eye_views
 from holofield.neuromodulation import compute_vta_rpe, tashiro_rem_survival
 
 WorldMode = Literal["autonomous", "scripted"]
@@ -101,6 +102,7 @@ class DualMarmosetWorld:
         pragmatic_only: bool = False,
         layout: WorldLayout | None = None,
         llm_config: LLMBridgeConfig | None = None,
+        brain_layer: int = 3,
     ) -> None:
         self._explicit_layout: WorldLayout | None = layout
         self.layout: WorldLayout = layout if layout in ("2room", "4room") else "2room"
@@ -126,8 +128,8 @@ class DualMarmosetWorld:
         self.stage: str = stage if stage is not None else ("D0" if mode == "autonomous" else "D5")
         self.rng = SplitStreamRNG(seed=seed)
 
-        self.brain_a = MarmosetBrain(name="Marmoset-A", layer=2, seed=self.rng.subseed("agent_a"))
-        self.brain_b = MarmosetBrain(name="Marmoset-B", layer=2, seed=self.rng.subseed("agent_b"))
+        self.brain_a = MarmosetBrain(name="Marmoset-A", layer=brain_layer, seed=self.rng.subseed("agent_a"))
+        self.brain_b = MarmosetBrain(name="Marmoset-B", layer=brain_layer, seed=self.rng.subseed("agent_b"))
         self.brain_a.position = [2.5, 2.5] if self.layout == "4room" else [1.5, 1.0]
         self.brain_b.position = [12.5, 9.5] if self.layout == "4room" else [6.0, 4.0]
         self.brain_a.drives.hunger = 0.25
@@ -1179,11 +1181,27 @@ class DualMarmosetWorld:
         if promo:
             event = promo
 
+        # Binocular S^2 Kadanoff visual cortex pass (real occluded 24x24 RGB eyes!)
+        vis_res_a = {"disparity": 0.0, "v1_l_sal": 0.25, "v1_r_sal": 0.25, "ventral_sal": 0.65 if vis_a else 0.25, "dorsal_sal": 0.60, "vis_acc": 0.0}
+        vis_res_b = {"disparity": 0.0, "v1_l_sal": 0.25, "v1_r_sal": 0.25, "ventral_sal": 0.65 if vis_b else 0.25, "dorsal_sal": 0.60, "vis_acc": 0.0}
+        if self.brain_a.vision is not None:
+            el_a, er_a, gt_a = render_binocular_eye_views(
+                self.brain_a.position, self, partner_pos=self.brain_b.position, partner_is_a=False
+            )
+            vis_res_a = self.brain_a.observe_binocular_eyes(el_a, er_a, gt_present=gt_a, learn_readout=True)
+        if self.brain_b.vision is not None:
+            el_b, er_b, gt_b = render_binocular_eye_views(
+                self.brain_b.position, self, partner_pos=self.brain_a.position, partner_is_a=True
+            )
+            vis_res_b = self.brain_b.observe_binocular_eyes(el_b, er_b, gt_present=gt_b, learn_readout=True)
+
         # Step PyTorch brain dynamics
         sal_a = {
             "sensory_colliculus": 0.45 + 0.45 * float(ctx_a[0].item()),
-            "ventral_what": 0.65 if vis_a else 0.25,
-            "dorsal_where": 0.60,
+            "visual_v1_left": vis_res_a["v1_l_sal"],
+            "visual_v1_right": vis_res_a["v1_r_sal"],
+            "ventral_what": max(0.65 if vis_a else 0.25, vis_res_a["ventral_sal"]),
+            "dorsal_where": max(0.60, vis_res_a["dorsal_sal"]),
             "trn_thalamic_gate": 0.65,
             "vocal_text_production": 0.90 if text_a else 0.20,
             "auditory_text_comprehension": 0.85 if text_b else 0.20,
@@ -1192,8 +1210,10 @@ class DualMarmosetWorld:
         }
         sal_b = {
             "sensory_colliculus": 0.45 + 0.45 * float(ctx_b[0].item()),
-            "ventral_what": 0.65 if vis_b else 0.25,
-            "dorsal_where": 0.60,
+            "visual_v1_left": vis_res_b["v1_l_sal"],
+            "visual_v1_right": vis_res_b["v1_r_sal"],
+            "ventral_what": max(0.65 if vis_b else 0.25, vis_res_b["ventral_sal"]),
+            "dorsal_where": max(0.60, vis_res_b["dorsal_sal"]),
             "trn_thalamic_gate": 0.65,
             "vocal_text_production": 0.90 if text_b else 0.20,
             "auditory_text_comprehension": 0.85 if text_a else 0.20,
@@ -1274,6 +1294,10 @@ class DualMarmosetWorld:
                 "sheaf_outlier_b": self.brain_b.last_sheaf_outlier,
                 "sleep_kappa_a": round(self.brain_a.sleep.drift_tracker.last_kappa, 3),
                 "sleep_kappa_b": round(self.brain_b.sleep.drift_tracker.last_kappa, 3),
+                "vision_disparity_a": round(self.brain_a.last_visual_disparity, 3),
+                "vision_disparity_b": round(self.brain_b.last_visual_disparity, 3),
+                "vision_acc_a": round(self.brain_a.last_visual_acc, 3),
+                "vision_acc_b": round(self.brain_b.last_visual_acc, 3),
                 "rss_mib": round(_process_rss_mib(), 1),
                 "llm": self.llm_bridge.snapshot(),
                 "lexicon": self._lexicon_telemetry(),

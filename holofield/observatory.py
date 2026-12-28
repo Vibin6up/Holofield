@@ -259,6 +259,9 @@ _WEB_HTML = """<!doctype html>
   .lex-chips { display:flex; flex-wrap:wrap; gap:4px; margin-top:5px; }
   .lex-chip { font-size:10px; padding:1px 6px; border-radius:999px; background:#111827; border:1px solid #263248; color:#cbd5e1; }
   .mem-pill { font-size:10px; padding:1px 7px; border-radius:999px; background:rgba(167,139,250,0.14); border:1px solid rgba(167,139,250,0.45); color:#ddd6fe; }
+  .eye-row { display:flex; align-items:center; justify-content:space-between; gap:6px; margin-top:5px; font-size:10px; color:#94a3b8; }
+  .eye-pair { display:inline-flex; align-items:center; gap:4px; }
+  .eye-cv { width:38px; height:38px; image-rendering:pixelated; border:1px solid #334155; border-radius:4px; background:#05080f; display:inline-block; }
   #room { cursor:grab; touch-action:none; }
   #room.dragging { cursor:grabbing; }
   .map-tools { display:inline-flex; align-items:center; gap:4px; }
@@ -380,13 +383,21 @@ _WEB_HTML = """<!doctype html>
     <canvas id="bus" width="360" height="54" style="margin-top:8px;"></canvas>
   </section>
   <section class="card panel-brain panel-brain-a">
-    <h2><span style="color:var(--a)">Marmoset-A · 12 Ganglia</span><span id="infoA"></span></h2>
+    <h2><span style="color:var(--a)" id="titleA">Marmoset-A · 14 Ganglia</span><span id="infoA"></span></h2>
     <canvas id="brainA" width="460" height="320"></canvas>
+    <div class="eye-row">
+      <span class="eye-pair">L <canvas class="eye-cv" id="eyeAL" width="24" height="24"></canvas> R <canvas class="eye-cv" id="eyeAR" width="24" height="24"></canvas></span>
+      <span id="visInfoA">V1 S² waiting...</span>
+    </div>
     <div class="bars" id="barsA"></div>
   </section>
   <section class="card panel-brain panel-brain-b">
-    <h2><span style="color:var(--b)">Marmoset-B · 12 Ganglia</span><span id="infoB"></span></h2>
+    <h2><span style="color:var(--b)" id="titleB">Marmoset-B · 14 Ganglia</span><span id="infoB"></span></h2>
     <canvas id="brainB" width="460" height="320"></canvas>
+    <div class="eye-row">
+      <span class="eye-pair">L <canvas class="eye-cv" id="eyeBL" width="24" height="24"></canvas> R <canvas class="eye-cv" id="eyeBR" width="24" height="24"></canvas></span>
+      <span id="visInfoB">V1 S² waiting...</span>
+    </div>
     <div class="bars" id="barsB"></div>
   </section>
   <section class="card panel-stats">
@@ -399,7 +410,8 @@ const SHORT = {
   sensory_colliculus:'SC', trn_thalamic_gate:'TRN', basal_action_gate:'Basal/PAG',
   interoceptive_drive:'Hypothal', cerebellar_predictor:'Cerebellum', ventral_what:'Ventral',
   dorsal_where:'Dorsal', auditory_text_comprehension:'Text-Ear', vocal_text_production:'Text-Voice',
-  parietal_numeric_compute:'Parietal S7', granular_pfc_planner:'PFC (h3)', social_other_tracker:'Social'
+  parietal_numeric_compute:'Parietal S7', granular_pfc_planner:'PFC (h3)', social_other_tracker:'Social',
+  visual_v1_left:'L-V1 (S2)', visual_v1_right:'R-V1 (S2)'
 };
 const SPEEDS = [{label:'1x', val:'normal'}, {label:'3x', val:'fast'}, {label:'Slow', val:'slow'}];
 const CHAT_TARGETS = [{label:'To: Both', val:'both'}, {label:'To: A', val:'A'}, {label:'To: B', val:'B'}];
@@ -555,16 +567,18 @@ function resetMapView() {
   });
 })();
 const HEMI_POS = {
-  granular_pfc_planner: [0.26, 0.25],
-  parietal_numeric_compute: [0.14, 0.42],
-  dorsal_where: [0.35, 0.43],
+  visual_v1_left: [0.10, 0.25],
+  granular_pfc_planner: [0.30, 0.25],
+  parietal_numeric_compute: [0.15, 0.44],
+  dorsal_where: [0.35, 0.44],
   ventral_what: [0.15, 0.64],
   sensory_colliculus: [0.35, 0.69],
   cerebellar_predictor: [0.24, 0.85],
   trn_thalamic_gate: [0.50, 0.52],
-  social_other_tracker: [0.74, 0.25],
-  auditory_text_comprehension: [0.65, 0.43],
-  vocal_text_production: [0.86, 0.42],
+  social_other_tracker: [0.70, 0.25],
+  visual_v1_right: [0.90, 0.25],
+  auditory_text_comprehension: [0.65, 0.44],
+  vocal_text_production: [0.86, 0.44],
   basal_action_gate: [0.84, 0.66],
   interoceptive_drive: [0.70, 0.84]
 };
@@ -807,6 +821,23 @@ function drawBus(frame) {
   ctx.fillStyle = '#94a3b8'; ctx.font = 'bold 10px monospace';
   ctx.fillText(`WaveBus M=1024 | ${frame.brain_a.phase} | R_sync=${R.toFixed(2)}`, 8, 13);
 }
+function drawEye(id, b64, size) {
+  const c = document.getElementById(id);
+  if (!c || !b64) return;
+  const sz = Number(size || 24);
+  if (c.width !== sz || c.height !== sz) { c.width = sz; c.height = sz; }
+  const ctx = c.getContext('2d');
+  const raw = atob(b64);
+  const imgData = ctx.createImageData(sz, sz);
+  const d = imgData.data;
+  for (let i = 0, j = 0; i < raw.length && j < d.length; i += 3, j += 4) {
+    d[j] = raw.charCodeAt(i);
+    d[j + 1] = raw.charCodeAt(i + 1);
+    d[j + 2] = raw.charCodeAt(i + 2);
+    d[j + 3] = 255;
+  }
+  ctx.putImageData(imgData, 0, 0);
+}
 function renderBars(id, b, accent) {
   const d = b.drives;
   document.getElementById(id).innerHTML = `
@@ -833,6 +864,19 @@ async function poll() {
     document.getElementById('infoA').textContent = `${frame.brain_a.sleep_mode} · DA ${frame.brain_a.da_rpe.toFixed(2)} · ~${Math.round(frame.brain_a.active_bytes/1024)} KiB`;
     document.getElementById('infoB').textContent = `${frame.brain_b.sleep_mode} · DA ${frame.brain_b.da_rpe.toFixed(2)} · ~${Math.round(frame.brain_b.active_bytes/1024)} KiB`;
     document.getElementById('waveInfo').textContent = frame.brain_a.phase;
+    const tA = document.getElementById('titleA'); if (tA) tA.textContent = `Marmoset-A · ${frame.brain_a.ganglia.length} Ganglia`;
+    const tB = document.getElementById('titleB'); if (tB) tB.textContent = `Marmoset-B · ${frame.brain_b.ganglia.length} Ganglia`;
+    const vA = frame.brain_a.vision || {}, vB = frame.brain_b.vision || {};
+    if (vA.enabled) {
+      drawEye('eyeAL', vA.eye_l, vA.size); drawEye('eyeAR', vA.eye_r, vA.size);
+      const el = document.getElementById('visInfoA');
+      if (el) el.textContent = `disp=${Number(vA.disparity || 0).toFixed(3)} · vis=${Math.round(Number(vA.acc || 0) * 100)}%`;
+    }
+    if (vB.enabled) {
+      drawEye('eyeBL', vB.eye_l, vB.size); drawEye('eyeBR', vB.eye_r, vB.size);
+      const el = document.getElementById('visInfoB');
+      if (el) el.textContent = `disp=${Number(vB.disparity || 0).toFixed(3)} · vis=${Math.round(Number(vB.acc || 0) * 100)}%`;
+    }
     drawBrain('brainA', frame.brain_a, '#34d399');
     drawBrain('brainB', frame.brain_b, '#e879f9');
     drawRoom(frame);
@@ -893,7 +937,7 @@ async function poll() {
       ? `<details class="lex-box" id="seedDetails" ${seedOpen ? 'open' : ''}><summary><span>Base Seed Words (${baseList.length})</span><span style="color:#94a3b8">tap to toggle</span></summary><div class="lex-chips">${baseList.map(w => `<span class="lex-chip">${escapeHtml(w)}</span>`).join('')}</div></details>`
       : '';
     const lexSection = `<details class="lex-box" id="lexDetails" ${lexOpen ? 'open' : ''}><summary><span>Lexicon (${taughtList.length} taught · ${certList.length} certified)</span><span style="color:#94a3b8">A↔B align</span></summary><div style="margin-top:4px;">${taughtHtml}</div><div style="margin-top:6px;font-size:10px;color:#c4b5fd;font-weight:700;">Certified Holon Memories (Recall-Before-Wake)</div>${certHtml}${baseHtml}</details>`;
-    document.getElementById('stats').innerHTML = `<div class="stat-item"><strong>Phase 4C State</strong> · Map: ${escapeHtml((lrn.layout || '2room').toUpperCase())} · Core: ${escapeHtml((lrn.integrator || 'BAOAB').toUpperCase())}+WK · Rule: ${escapeHtml(lrn.lever_rule || 'MATCH_COLOR')} · Rev: ${lrn.rule_revisions || 0} · Switches: ${lrn.switches_activated || 0}<br/><span style="color:#94a3b8;font-size:11px;">Hemi A: ${escapeHtml(lrn.dominant_a || 'LOGIC')} (${(lrn.alpha_logic_a ?? 0.65).toFixed(2)}) · B: ${escapeHtml(lrn.dominant_b || 'LOGIC')} (${(lrn.alpha_logic_b ?? 0.65).toFixed(2)}) · Coh: ${(lrn.callosal_coh_a ?? 0.7).toFixed(2)}/${(lrn.callosal_coh_b ?? 0.7).toFixed(2)} · Creative Wins: ${lrn.creative_breakthroughs || 0}<br/>Glial Tension: A=${(lrn.glial_tension_a ?? 0).toFixed(3)} B=${(lrn.glial_tension_b ?? 0).toFixed(3)} · OOD: ${(lrn.glial_ood_a ?? 0).toFixed(3)}/${(lrn.glial_ood_b ?? 0).toFixed(3)}<br/>${p4bLine}<br/>${llmLine}<br/>Taught: ${lrn.custom_words_taught || 0} · Spoken: ${lrn.custom_words_spoken || 0} · Mode: ${lrn.pragmatic_only ? 'PRAGMATIC' : 'GROUNDED'} (R=${lrn.pragmatic_rewards || 0})<br/>Trust(Human): A=${(lrn.human_trust_a ?? 0.8).toFixed(2)} B=${(lrn.human_trust_b ?? 0.8).toFixed(2)} · Lies: ${lrn.contradictions_caught || 0} · Grad: ${lrn.neurogenesis_graduated || 0} · Sleeps: ${lrn.sleep_cycles || 0}<br/>EvidenceLedger SHA-256: ${lrn.ledger_ok === false ? 'ERROR' : 'OK'} (A=${lrn.ledger_a || 0}, B=${lrn.ledger_b || 0}) · CB-Err ${(lrn.cb_err || 0).toFixed(3)} · RSS ${(lrn.rss_mib ?? 0).toFixed(0)} MiB</span></div>` + [frame.brain_a, frame.brain_b].map(b => {
+    document.getElementById('stats').innerHTML = `<div class="stat-item"><strong>Phase 5A State</strong> · Map: ${escapeHtml((lrn.layout || '2room').toUpperCase())} · Core: ${escapeHtml((lrn.integrator || 'BAOAB').toUpperCase())}+WK · Rule: ${escapeHtml(lrn.lever_rule || 'MATCH_COLOR')} · Rev: ${lrn.rule_revisions || 0} · Switches: ${lrn.switches_activated || 0}<br/><span style="color:#94a3b8;font-size:11px;">Hemi A: ${escapeHtml(lrn.dominant_a || 'LOGIC')} (${(lrn.alpha_logic_a ?? 0.65).toFixed(2)}) · B: ${escapeHtml(lrn.dominant_b || 'LOGIC')} (${(lrn.alpha_logic_b ?? 0.65).toFixed(2)}) · Coh: ${(lrn.callosal_coh_a ?? 0.7).toFixed(2)}/${(lrn.callosal_coh_b ?? 0.7).toFixed(2)} · Creative Wins: ${lrn.creative_breakthroughs || 0}<br/>Glial Tension: A=${(lrn.glial_tension_a ?? 0).toFixed(3)} B=${(lrn.glial_tension_b ?? 0).toFixed(3)} · OOD: ${(lrn.glial_ood_a ?? 0).toFixed(3)}/${(lrn.glial_ood_b ?? 0).toFixed(3)}<br/>Vision S² Disp: A=${(lrn.vision_disparity_a ?? 0).toFixed(3)} B=${(lrn.vision_disparity_b ?? 0).toFixed(3)} · VisAcc: ${Math.round((lrn.vision_acc_a ?? 0)*100)}%/${Math.round((lrn.vision_acc_b ?? 0)*100)}%<br/>${p4bLine}<br/>${llmLine}<br/>Taught: ${lrn.custom_words_taught || 0} · Spoken: ${lrn.custom_words_spoken || 0} · Mode: ${lrn.pragmatic_only ? 'PRAGMATIC' : 'GROUNDED'} (R=${lrn.pragmatic_rewards || 0})<br/>Trust(Human): A=${(lrn.human_trust_a ?? 0.8).toFixed(2)} B=${(lrn.human_trust_b ?? 0.8).toFixed(2)} · Lies: ${lrn.contradictions_caught || 0} · Grad: ${lrn.neurogenesis_graduated || 0} · Sleeps: ${lrn.sleep_cycles || 0}<br/>EvidenceLedger SHA-256: ${lrn.ledger_ok === false ? 'ERROR' : 'OK'} (A=${lrn.ledger_a || 0}, B=${lrn.ledger_b || 0}) · CB-Err ${(lrn.cb_err || 0).toFixed(3)} · RSS ${(lrn.rss_mib ?? 0).toFixed(0)} MiB</span></div>` + [frame.brain_a, frame.brain_b].map(b => {
       const hs = Object.entries(b.holons).map(([k,v]) => `${k}: ${v.channels}ch/${v.spawns}sp`).join(' · ');
       const meanM = (b.ganglia.reduce((acc, g) => acc + g.myelin, 0) / b.ganglia.length).toFixed(3);
       return `<div class="stat-item"><strong>${escapeHtml(b.name)}</strong> (${b.sleep_mode}) · rel=${b.partner_reliability} · mean myelin=${meanM}<br/><span style="color:#94a3b8;font-size:11px;">${escapeHtml(hs)}</span></div>`;

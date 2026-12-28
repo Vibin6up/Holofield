@@ -40,6 +40,7 @@ from holofield.holon import Holon
 from holofield.holosphere import Holosphere, HolosphereConfig, ManifoldKind
 from holofield.neuromodulation import HomeostaticDrives, OpALStarGate
 from holofield.sleep_controller import HomeostaticSleepController
+from holofield.vision import VISION_CLASSES, BinocularS2VisualCortex, encode_rgb_b64
 from holofield.wave_bus import (
     EventBoundaryStamp,
     ExecutiveEventBoundaryDetector,
@@ -84,6 +85,9 @@ MARMOSET_GANGLIA: Tuple[GanglionSpec, ...] = (
     GanglionSpec(2, "parietal_numeric_compute", "LIP / MIP / PCC", "sd", 8, 0.70, "rich_club_core", 16, 8, 6, 0.50, 0.20),
     GanglionSpec(2, "granular_pfc_planner", "DLPFC A46 / A10", "h3", 3, 0.88, "rich_club_core", 16, 8, 6, 0.78, 0.28),
     GanglionSpec(2, "social_other_tracker", "mPFC / ACCg / TPJ", "su2", 4, 1.00, "rich_club_core", 20, 8, 6, 0.86, 0.46),
+    # Layer 3 — Binocular Visual Cortex (+2 -> 14 ganglia, S^2 Kadanoff L/R eyes)
+    GanglionSpec(3, "visual_v1_left", "L-V1 / LGN (S2)", "s2", 3, 0.10, "periphery", 16, 8, 4, 0.08, 0.30),
+    GanglionSpec(3, "visual_v1_right", "R-V1 / LGN (S2)", "s2", 3, 0.10, "periphery", 16, 8, 4, 0.92, 0.30),
 )
 
 
@@ -231,7 +235,22 @@ class MarmosetBrain:
             hip_h = Holon(name="HippocampalHolon", d_k=d_holon, d_out=d_holon)
             hip_h.attach_tap("ventral_what", d_holon)
             hip_h.attach_tap("dorsal_where", d_holon)
+            if layer >= 3:
+                hip_h.attach_tap("visual_v1_binocular", d_holon)
             self.holons["HippocampalHolon"] = hip_h
+
+        self.vision: BinocularS2VisualCortex | None = (
+            BinocularS2VisualCortex(seed=seed * 37) if layer >= 3 else None
+        )
+        self.last_visual_disparity: float = 0.0
+        self.last_visual_glial_l: float = 0.0
+        self.last_visual_glial_r: float = 0.0
+        self.last_visual_acc: float = 0.0
+        self.last_eye_l_b64: str = ""
+        self.last_eye_r_b64: str = ""
+        self.last_visual_probs: Dict[str, float] = {}
+        self._vis_hits: int = 0
+        self._vis_att: int = 0
 
         if layer >= 2:
             lex_h = Holon(name="LexicalSemanticHolon", d_k=d_holon, d_out=d_holon)
@@ -283,7 +302,70 @@ class MarmosetBrain:
         for h in self.holons.values():
             for ch in h.channels:
                 total += ch.weight.numel() * 2  # packed FP16 active footprint estimate
+        if self.vision is not None:
+            total += self.vision.core_bytes
         return total
+
+    def observe_binocular_eyes(
+        self,
+        eye_l: Tensor,
+        eye_r: Tensor,
+        gt_present: Dict[str, float] | None = None,
+        learn_readout: bool = True,
+    ) -> Dict[str, float]:
+        """Process Left & Right 24x24 RGB eyes through binocular S^2 Kadanoff V1 cortex."""
+        if self.vision is None:
+            return {"disparity": 0.0, "v1_l_sal": 0.0, "v1_r_sal": 0.0, "ventral_sal": 0.0, "dorsal_sal": 0.0, "vis_acc": 0.0}
+        with torch.no_grad():
+            out = self.vision(eye_l.unsqueeze(0), eye_r.unsqueeze(0))
+            s1_l: Tensor = out["s1_l"]  # type: ignore[assignment]
+            s1_r: Tensor = out["s1_r"]  # type: ignore[assignment]
+            disp = float(out["disparity"].mean().item())  # type: ignore[union-attr]
+            gl = float(out["glial_l"])  # type: ignore[arg-type]
+            gr = float(out["glial_r"])  # type: ignore[arg-type]
+            feat: Tensor = out["feat"]  # type: ignore[assignment]
+            probs = torch.sigmoid(out["logits"].reshape(-1))  # type: ignore[union-attr]
+
+            # Anchor visual_v1_left & visual_v1_right directly onto pooled S^2 eye spins
+            for g_name, s_eye in (("visual_v1_left", s1_l), ("visual_v1_right", s1_r)):
+                g = self.ganglia.get(g_name)
+                if g is not None:
+                    # (4, 4, C1, 3) -> mean per spatial block -> tile cleanly onto ganglion slot count
+                    flat_s = s_eye[0].mean(dim=2).reshape(-1, 3).to(dtype=g.last_anchor.dtype)
+                    n_tot = g.last_anchor.shape[0]
+                    reps = (n_tot + flat_s.shape[0] - 1) // flat_s.shape[0]
+                    tiled = flat_s.repeat(reps, 1)[:n_tot]
+                    tiled = tiled / tiled.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+                    g.last_anchor.copy_(tiled.detach())
+
+            self.last_visual_disparity = disp
+            self.last_visual_glial_l = gl
+            self.last_visual_glial_r = gr
+            self.last_eye_l_b64 = encode_rgb_b64(eye_l)
+            self.last_eye_r_b64 = encode_rgb_b64(eye_r)
+            self.last_visual_probs = {
+                cls: round(float(probs[i].item()), 3) for i, cls in enumerate(VISION_CLASSES)
+            }
+
+            if gt_present is not None:
+                gt_vec = torch.tensor([float(gt_present.get(c, 0.0)) for c in VISION_CLASSES], dtype=probs.dtype)
+                pred_bin = (probs >= 0.5).to(dtype=probs.dtype)
+                step_acc = float((pred_bin == (gt_vec >= 0.5).to(dtype=probs.dtype)).float().mean().item())
+                self._vis_hits += int((pred_bin == (gt_vec >= 0.5).to(dtype=probs.dtype)).sum().item())
+                self._vis_att += len(VISION_CLASSES)
+                self.last_visual_acc = (0.90 * self.last_visual_acc + 0.10 * step_acc) if self._vis_att > len(VISION_CLASSES) else step_acc
+                if learn_readout:
+                    self.vision.online_visual_update(feat, gt_vec, lr=0.06)
+
+            max_p = float(probs.max().item())
+            return {
+                "disparity": disp,
+                "v1_l_sal": max(0.20, min(0.98, 0.35 + 0.45 * gl)),
+                "v1_r_sal": max(0.20, min(0.98, 0.35 + 0.45 * gr)),
+                "ventral_sal": max(0.25, min(0.98, 0.35 + 0.55 * max_p)),
+                "dorsal_sal": max(0.25, min(0.98, 0.35 + 0.90 * disp)),
+                "vis_acc": self.last_visual_acc,
+            }
 
     def allowed_direct_edge(self, src_name: str, dst_name: str) -> bool:
         """Bow-Tie connectome law: zero dense O(G^2) periphery-to-periphery shortcuts."""
@@ -479,6 +561,21 @@ class MarmosetBrain:
             "sheaf_energy": round(self.last_sheaf_energy, 3),
             "sheaf_outlier": self.last_sheaf_outlier,
             "sleep_kappa": round(self.sleep.drift_tracker.last_kappa, 3),
+            "vision": (
+                {
+                    "enabled": True,
+                    "size": 24,
+                    "disparity": round(self.last_visual_disparity, 3),
+                    "glial_l": round(self.last_visual_glial_l, 3),
+                    "glial_r": round(self.last_visual_glial_r, 3),
+                    "acc": round(self.last_visual_acc, 3),
+                    "eye_l": self.last_eye_l_b64,
+                    "eye_r": self.last_eye_r_b64,
+                    "probs": dict(self.last_visual_probs),
+                }
+                if self.vision is not None
+                else {"enabled": False}
+            ),
             "hemispheres": self.hemispheres.snapshot(),
             "active_bytes": self.active_core_bytes,
             "ganglia": ganglia_out,

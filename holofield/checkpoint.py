@@ -178,6 +178,11 @@ def _serialize_brain(brain: MarmosetBrain) -> Dict[str, object]:
         "hemispheres": brain.hemispheres.snapshot(),
         "ganglia": ganglia_json,
         "holons": holons_json,
+        "vision": (
+            {k: _tensor_to_json(v) for k, v in brain.vision.state_dict().items()}
+            if brain.vision is not None
+            else None
+        ),
     }
 
 
@@ -199,7 +204,9 @@ def _restore_brain(brain: MarmosetBrain, data: Dict[str, object]) -> None:
     brain.torus.coords = [float(c) for c in tr["coords"]]  # type: ignore[index]
 
     wb = data["wave_bus"]  # type: ignore[assignment]
-    brain.wave_bus.myelin.copy_(_tensor_from_json(wb["myelin"]))  # type: ignore[index]
+    m_old = _tensor_from_json(wb["myelin"])  # type: ignore[index]
+    n_m = min(int(m_old.numel()), int(brain.wave_bus.myelin.numel()))
+    brain.wave_bus.myelin[:n_m].copy_(m_old[:n_m])
     ck = wb["clock"]  # type: ignore[index]
     brain.wave_bus.clock.step_count = int(ck["step_count"])
     brain.wave_bus.clock.slow_phase = float(ck["slow_phase"])
@@ -210,7 +217,8 @@ def _restore_brain(brain: MarmosetBrain, data: Dict[str, object]) -> None:
     brain.sleep.mode = str(sl["mode"])  # type: ignore[index]
     ab = sl["astro_buf"]  # type: ignore[index]
     arr = np.array(ab["data"], dtype=np.float32).reshape(tuple(int(x) for x in ab["shape"]))
-    brain.sleep.astro.buf[:] = arr
+    n_a = min(int(arr.shape[0]), int(brain.sleep.astro.buf.shape[0]))
+    brain.sleep.astro.buf[:n_a] = arr[:n_a]
 
     brain.last_speech = str(data.get("last_speech", ""))
     brain.last_da_rpe = float(data.get("last_da_rpe", 0.0))  # type: ignore[arg-type]
@@ -291,6 +299,16 @@ def _restore_brain(brain: MarmosetBrain, data: Dict[str, object]) -> None:
         h.prune_count = int(hd["prune_count"])
         h.budget.hot_slots = int(hd.get("hot_slots", len(h.channels)))
         h.budget.cold_slots = int(hd.get("cold_slots", 0))
+
+    vis_data = data.get("vision")
+    if isinstance(vis_data, dict) and brain.vision is not None:
+        sd = brain.vision.state_dict()
+        with torch.no_grad():
+            for vk, vd in vis_data.items():
+                if vk in sd:
+                    vt = _tensor_from_json(vd)
+                    if vt.shape == sd[vk].shape:
+                        sd[vk].copy_(vt)
 
 
 def _serialize_agent(agent: AutonomousMarmosetAgent) -> Dict[str, object]:
