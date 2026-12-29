@@ -1830,6 +1830,19 @@ class AutonomousMarmosetAgent:
         promotion until symmetric +v / -v measurements unconfound world drift vs. gradient.
         """
         q_kind = str(getattr(epistemic_question, "ambiguity_kind", "")) if epistemic_question is not None else ""
+        wb_det = getattr(getattr(self.brain, "wave_bus", None), "prime_detector", None)
+        prime_blocked = (q_kind == "PRIME_SCALE_BIAS") or bool(wb_det is not None and getattr(wb_det, "bias_alert_active", False))
+        if prime_blocked:
+            hol = self.brain.holons.get(holon_name) or next(iter(self.brain.holons.values()))
+            return hol.verify_hypothesis_with_world_echo(
+                proposal_id=proposal_id,
+                psi_pred=psi_pred,
+                psi_echo=psi_echo,
+                theta_echo=theta_echo,
+                btsp_trace=self.brain.btsp_trace,
+                prime_bias_blocked=True,
+                epistemic_question=epistemic_question,
+            )
         needs_probe = (q_kind == "DRIFT_VS_GRADIENT") or (self.pending_heading_probe is not None)
         probe_res: Dict[str, float] | None = None
         if needs_probe:
@@ -1850,6 +1863,7 @@ class AutonomousMarmosetAgent:
             psi_echo=psi_echo,
             theta_echo=theta_echo,
             btsp_trace=self.brain.btsp_trace,
+            epistemic_question=epistemic_question,
         )
         if probe_res is not None:
             out["unconfounded"] = probe_res

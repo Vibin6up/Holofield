@@ -22,6 +22,13 @@
 #include <torch/extension.h>
 #endif
 
+// Task Q10.2: GF(2) disjoint-bit XOR shared-memory bank-conflict-free swizzle.
+// Proven exact involution on both [0, 64) and [0, 256) with 0 B extra SMEM;
+// 8/8 bank spread on strides {1, 8} (and 4/8, 2/8 on {16, 32} vs. 1/8 raw).
+__device__ __forceinline__ int smem_swz256(int slot) {
+    return slot ^ ((slot >> 3) & 7);
+}
+
 __device__ __forceinline__ float4 qmul(float4 a, float4 b) {
     float4 o;
     o.x = a.x * b.x - a.y * b.y - a.z * b.z - a.w * b.w;
@@ -83,7 +90,7 @@ void su2_cayley_holosphere_fused_kernel(
     if (valid_lane) {
         q = state_in[offset];
         anc = anchor_in[offset];
-        s_q[s_base + i] = q;
+        s_q[smem_swz256(s_base + i)] = q;
     }
     __syncthreads();
 
@@ -106,7 +113,7 @@ void su2_cayley_holosphere_fused_kernel(
             for (int k = 0; k < fan_in; ++k) {
                 const int j = static_cast<int>(src_idx[row_base + k]);
                 const float coeff = (j_sparse[row_base + k] * j_scale) * s_act[j];
-                const float4 qj = s_q[s_base + j];
+                const float4 qj = s_q[smem_swz256(s_base + j)];
                 hx = fmaf(coeff, qj.x, hx);
                 hy = fmaf(coeff, qj.y, hy);
                 hz = fmaf(coeff, qj.z, hz);
@@ -138,7 +145,7 @@ void su2_cayley_holosphere_fused_kernel(
                 );
                 q = q_next;
             }
-            s_q[s_base + i] = q;
+            s_q[smem_swz256(s_base + i)] = q;
         }
         __syncthreads();
     }
@@ -336,7 +343,7 @@ void su2_adaptive_tick_kernel(
     float4 q = (i < n_max) ? s_buf[offset] : make_float4(1.0f, 0.0f, 0.0f, 0.0f);
     const float act_i = (i < n_max) ? active_mask[i] : 0.0f;
     if (i < n_max) {
-        s_q[i] = q;
+        s_q[smem_swz256(i)] = q;
         s_act[i] = act_i;
     }
     __syncthreads();
@@ -351,7 +358,7 @@ void su2_adaptive_tick_kernel(
             const int j = static_cast<int>(src_idx[row_base + k]);
             const float aj = s_act[j];
             const float coeff = (j_sparse[row_base + k] * j_scale) * aj;
-            const float4 qj = s_q[j];
+            const float4 qj = s_q[smem_swz256(j)];
             rx = fmaf(coeff, qj.x, rx);
             ry = fmaf(coeff, qj.y, ry);
             rz = fmaf(coeff, qj.z, rz);
@@ -488,7 +495,7 @@ void su2_adaptive_fused_loops_kernel(
     const float4 anc = anchor_in[offset];
     const float act_i = active_mask[i];
     float3 v = make_float3(0.0f, 0.0f, 0.0f);
-    s_q[i] = q;
+    s_q[smem_swz256(i)] = q;
     s_act[i] = act_i;
     if (i == 0) s_halt = 0;
     __syncthreads();
@@ -511,7 +518,7 @@ void su2_adaptive_fused_loops_kernel(
             const int j = static_cast<int>(src_idx[row_base + k]);
             const float aj = s_act[j];
             const float coeff = (j_sparse[row_base + k] * j_scale) * aj;
-            const float4 qj = s_q[j];
+            const float4 qj = s_q[smem_swz256(j)];
             rx = fmaf(coeff, qj.x, rx);
             ry = fmaf(coeff, qj.y, ry);
             rz = fmaf(coeff, qj.z, rz);
@@ -572,7 +579,7 @@ void su2_adaptive_fused_loops_kernel(
         const float dy = q.y - q_old.y;
         const float dz = q.z - q_old.z;
         const float dw = q.w - q_old.w;
-        s_q[i] = q;
+        s_q[smem_swz256(i)] = q;
         s_red[i] = fmaf(dx, dx, fmaf(dy, dy, fmaf(dz, dz, dw * dw)));
         __syncthreads();
 
@@ -661,7 +668,7 @@ void su2_diwd_quadrature_kernel(
         if (eta_bus != nullptr) {
             eta_i = eta_bus[offset];
         }
-        s_psi[s_base + i] = psi;
+        s_psi[smem_swz256(s_base + i)] = psi;
     }
     __syncthreads();
 
@@ -693,7 +700,7 @@ void su2_diwd_quadrature_kernel(
             for (int k = 0; k < fan_in; ++k) {
                 const int j = static_cast<int>(src_idx[row_base + k]);
                 const float coeff = (j_sparse[row_base + k] * j_scale) * s_act[j];
-                const float4 qj = s_psi[s_base + j];
+                const float4 qj = s_psi[smem_swz256(s_base + j)];
                 hx = fmaf(coeff, qj.x, hx);
                 hy = fmaf(coeff, qj.y, hy);
                 hz = fmaf(coeff, qj.z, hz);
@@ -709,8 +716,8 @@ void su2_diwd_quadrature_kernel(
                 const int jp5 = (i + 5 < n_max) ? (i + 5) : (i + 5 - n_max);
                 const int jm5 = (i - 5 >= 0) ? (i - 5) : (i - 5 + n_max);
 
-                const float4 pp1 = s_psi[s_base + jp1];
-                const float4 pm1 = s_psi[s_base + jm1];
+                const float4 pp1 = s_psi[smem_swz256(s_base + jp1)];
+                const float4 pm1 = s_psi[smem_swz256(s_base + jm1)];
                 const float cp1 = prime_arch_gain * s_act[jp1];
                 const float cm1 = prime_arch_gain * s_act[jm1];
                 hx = fmaf(cp1, pp1.x, fmaf(cm1, pm1.x, hx));
@@ -718,8 +725,8 @@ void su2_diwd_quadrature_kernel(
                 hz = fmaf(cp1, pp1.z, fmaf(cm1, pm1.z, hz));
                 hw = fmaf(cp1, pp1.w, fmaf(cm1, pm1.w, hw));
 
-                const float4 rp3 = qmul(u3, s_psi[s_base + jp3]);
-                const float4 rm3 = qmul(u3_c, s_psi[s_base + jm3]);
+                const float4 rp3 = qmul(u3, s_psi[smem_swz256(s_base + jp3)]);
+                const float4 rm3 = qmul(u3_c, s_psi[smem_swz256(s_base + jm3)]);
                 const float cp3 = prime_arch_gain * s_act[jp3];
                 const float cm3 = prime_arch_gain * s_act[jm3];
                 hx = fmaf(cp3, rp3.x, fmaf(cm3, rm3.x, hx));
@@ -727,8 +734,8 @@ void su2_diwd_quadrature_kernel(
                 hz = fmaf(cp3, rp3.z, fmaf(cm3, rm3.z, hz));
                 hw = fmaf(cp3, rp3.w, fmaf(cm3, rm3.w, hw));
 
-                const float4 rp5 = qmul(u5, s_psi[s_base + jp5]);
-                const float4 rm5 = qmul(u5_c, s_psi[s_base + jm5]);
+                const float4 rp5 = qmul(u5, s_psi[smem_swz256(s_base + jp5)]);
+                const float4 rm5 = qmul(u5_c, s_psi[smem_swz256(s_base + jm5)]);
                 const float cp5 = prime_arch_gain * s_act[jp5];
                 const float cm5 = prime_arch_gain * s_act[jm5];
                 hx = fmaf(cp5, rp5.x, fmaf(cm5, rm5.x, hx));
@@ -744,7 +751,7 @@ void su2_diwd_quadrature_kernel(
                 const int jp3 = (i + 3 < n_max) ? (i + 3) : (i + 3 - n_max);
                 const int jm3 = (i - 3 >= 0) ? (i - 3) : (i - 3 + n_max);
                 const float ap1 = s_act[jp1], am1 = s_act[jm1];
-                const float4 pp1 = s_psi[s_base + jp1], pm1 = s_psi[s_base + jm1];
+                const float4 pp1 = s_psi[smem_swz256(s_base + jp1)], pm1 = s_psi[smem_swz256(s_base + jm1)];
                 const float d1x = fmaf(ap1, pp1.y, -am1 * pm1.y);
                 const float d1y = fmaf(ap1, pp1.z, -am1 * pm1.z);
                 hy = fmaf(-dm_gain, d1y, hy);
@@ -752,7 +759,7 @@ void su2_diwd_quadrature_kernel(
 
                 const float dm3 = 0.5f * dm_gain;
                 const float ap3 = s_act[jp3], am3 = s_act[jm3];
-                const float4 pp3 = s_psi[s_base + jp3], pm3 = s_psi[s_base + jm3];
+                const float4 pp3 = s_psi[smem_swz256(s_base + jp3)], pm3 = s_psi[smem_swz256(s_base + jm3)];
                 const float d3y = fmaf(ap3, pp3.z, -am3 * pm3.z);
                 const float d3z = fmaf(ap3, pp3.w, -am3 * pm3.w);
                 hz = fmaf(-dm3, d3z, hz);
@@ -855,7 +862,7 @@ void su2_diwd_quadrature_kernel(
                 psi = make_float4(psi.x * scale, psi.y * scale, psi.z * scale, psi.w * scale);
             }
 
-            s_psi[s_base + i] = psi;
+            s_psi[smem_swz256(s_base + i)] = psi;
         }
         __syncthreads();
     }

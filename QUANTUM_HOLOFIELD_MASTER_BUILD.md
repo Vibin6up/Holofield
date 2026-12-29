@@ -18,7 +18,7 @@ limitations under the License.
 
 **Author:** Michael Rainwater  
 **Target Repository:** `Vibin6up/Holofield` (`~/Holofield`)  
-**Baseline / Current Version:** `Holofield v4.2` (`Sprints Q0–Q9`, `Task Q9.6`, `Gates Q-01..Q-11` — `16` Lean `v4.14.0` modules / `97` theorems locked in [`SPEC_LOCK.json`](lean/HolofieldInvariants/SPEC_LOCK.json))  
+**Baseline / Current Version:** `Holofield v4.3` (`Sprints Q0–Q10`, `Gates Q-01..Q-12` — `17` Lean `v4.14.0` modules / `103` theorems locked in [`SPEC_LOCK.json`](lean/HolofieldInvariants/SPEC_LOCK.json))  
 **Mathematical Companion Paper:** [`docs/QUANTUM_CLASSICAL_POSSIBILITY_FIELD_PAPER.md`](docs/QUANTUM_CLASSICAL_POSSIBILITY_FIELD_PAPER.md) (Standalone Repository: [`Vibin6up/QCPF`](https://github.com/Vibin6up/QCPF))  
 **Date:** December 29, 2026  
 **Hardware Envelope:** RTX 3090 (`SM_86`, `24 GiB`, `6 MiB` shared L2 cache; `CUDA_HOME=/usr/local/cuda`, `nvcc V13.5.79`, PyTorch `cuda:0` active — ignore any `nvidia-smi` NVML CLI library-mismatch warning) · Replication Target: `6–8 GiB` consumer GPUs & CPUs · **Strict L2 Budget:** `<= 4.25 MiB` active working set · **Zero `LayerNorm` / `BatchNorm` / `GroupNorm` / buried MLPs**  
@@ -296,7 +296,7 @@ Every claim in `Holofield v4.0` is strictly **BLOCKED** unless its matched-byte,
 | **`Q-07`** | **Sequential Resonator Multi-Attribute Speech & Dialect Convergence** (same-role `"red locked door"` + 2-brain `39`-word alignment) | Valid multi-modifier emissions **`>= 95%`**; cross-brain alignment **`>= 28/39`** (vs. `12/39`); base drift **`== 0.0`** | `v3.2.0` single-word-per-role `by_role` truncation (`0%` `"red locked door"`) |
 | **`Q-08`** | **Hardware Frugality, `W8A8 INT8`, Lean 4 & Non-Regression** | `outlier_ratio <= 2.0`, `W8A8` drop **`<= 0.5 pp`**, active L2 **`<= 4.25 MiB`**, `0 B` CUDA spills, `0` BN/LN, `0` `sorry`, Phase 0–5 **`100%` PASS** | Verify `git status` confirms `~/Solis` & `~/Helion` untouched |
 
-### Clean-Room Extension Addendum (`Sprints Q7, Q8 & Q9` — `Holofield v4.2`, `Gates Q-09..Q-11`)
+### Clean-Room Extension Addendum (`Sprints Q7–Q10` — `Holofield v4.3`, `Gates Q-09..Q-12`)
 
 Synced 1:1 from companion repo `Vibin6up/QCPF` (`Apache-2.0`, zero code copied from `CC-BY-NC-SA-4.0`, `LicenseRef-MITNC-1.0`, or patent-pending sources):
 - **`Sprint Q7` (`Gate Q-09`, Module 13 `ChiralDMAndVariationalPhi4.lean`, `7` thms):** Conservative chiral DM exchange, zero-SFU rational `-grad Phi_4^log` anti-overshoot, coupled block-triangular `ExactXAXB` warm-start pool `(2, 2)`, group-32 `NF4 -> L2-hot FP16` packer + `prng_replacement_audit()`, and orthogonal dual uniform + centered-Born value readout (`< 256 B`).
@@ -307,6 +307,10 @@ Synced 1:1 from companion repo `Vibin6up/QCPF` (`Apache-2.0`, zero code copied f
   3. Active motor heading-reversal (`+v / -v`) unconfounding micro-probe separating `d_t c = (d_+ + d_-)/2` from `v * grad c = (d_+ - d_-)/2` before promoting memories to `VERIFIED` (`holofield/locomotion3d.py`, `holofield/developmental_agent.py`).
   4. Persistent non-blocking GPU wave daemon (`AsyncCallosumWaveDaemon`) on a dedicated `torch.cuda.Stream` publishing `48 B` pinned host snapshots via canonical odd/even `CallosumSeqLock` (`read_watch()`, `0` torn reads across `>= 10,000` polls, `0` host `cuda.synchronize()` stalls), integrated into `ShmRingTransport` and `observatory.py` (`--async-callosum`).
   5. **`Task Q9.6`:** Zero-SFU, zero-division FMA unit-sphere Newton polisher (`q *= fmaf(-0.5f, dot4(q, q), 1.5f)`) applied strictly to unit-norm carriers (`su2_cayley_holosphere_fused_kernel` exit, `async_callosum.py`, and `RNSPhaseClock.tick()` — never on Stage-II sub-unit `QCPF` envelopes), plus optional `hpp_tlm_90deg_step()` unitary `90°` cardinal wave scattering sheet (`holofield/wave_bus.py`).
+- **`Sprint Q10` (`Gate Q-12`, Module 17 `VortexDipoleSwizzleAndDualPrimeGraph.lean`, `6` thms — `17` modules / `103` theorems total, 100% parity with `Vibin6up/QCPF` `9e3e57e`):**
+  1. `GF(2)` disjoint-bit XOR shared-memory swizzle `smem_swz256(slot) = slot ^ ((slot >> 3) & 7)` routed across every read and write of `s_q[256]`, `s_q[64]`, and `s_psi[256]` in `holofield/cuda/su2_cayley_kernel.cu` (`0 B` extra SMEM, `0 B` `SM_86` spills, `8/8` `float4` banks on strides `{1, 8}` and `4/8, 2/8` on `{16, 32}` vs. `1/8` raw, `< 1e-6` CUDA vs. PyTorch parity).
+  2. 2D-to-3D discrete Stokes plaquette-curl vortex-dipole steering & Prandtl aspect-ratio induced drag `C_L^2 / (pi * AR)` (`compute_vortex_dipole_and_aspect_drag` in `holofield/wave_bus.py`), plus collision-free Spivak `RNS`-widened `MoRAM` keys (`widen_bucket_with_rns_residue` in `holofield/moram.py` & `holofield/wave_bus.py`, `rns_tick` option on `ProductKeyMoRAM`).
+  3. Dual Near/Far prime-graph contradiction & masked variance-drop detector (`DualPrimeGraphDetector`, `masked_modular_variance_drop`, `leave_one_digit_out_stencil_check` on `RNSPhaseClock`/`HolographicWaveBus`): compares Near-Prime `{3, 5, 7}` masked pair drops against Far-Prime `{17, 19, 23}` telescoping periodic deltas, emits `EpistemicQuestion(ambiguity_kind="PRIME_SCALE_BIAS")` into `EvidenceLedger`, blocks unverified `VERIFIED` promotion in `Holon.verify_hypothesis_with_world_echo` / `AutonomousMarmosetAgent.verify_world_echo`, and surfaces `prime_graph_gap` in `MarmosetBrain` & `Observatory` telemetry.
 
 ---
 

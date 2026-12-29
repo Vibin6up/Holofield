@@ -73,8 +73,8 @@ class TestHolofieldLeanV4Invariants(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"lake build failed:\n{proc.stdout}\n{proc.stderr}")
         spec = verify_spec_lock(require_theorems=True, require_olean=True)
         self.assertTrue(spec["ok"], f"SPEC_LOCK failed: {spec}")
-        self.assertEqual(spec["files"], 16)
-        self.assertEqual(spec["theorems"], 97)
+        self.assertEqual(spec["files"], 17)
+        self.assertEqual(spec["theorems"], 103)
         self.assertEqual(spec["lean_version"], "4.14.0")
         self.assertIs(spec["mathlib"], False)
 
@@ -1108,6 +1108,156 @@ class TestHolofieldLeanV4Invariants(unittest.TestCase):
         dark_trough = max(min(left_trough, right_trough), 1e-12)
         self.assertLess(abs(left_trough - right_trough), 1e-11)
         self.assertGreater(central_peak / dark_trough, 8.0)
+
+    def test_13_vortex_dipole_gf2_swizzle_and_dual_prime_graph_detector(self) -> None:
+        from holofield.cuda_kernels import (
+            compile_and_audit_sm86_kernels,
+            su2_cayley_fused_loops,
+            su2_diwd_quadrature_loops,
+        )
+        from holofield.evidence_ledger import EvidenceLedger
+        from holofield.moram import unwiden_bucket_rns_key, widen_bucket_with_rns_residue
+        from holofield.wave_bus import (
+            DualPrimeGraphDetector,
+            compute_vortex_dipole_and_aspect_drag,
+            leave_one_digit_out_stencil_check,
+            masked_modular_variance_drop,
+            smem_swz256,
+        )
+
+        dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        gen = torch.Generator(device="cpu").manual_seed(20261229)
+
+        # 1. Vortex-dipole roll-up, discrete Stokes circulation & Prandtl aspect drag
+        n_g = 64
+        ys = torch.arange(n_g, dtype=torch.float64, device=dev).unsqueeze(1).expand(n_g, n_g)
+        xs = torch.arange(n_g, dtype=torch.float64, device=dev).unsqueeze(0).expand(n_g, n_g)
+        gamma = 1.0
+        core_sq = 6.25
+        dx1, dy1 = xs - 21.5, ys - 31.5
+        dx2, dy2 = xs - 41.5, ys - 31.5
+        r1_sq = dx1 * dx1 + dy1 * dy1 + core_sq
+        r2_sq = dx2 * dx2 + dy2 * dy2 + core_sq
+        vx = (-gamma * dy1 / r1_sq) + (gamma * dy2 / r2_sq)
+        vy = (gamma * dx1 / r1_sq) + (-gamma * dx2 / r2_sq)
+
+        vd = compute_vortex_dipole_and_aspect_drag(vx, vy, lift_cl=1.2, stokes_box=(16, 48, 12, 52))
+        curl = vd["omega_z"]
+        self.assertLess(float(vd["stokes_error"]), 1e-11)
+        omega_left = float(curl[31, 21].item())  # type: ignore[index]
+        omega_right = float(curl[31, 41].item())  # type: ignore[index]
+        self.assertGreater(omega_left, 0.0)
+        self.assertLess(omega_right, 0.0)
+        self.assertLess(abs(omega_left + omega_right), 1e-12)
+        self.assertLess(abs(float(vd["net_vorticity"])), 1e-11)
+        vy_center = abs(float(vy[32, 31].item()))
+        vy_flank = abs(float(vy[32, 4].item()))
+        self.assertGreater(vy_center, 3.0 * vy_flank)
+
+        cdi = [
+            float(compute_vortex_dipole_and_aspect_drag(vx, vy, lift_cl=1.2, aspect_ratio=ar)["induced_drag"])
+            for ar in (2.0, 8.0, 32.0)
+        ]
+        self.assertTrue(cdi[0] > cdi[1] > cdi[2])
+        self.assertLess(abs(cdi[0] / cdi[2] - 16.0), 1e-12)
+
+        # 2. GF(2) disjoint-bit XOR SMEM swizzle & Spivak (bucket, rns_residue) widening
+        idx64 = torch.arange(64, dtype=torch.int64, device=dev)
+        swz64 = smem_swz256(idx64)
+        self.assertTrue(bool((swz64 < 64).all().item()))
+        self.assertTrue(bool((smem_swz256(swz64) == idx64).all().item()))
+        idx_all = torch.arange(256, dtype=torch.int64, device=dev)
+        swz = smem_swz256(idx_all)
+        self.assertTrue(bool((smem_swz256(swz) == idx_all).all().item()))
+        lanes = torch.arange(8, dtype=torch.int64, device=dev)
+        for stride, expected_swz in ((8, 8), (16, 4), (32, 2)):
+            raw_banks = (stride * lanes) % 8
+            self.assertEqual(int(torch.unique(raw_banks).numel()), 1)
+            swz_banks = smem_swz256(stride * lanes) % 8
+            self.assertEqual(int(torch.unique(swz_banks).numel()), expected_swz)
+        self.assertEqual(int(torch.unique(smem_swz256(lanes) % 8).numel()), 8)
+
+        ticks = torch.arange(4096, dtype=torch.int64, device=dev) * 257
+        coarse_bucket = ticks % 64
+        self.assertLess(int(torch.unique(coarse_bucket).numel()), 4096)
+        rns_widened = widen_bucket_with_rns_residue(coarse_bucket, ticks)
+        self.assertEqual(int(torch.unique(rns_widened).numel()), 4096)
+        self.assertEqual(unwiden_bucket_rns_key(int(widen_bucket_with_rns_residue(17, 12345))), (17, 12345))
+
+        # Swizzled SM_86 kernel compilation, 0 B spills, and < 1e-6 forward parity
+        audit = compile_and_audit_sm86_kernels("sm_86")
+        self.assertTrue(audit["compiled"])
+        self.assertTrue(audit["zero_spill"])
+        self.assertTrue(audit["zero_stack"])
+        if torch.cuda.is_available():
+            b_n, n_m, f_in = 8, 32, 8
+            q0 = torch.randn((b_n, n_m, 4), generator=gen, dtype=torch.float32).to(dev)
+            q0 = q0 / q0.norm(dim=-1, keepdim=True)
+            anc = torch.randn((b_n, n_m, 4), generator=gen, dtype=torch.float32).to(dev)
+            anc = anc / anc.norm(dim=-1, keepdim=True)
+            src = torch.stack([(torch.arange(n_m) + k) % n_m for k in range(1, f_in + 1)], dim=-1).long().to(dev)
+            js = (torch.randn((n_m, f_in), generator=gen, dtype=torch.float32) * 0.15).to(dev)
+            act = torch.ones((n_m,), dtype=torch.float32, device=dev)
+            om = torch.linspace(-0.5, 0.5, n_m, dtype=torch.float32, device=dev)
+
+            c_cu = su2_cayley_fused_loops(q0, anc, src, js, act, om, steps=8, dt=0.08, gamma=0.25, lambda_anc=0.35, force_ref=False)
+            c_rf = su2_cayley_fused_loops(q0, anc, src, js, act, om, steps=8, dt=0.08, gamma=0.25, lambda_anc=0.35, force_ref=True)
+            self.assertLess(float((c_cu - c_rf).abs().max().item()), 1e-6)
+
+            psi0 = q0 * (0.65 ** 0.5)
+            d_cu = su2_diwd_quadrature_loops(
+                psi0, anc, src, js, act, om, steps=8, dt=0.08, gamma=0.20, lambda_anc=0.35,
+                d_base=5.0 / 64.0, omega_bar=float(om.mean().item()), prime_arch_gain=0.04,
+                dm_gain=0.05, phi4_kappa=0.10, phi_max=0.96, include_fiber=True, force_ref=False,
+            )
+            d_rf = su2_diwd_quadrature_loops(
+                psi0, anc, src, js, act, om, steps=8, dt=0.08, gamma=0.20, lambda_anc=0.35,
+                d_base=5.0 / 64.0, omega_bar=float(om.mean().item()), prime_arch_gain=0.04,
+                dm_gain=0.05, phi4_kappa=0.10, phi_max=0.96, include_fiber=True, force_ref=True,
+            )
+            self.assertLess(float((d_cu - d_rf).abs().max().item()), 1e-6)
+
+        # 3a. Masked modular shift variance drop 1.0 -> 0.5 across all 8 RNS primes
+        for p in (3, 5, 7, 11, 13, 17, 19, 23):
+            drop_r = masked_modular_variance_drop(p)
+            self.assertLess(abs(drop_r["var_unmasked"] - 1.0), 1e-13)
+            self.assertLess(abs(drop_r["var_masked"] - 0.5), 1e-13)
+
+        # 3b. Three-side leave-one-digit-out 2/3 stencil recovery & blind single-digit shift
+        digits_true = torch.tensor([3.0, -5.0, 7.0], dtype=torch.float64, device=dev)
+        digits_pert = torch.tensor([3.0, -5.0, 99.0], dtype=torch.float64, device=dev)
+        mask_3 = ~torch.eye(3, dtype=torch.bool, device=dev)
+        obs_true = mask_3.to(torch.float64) * digits_true.unsqueeze(0)
+        obs_pert = mask_3.to(torch.float64) * digits_pert.unsqueeze(0)
+        st = leave_one_digit_out_stencil_check(obs_pert, baseline_observations=obs_true)
+        self.assertTrue(st["multiplicity_ok"])
+        self.assertEqual(st["blind_shift_digit"], 2)
+        self.assertEqual(st["side_diffs"][2], 0.0)  # type: ignore[index]
+        self.assertGreater(st["side_diffs"][0], 90.0)  # type: ignore[index]
+        self.assertGreater(st["side_diffs"][1], 90.0)  # type: ignore[index]
+        self.assertLess(float(st["consistency_error"]), 1e-13)  # type: ignore[arg-type]
+
+        # 3c. Dual Near/Far prime-graph energy incompatibility detector (0 false alarm vs. bias catch)
+        n_steps = 4096
+        t_idx = torch.arange(n_steps, dtype=torch.float64, device=dev)
+        sig_clean = torch.randn((n_steps,), generator=gen, dtype=torch.float64).to(dev)
+        sig_clean = sig_clean - sig_clean.mean()
+        sig_clean = sig_clean / torch.sqrt((sig_clean * sig_clean).mean())
+
+        det = DualPrimeGraphDetector(max_window=n_steps, theta_prime=0.12)
+        ledger = EvidenceLedger()
+        r_clean = det.evaluate_signal(sig_clean, step=10, ledger=ledger)
+        self.assertFalse(r_clean["bias_detected"])
+        self.assertLess(float(r_clean["prime_graph_gap"]), 0.02)  # type: ignore[arg-type]
+
+        bias_p3 = torch.cos(2.0 * math.pi * t_idx / 3.0) * 1.5
+        r_biased = det.evaluate_signal(sig_clean + bias_p3, step=11, ledger=ledger)
+        self.assertTrue(r_biased["bias_detected"])
+        self.assertGreater(float(r_biased["delta_e_near"]), 0.22)  # type: ignore[arg-type]
+        self.assertLess(float(r_biased["delta_e_far"]), 0.02)  # type: ignore[arg-type]
+        self.assertGreater(float(r_biased["prime_graph_gap"]), 0.22)  # type: ignore[arg-type]
+        self.assertIsNotNone(r_biased["epistemic_question"])
+        self.assertEqual(getattr(r_biased["epistemic_question"], "ambiguity_kind"), "PRIME_SCALE_BIAS")
 
 
 if __name__ == "__main__":

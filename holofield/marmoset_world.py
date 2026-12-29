@@ -1513,6 +1513,17 @@ class DualMarmosetWorld:
                 "sheaf_energy_b": round(self.brain_b.last_sheaf_energy, 3),
                 "sheaf_outlier_a": self.brain_a.last_sheaf_outlier,
                 "sheaf_outlier_b": self.brain_b.last_sheaf_outlier,
+                "prime_graph_gap": round(
+                    max(
+                        float(self.brain_a.wave_bus.prime_detector.last_gap),
+                        float(self.brain_b.wave_bus.prime_detector.last_gap),
+                    ),
+                    6,
+                ),
+                "prime_bias_alert": bool(
+                    self.brain_a.wave_bus.prime_detector.bias_alert_active
+                    or self.brain_b.wave_bus.prime_detector.bias_alert_active
+                ),
                 "sleep_kappa_a": round(self.brain_a.sleep.drift_tracker.last_kappa, 3),
                 "sleep_kappa_b": round(self.brain_b.sleep.drift_tracker.last_kappa, 3),
                 "vision_disparity_a": round(self.brain_a.last_visual_disparity, 3),

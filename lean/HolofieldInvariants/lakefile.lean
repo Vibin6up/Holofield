@@ -22,5 +22,6 @@ lean_lib HolofieldInvariants where
     `ChiralDMAndVariationalPhi4,
     `HarmonicChordAndNestedCavity,
     `VernierPLLAndTelescopingNucleus,
-    `BilateralZeroDivisorAndCliffordErgodicity
+    `BilateralZeroDivisorAndCliffordErgodicity,
+    `VortexDipoleSwizzleAndDualPrimeGraph
   ]

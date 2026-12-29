@@ -1100,12 +1100,15 @@ def create_web_server(
         callosum_daemon.start()
 
     def _enrich_callosum(frame: Dict[str, object]) -> Dict[str, object]:
+        out = dict(frame)
+        learning = out.get("learning")
+        if isinstance(learning, dict) and "prime_graph_gap" in learning:
+            out["prime_graph_gap"] = learning["prime_graph_gap"]
         if callosum_daemon is not None:
             snap = callosum_daemon.read_watch()
             if snap is not None:
-                frame = dict(frame)
-                frame["async_callosum"] = snap.to_dict()
-        return frame
+                out["async_callosum"] = snap.to_dict()
+        return out
 
     with world_lock:
         bus.publish(_enrich_callosum(world.step()))

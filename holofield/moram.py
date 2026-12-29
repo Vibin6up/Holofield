@@ -174,7 +174,16 @@ class _BucketState:
         self.q_basis.append(q_new)
         return True
 
-    def write(self, key_u64: int, k_unit: np.ndarray, v_vec: np.ndarray, max_slots: int, label: str = "") -> bool:
+    def write(
+        self,
+        key_u64: int,
+        k_unit: np.ndarray,
+        v_vec: np.ndarray,
+        max_slots: int,
+        label: str = "",
+        *,
+        allow_parallel_widened: bool = False,
+    ) -> bool:
         # Overwrite existing exact key_id
         for idx, kid in enumerate(self.key_ids):
             if kid == key_u64:
@@ -185,17 +194,19 @@ class _BucketState:
                 return True
         if len(self.keys) >= max_slots:
             return False
-        # Verify linear independence before inserting
+        # Verify linear independence before inserting into Gram-Schmidt operator
         r = k_unit.astype(np.float64, copy=True)
         for q in self.q_basis:
             r -= float(np.dot(q, r)) * q
-        if float(np.linalg.norm(r)) <= 1e-6:
+        indep = float(np.linalg.norm(r)) > 1e-6
+        if not indep and not allow_parallel_widened:
             return False
         self.keys.append(k_unit.astype(np.float32, copy=True))
         self.values.append(v_vec.astype(np.float32, copy=True))
         self.key_ids.append(int(key_u64))
         self.labels.append(label)
-        self._insert_op(k_unit, v_vec)
+        if indep:
+            self._insert_op(k_unit, v_vec)
         return True
 
     def read(self, k_unit: np.ndarray) -> Tuple[np.ndarray, float, Optional[int], str]:
@@ -222,6 +233,43 @@ class _BucketState:
                 self.rebuild_gram_schmidt()
                 return True
         return False
+
+
+RNS_WIDEN_HORIZON: int = 255_255  # 3 * 5 * 7 * 11 * 13 * 17 (6-prime RRNS period)
+
+
+def widen_bucket_with_rns_residue(
+    bucket_id: int | Tensor,
+    rns_tick: int | Tensor,
+    rns_horizon: int = RNS_WIDEN_HORIZON,
+) -> int | Tensor:
+    """Spivak Remap Conservation Law: widen coarse bucket IDs with an RNS residue.
+
+    Restores injectivity across colliding coarse buckets without destroying downstream
+    commutative-monoid superposition on HolographicWaveBus.
+    """
+    h = int(rns_horizon)
+    if h <= 0:
+        raise ValueError(f"rns_horizon must be positive, got {rns_horizon}")
+    if isinstance(bucket_id, Tensor) or isinstance(rns_tick, Tensor):
+        b_t = bucket_id.to(dtype=torch.int64) if isinstance(bucket_id, Tensor) else int(bucket_id)
+        t_t = rns_tick.to(dtype=torch.int64) if isinstance(rns_tick, Tensor) else torch.tensor(int(rns_tick), dtype=torch.int64)
+        if isinstance(b_t, Tensor) and isinstance(t_t, Tensor) and t_t.device != b_t.device:
+            t_t = t_t.to(device=b_t.device)
+        return b_t * h + torch.remainder(t_t, h)
+    return int(bucket_id) * h + (int(rns_tick) % h)
+
+
+def unwiden_bucket_rns_key(
+    widened_key: int,
+    rns_horizon: int = RNS_WIDEN_HORIZON,
+) -> Tuple[int, int]:
+    """Invert widen_bucket_with_rns_residue back into (bucket_id, rns_residue)."""
+    h = int(rns_horizon)
+    if h <= 0:
+        raise ValueError(f"rns_horizon must be positive, got {rns_horizon}")
+    wk = int(widened_key)
+    return (wk // h, wk % h)
 
 
 class ProductKeyMoRAM:
@@ -281,20 +329,33 @@ class ProductKeyMoRAM:
         value_vec: Tensor | np.ndarray,
         *,
         key_id: int | None = None,
+        rns_tick: int | None = None,
         label: str = "",
     ) -> Dict[str, object]:
         k_u = self._norm_np(key_vec)
         v = np.asarray(value_vec.detach().cpu().numpy() if isinstance(value_vec, Tensor) else value_vec, dtype=np.float32).reshape(
             self.slot_dim
         )
-        kid = int(key_id) if key_id is not None else key_vec_to_u64(k_u)
         bid = self.route(k_u)
+        if key_id is not None:
+            kid = int(key_id)
+        elif rns_tick is not None:
+            kid = int(widen_bucket_with_rns_residue(bid, int(rns_tick)))
+        else:
+            kid = key_vec_to_u64(k_u)
         b = self.buckets.get(bid)
         if b is None:
             b = _BucketState(slot_dim=self.slot_dim)
             self.buckets[bid] = b
         existed = kid in b.key_ids
-        ok = b.write(kid, k_u, v, max_slots=self.max_slots_per_bucket, label=label)
+        ok = b.write(
+            kid,
+            k_u,
+            v,
+            max_slots=self.max_slots_per_bucket,
+            label=label,
+            allow_parallel_widened=(rns_tick is not None and key_id is None),
+        )
         if ok:
             self.tombstones.remove(kid)
             if not existed:
@@ -306,18 +367,24 @@ class ProductKeyMoRAM:
         key_vec: Tensor | np.ndarray,
         *,
         key_id: int | None = None,
+        rns_tick: int | None = None,
         min_sim: float = 0.0,
     ) -> Dict[str, object]:
         k_u = self._norm_np(key_vec)
-        if key_id is not None and self.tombstones.contains(int(key_id)):
+        bid = self.route(k_u)
+        eff_kid = (
+            int(key_id)
+            if key_id is not None
+            else (int(widen_bucket_with_rns_residue(bid, int(rns_tick))) if rns_tick is not None else None)
+        )
+        if eff_kid is not None and self.tombstones.contains(eff_kid):
             return {
                 "found": False,
                 "value": torch.zeros((self.slot_dim,), dtype=torch.float32),
-                "bucket_id": self.route(k_u),
+                "bucket_id": bid,
                 "sim": 0.0,
                 "label": "",
             }
-        bid = self.route(k_u)
         b = self.buckets.get(bid)
         if b is None or not b.keys:
             return {
@@ -326,6 +393,18 @@ class ProductKeyMoRAM:
                 "bucket_id": bid,
                 "sim": 0.0,
                 "label": "",
+            }
+        if eff_kid is not None and eff_kid in b.key_ids:
+            idx = b.key_ids.index(eff_kid)
+            sim = float(np.dot(b.keys[idx], k_u))
+            found = bool(sim >= float(min_sim))
+            return {
+                "found": found,
+                "value": torch.from_numpy(b.values[idx].copy()) if found else torch.zeros((self.slot_dim,), dtype=torch.float32),
+                "bucket_id": bid,
+                "sim": sim,
+                "key_id": eff_kid,
+                "label": b.labels[idx],
             }
         val, sim, matched_id, label = b.read(k_u)
         if matched_id is not None and self.tombstones.contains(matched_id):
@@ -398,10 +477,21 @@ class ProductKeyMoRAM:
             "label": best_label,
         }
 
-    def delete(self, key_vec: Tensor | np.ndarray, *, key_id: int | None = None) -> bool:
+    def delete(
+        self,
+        key_vec: Tensor | np.ndarray,
+        *,
+        key_id: int | None = None,
+        rns_tick: int | None = None,
+    ) -> bool:
         k_u = self._norm_np(key_vec)
         bid = self.route(k_u)
-        kid = int(key_id) if key_id is not None else key_vec_to_u64(k_u)
+        if key_id is not None:
+            kid = int(key_id)
+        elif rns_tick is not None:
+            kid = int(widen_bucket_with_rns_residue(bid, int(rns_tick)))
+        else:
+            kid = key_vec_to_u64(k_u)
         self.tombstones.insert(kid)
         b = self.buckets.get(bid)
         if b is not None and b.delete(kid):
@@ -621,7 +711,10 @@ class MmapPBKCCartridge:
 
 __all__ = [
     "PBKC_MAGIC",
+    "RNS_WIDEN_HORIZON",
     "key_vec_to_u64",
+    "widen_bucket_with_rns_residue",
+    "unwiden_bucket_rns_key",
     "CuckooTombstoneFilter",
     "ProductKeyMoRAM",
     "MmapPBKCCartridge",

@@ -815,9 +815,15 @@ class MarmosetBrain:
                 precomputed_winners=(winners, gains),
                 ach_level=ach_now,
             )
+            prev_wave_energy = self.last_wave_energy
             self.last_phase = wb_stats.phase
             self.last_order_r = wb_stats.order_parameter_r
             self.last_wave_energy = wb_stats.bus_energy
+            self.wave_bus.prime_detector.observe_score(
+                float(self.last_wave_energy) - float(prev_wave_energy),
+                step=int(self.wave_bus.clock.step_count),
+                eval_every=16,
+            )
             # Real WaveBus RETRIEVE read-back: unbind field_fast into active ganglion anchors
             if self.last_phase == "RETRIEVE" and self.last_wave_energy > 1e-6:
                 ff = self.wave_bus.field_fast.detach().to(dtype=self.dtype)
@@ -1020,6 +1026,8 @@ class MarmosetBrain:
             "glial_bypasses": self.glial_emergency_bypasses,
             "sheaf_energy": round(self.last_sheaf_energy, 3),
             "sheaf_outlier": self.last_sheaf_outlier,
+            "prime_graph_gap": round(float(self.wave_bus.prime_detector.last_gap), 6),
+            "prime_bias_alert": bool(self.wave_bus.prime_detector.bias_alert_active),
             "sleep_kappa": round(self.sleep.drift_tracker.last_kappa, 3),
             "vision": (
                 {

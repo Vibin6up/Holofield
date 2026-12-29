@@ -40,6 +40,11 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
+from holofield.moram import (
+    RNS_WIDEN_HORIZON,
+    unwiden_bucket_rns_key,
+    widen_bucket_with_rns_residue,
+)
 from holofield.spinor_math import (
     cayley_fiber_rotor,
     haar_temperature,
@@ -50,6 +55,8 @@ from holofield.spinor_math import (
 )
 
 RNS_MODULI: Tuple[int, ...] = (3, 5, 7, 11, 13, 17, 19, 23)
+NEAR_PRIMES: Tuple[int, int, int] = (3, 5, 7)
+FAR_PRIMES: Tuple[int, int, int] = (17, 19, 23)
 
 
 class RNSPhaseClock:
@@ -79,6 +86,8 @@ class RNSPhaseClock:
         self.proper_time_ext: float = 0.0
         self.proper_time_int: float = 0.0
         self.vernier_pll: AdaptiveVernierPLL | None = None
+        # Holofield v4.3 dual near/far prime-graph contradiction & bias detector
+        self.prime_detector = DualPrimeGraphDetector()
 
     def reset(self) -> None:
         self.step_count = 0
@@ -89,6 +98,7 @@ class RNSPhaseClock:
         self.proper_time_int = 0.0
         self.re.fill_(1.0)
         self.im.fill_(0.0)
+        self.prime_detector.reset()
 
     def advance_split_proper_time(
         self,
@@ -360,8 +370,30 @@ class HolographicWaveBus(nn.Module):
         # Slow astrocytic Ca2+ softmax denominator z_astro (prevents broadcast capture)
         self.register_buffer("z_astro", torch.full((n_ganglia,), 1.0, dtype=dtype))
         self.clifford_tracker = CliffordTorusOrthantTracker(window=128)
+        self.prime_detector = self.clock.prime_detector
         self.sleep_pressure_accum: float = 0.0
         self.last_echo_gain: float = 0.0
+
+    def observe_prime_graph_energy(
+        self,
+        score: float | None = None,
+        *,
+        step: int = 0,
+        ledger: object | None = None,
+        eval_every: int = 1,
+    ) -> Dict[str, object]:
+        """Record a scalar wave energy sample and evaluate near/far prime-graph alignment."""
+        val = (
+            float(score)
+            if score is not None
+            else float(self.field_fast.detach().pow(2).sum().item())
+        )
+        return self.prime_detector.observe_score(
+            val,
+            step=step,
+            ledger=ledger,
+            eval_every=eval_every,
+        )
 
     @property
     def fast_bus_bytes(self) -> int:
@@ -1296,9 +1328,366 @@ class CliffordTorusOrthantTracker:
         }
 
 
+def smem_swz256(slot: int | Tensor) -> int | Tensor:
+    """GF(2) disjoint-bit XOR shared-memory bank-conflict-free swizzle.
+
+    Exact involution on both [0, 64) and [0, 256) matching holofield/cuda/su2_cayley_kernel.cu.
+    """
+    return slot ^ ((slot >> 3) & 7)
+
+
+def compute_vortex_dipole_and_aspect_drag(
+    jx: Tensor,
+    jy: Tensor | None = None,
+    *,
+    lift_cl: float = 1.0,
+    aspect_ratio: float | None = None,
+    stokes_box: Tuple[int, int, int, int] | None = None,
+) -> Dict[str, object]:
+    """Lift 2D (J_x, J_y) or 4-channel HPP wave sheets into out-of-plane omega_z curl.
+
+    Verifies the discrete Stokes area-vs-perimeter circulation identity, reports
+    counter-rotating (+Gamma, -Gamma) tip-vortex core balance, and computes Prandtl
+    induced metabolic drag C_D,i = C_L^2 / (pi * AR) across active RNS x WaveBus span.
+    """
+    if jy is None:
+        if jx.dim() != 3 or int(jx.shape[0]) != 4:
+            raise ValueError("Single-tensor input must be a 4-channel HPP sheet of shape (4, H, W)")
+        jx_2d = (jx[0] - jx[2]).to(dtype=torch.float64)
+        jy_2d = (jx[1] - jx[3]).to(dtype=torch.float64)
+    else:
+        if jx.dim() != 2 or jy.dim() != 2 or jx.shape != jy.shape:
+            raise ValueError("jx and jy must be matching 2D tensors of shape (H, W)")
+        jx_2d = jx.to(dtype=torch.float64)
+        jy_2d = jy.to(dtype=torch.float64)
+
+    h_dim, w_dim = int(jx_2d.shape[0]), int(jx_2d.shape[1])
+    if h_dim < 4 or w_dim < 4:
+        raise ValueError(f"Wave sheet must be at least 4x4, got ({h_dim}, {w_dim})")
+
+    u_h = 0.5 * (jx_2d[:, :-1] + jx_2d[:, 1:])  # (H, W - 1)
+    v_v = 0.5 * (jy_2d[:-1, :] + jy_2d[1:, :])  # (H - 1, W)
+    omega_z = u_h[:-1, :] + v_v[:, 1:] - u_h[1:, :] - v_v[:, :-1]  # (H - 1, W - 1)
+
+    if stokes_box is None:
+        y0 = max(0, (h_dim - 1) // 4)
+        y1 = min(h_dim - 1, max(y0 + 1, (3 * (h_dim - 1)) // 4))
+        x0 = max(0, (w_dim - 1) // 4)
+        x1 = min(w_dim - 1, max(x0 + 1, (3 * (w_dim - 1)) // 4))
+    else:
+        y0, y1, x0, x1 = (int(v) for v in stokes_box)
+
+    stokes_area = float(omega_z[y0:y1, x0:x1].sum().item())
+    stokes_perim = float(
+        (
+            u_h[y0, x0:x1].sum()
+            + v_v[y0:y1, x1].sum()
+            - u_h[y1, x0:x1].sum()
+            - v_v[y0:y1, x0].sum()
+        ).item()
+    )
+    stokes_error = abs(stokes_area - stokes_perim)
+
+    pos_core = float(omega_z.max().item())
+    neg_core = float(omega_z.min().item())
+    pos_circulation = float(omega_z.clamp_min(0.0).sum().item())
+    neg_circulation = float(omega_z.clamp_max(0.0).sum().item())
+    net_vorticity = float(omega_z.sum().item())
+    dipole_core_sum = pos_core + neg_core
+
+    ar = (
+        float(aspect_ratio)
+        if aspect_ratio is not None
+        else float(max(w_dim, 1)) / float(len(RNS_MODULI))
+    )
+    ar = max(1e-6, ar)
+    induced_drag = (float(lift_cl) ** 2) / (math.pi * ar)
+
+    return {
+        "omega_z": omega_z,
+        "u_h": u_h,
+        "v_v": v_v,
+        "stokes_area": stokes_area,
+        "stokes_perim": stokes_perim,
+        "stokes_error": stokes_error,
+        "pos_core": pos_core,
+        "neg_core": neg_core,
+        "dipole_core_sum": dipole_core_sum,
+        "pos_circulation": pos_circulation,
+        "neg_circulation": neg_circulation,
+        "net_vorticity": net_vorticity,
+        "aspect_ratio": ar,
+        "induced_drag": induced_drag,
+    }
+
+
+def masked_modular_variance_drop(
+    prime_p: int,
+    scores: Tensor | None = None,
+) -> Dict[str, float]:
+    """Evaluate masked modular shift variance drop (1.0 -> 0.5 on centered observables)."""
+    p = int(prime_p)
+    if p < 2:
+        raise ValueError(f"prime_p must be >= 2, got {prime_p}")
+    if scores is None:
+        xs_p = torch.arange(p, dtype=torch.int64)
+        fp = torch.where(
+            xs_p == 0,
+            torch.zeros_like(xs_p, dtype=torch.float64),
+            torch.where(
+                xs_p <= (p // 2),
+                torch.ones_like(xs_p, dtype=torch.float64),
+                -torch.ones_like(xs_p, dtype=torch.float64),
+            ),
+        )
+    else:
+        fp = scores.to(dtype=torch.float64).reshape(-1)
+        if int(fp.numel()) != p:
+            raise ValueError(f"scores must have length prime_p={p}, got {fp.numel()}")
+        xs_p = torch.arange(p, dtype=torch.int64, device=fp.device)
+
+    fp = fp - fp.mean()
+    rms = torch.sqrt((fp * fp).mean()).clamp_min(1e-12)
+    fp = fp / rms
+    ms_p = xs_p.unsqueeze(0)
+    xx_p = xs_p.unsqueeze(1)
+    f1 = fp[xx_p]
+    f2_masked = fp[(xx_p - ms_p) % p]
+    var_unmasked = float(((0.5 * (f1 + f1)) ** 2).mean().item())
+    var_masked = float(((0.5 * (f1 + f2_masked)) ** 2).mean().item())
+    return {
+        "prime": float(p),
+        "var_unmasked": var_unmasked,
+        "var_masked": var_masked,
+        "ratio": var_masked / max(var_unmasked, 1e-12),
+    }
+
+
+def leave_one_digit_out_stencil_check(
+    side_observations: Tensor,
+    baseline_observations: Tensor | None = None,
+    *,
+    tol: float = 1e-6,
+) -> Dict[str, object]:
+    """3-side leave-one-digit-out 2/3 stencil recovery & blind single-digit shift detector."""
+    obs = side_observations.to(dtype=torch.float64)
+    if obs.shape != (3, 3):
+        raise ValueError(f"Expected (3, 3) side_observations matrix, got {tuple(obs.shape)}")
+    mask_3 = ~torch.eye(3, dtype=torch.bool, device=obs.device)
+    multiplicity_ok = bool((mask_3.sum(dim=0) == 2).all().item())
+    recovered = torch.stack([obs[1, 0], obs[0, 1], obs[0, 2]])
+    c_errs = [
+        abs(float((obs[1, 0] - obs[2, 0]).item())),
+        abs(float((obs[0, 1] - obs[2, 1]).item())),
+        abs(float((obs[0, 2] - obs[1, 2]).item())),
+    ]
+    consistency_error = max(c_errs)
+
+    side_diffs: List[float] | None = None
+    blind_shift_digit: int | None = None
+    if baseline_observations is not None:
+        base = baseline_observations.to(dtype=torch.float64, device=obs.device)
+        if base.shape != (3, 3):
+            raise ValueError(f"Expected (3, 3) baseline_observations matrix, got {tuple(base.shape)}")
+        diffs_t = (obs - base).abs().sum(dim=1)
+        side_diffs = [float(diffs_t[i].item()) for i in range(3)]
+        blind_sides = [i for i, d in enumerate(side_diffs) if d <= float(tol)]
+        loud_sides = [i for i, d in enumerate(side_diffs) if d > float(tol)]
+        if len(blind_sides) == 1 and len(loud_sides) == 2:
+            blind_shift_digit = blind_sides[0]
+
+    return {
+        "multiplicity_ok": multiplicity_ok,
+        "recovered_digits": recovered,
+        "consistency_error": consistency_error,
+        "side_diffs": side_diffs,
+        "blind_shift_digit": blind_shift_digit,
+    }
+
+
+class DualPrimeGraphDetector:
+    """Dual Near/Far prime-graph contradiction & low-order periodic bias detector.
+
+    Compares Near-Prime ({3, 5, 7}) residue-binned masked pair energy drops against
+    Far-Prime ({17, 19, 23}) periodic smoothed-cost telescoping deltas (~0.0 identically).
+    Emits an EpistemicQuestion(ambiguity_kind="PRIME_SCALE_BIAS") when the cross-scale
+    gap exceeds theta_prime, blocking unverified promotion to VERIFIED memory.
+    """
+
+    def __init__(
+        self,
+        max_window: int = 512,
+        theta_prime: float = 0.12,
+        min_samples: int = 69,
+    ) -> None:
+        self.max_window = max(69, int(max_window))
+        self.theta_prime = float(theta_prime)
+        self.min_samples = max(46, int(min_samples))
+        self._scores: deque[float] = deque(maxlen=self.max_window)
+        self.last_near_drop: float = 0.0
+        self.last_far_delta: float = 0.0
+        self.last_gap: float = 0.0
+        self.dominant_near_prime: int = NEAR_PRIMES[0]
+        self.bias_alert_active: bool = False
+        self.last_question: object | None = None
+
+    def reset(self) -> None:
+        self._scores.clear()
+        self.last_near_drop = 0.0
+        self.last_far_delta = 0.0
+        self.last_gap = 0.0
+        self.dominant_near_prime = NEAR_PRIMES[0]
+        self.bias_alert_active = False
+        self.last_question = None
+
+    def summary(self) -> Dict[str, object]:
+        return {
+            "delta_e_near": self.last_near_drop,
+            "delta_e_far": self.last_far_delta,
+            "prime_graph_gap": self.last_gap,
+            "theta_prime": self.theta_prime,
+            "dominant_near_prime": self.dominant_near_prime,
+            "bias_detected": self.bias_alert_active,
+            "epistemic_question": self.last_question,
+        }
+
+    def evaluate_signal(
+        self,
+        scores: Tensor | Sequence[float] | None = None,
+        *,
+        theta_prime: float | None = None,
+        step: int = 0,
+        ledger: object | None = None,
+    ) -> Dict[str, object]:
+        thresh = float(self.theta_prime if theta_prime is None else theta_prime)
+        if scores is None:
+            if len(self._scores) < self.min_samples:
+                self.last_near_drop = 0.0
+                self.last_far_delta = 0.0
+                self.last_gap = 0.0
+                self.bias_alert_active = False
+                self.last_question = None
+                return self.summary()
+            sig = torch.tensor(list(self._scores), dtype=torch.float64)
+        elif isinstance(scores, Tensor):
+            sig = scores.detach().to(dtype=torch.float64).reshape(-1)
+        else:
+            sig = torch.tensor(list(scores), dtype=torch.float64).reshape(-1)
+
+        n_steps = int(sig.numel())
+        if n_steps < 46:
+            self.last_near_drop = 0.0
+            self.last_far_delta = 0.0
+            self.last_gap = 0.0
+            self.bias_alert_active = False
+            self.last_question = None
+            return self.summary()
+
+        sig = sig - sig.mean()
+        rms = float(torch.sqrt((sig * sig).mean()).item())
+        if rms <= 1e-8 or not math.isfinite(rms):
+            self.last_near_drop = 0.0
+            self.last_far_delta = 0.0
+            self.last_gap = 0.0
+            self.bias_alert_active = False
+            self.last_question = None
+            return self.summary()
+        sig = sig / rms
+
+        t_idx = torch.arange(n_steps, dtype=torch.int64, device=sig.device)
+        best_drop = 0.0
+        best_prime = NEAR_PRIMES[0]
+        for p in NEAR_PRIMES:
+            rem = t_idx % p
+            bins_list = [sig[rem == r].mean() for r in range(p)]
+            bins = torch.stack(bins_list)
+            e_pair_unmasked = float(((0.5 * (bins + bins)) ** 2).mean().item())
+            e_pair_masked = float(((0.5 * (bins.unsqueeze(1) + bins.unsqueeze(0))) ** 2).mean().item())
+            drop_p = max(0.0, e_pair_unmasked - e_pair_masked)
+            if drop_p >= best_drop:
+                best_drop = drop_p
+                best_prime = p
+
+        far_deltas: List[float] = []
+        for p in FAR_PRIMES:
+            n_full = (n_steps // p) * p
+            if n_full < p:
+                continue
+            seg = sig[:n_full].reshape(-1, p)
+            c_phase = (seg * seg).mean(dim=0)
+            c_closed = torch.cat([c_phase, c_phase[:1]], dim=0)
+            far_deltas.append(abs(float((c_closed[1:] - c_closed[:-1]).sum().item())))
+        delta_e_far = (sum(far_deltas) / len(far_deltas)) if far_deltas else 0.0
+
+        gap = abs(best_drop - delta_e_far)
+        alert = bool(gap > thresh)
+
+        self.last_near_drop = best_drop
+        self.last_far_delta = delta_e_far
+        self.last_gap = gap
+        self.dominant_near_prime = best_prime
+        self.bias_alert_active = alert
+
+        q_obj: object | None = None
+        if alert:
+            from holofield.evidence_ledger import EpistemicQuestion
+
+            q_obj = EpistemicQuestion(
+                why_syndrome=float(gap),
+                what_anchor="dual_prime_graph",
+                where_slot=int(best_prime),
+                ambiguity_kind="PRIME_SCALE_BIAS",
+                p_abstain=min(1.0, float(gap)),
+                step=int(step),
+            )
+            if ledger is not None and hasattr(ledger, "append_epistemic_question"):
+                ledger.append_epistemic_question(  # type: ignore[attr-defined]
+                    step=int(step),
+                    question=q_obj,
+                    source_tag="DUAL_PRIME_GRAPH_DETECTOR",
+                )
+        self.last_question = q_obj
+        return {
+            "delta_e_near": best_drop,
+            "delta_e_far": delta_e_far,
+            "prime_graph_gap": gap,
+            "theta_prime": thresh,
+            "dominant_near_prime": best_prime,
+            "bias_detected": alert,
+            "epistemic_question": q_obj,
+        }
+
+    def observe_score(
+        self,
+        score: float,
+        *,
+        step: int = 0,
+        ledger: object | None = None,
+        eval_every: int = 1,
+    ) -> Dict[str, object]:
+        s_val = float(score)
+        if not math.isfinite(s_val):
+            return self.summary()
+        self._scores.append(s_val)
+        n_buf = len(self._scores)
+        if n_buf >= self.min_samples and (n_buf % max(1, int(eval_every)) == 0):
+            return self.evaluate_signal(step=step, ledger=ledger)
+        return self.summary()
+
+
 __all__ = [
     "RNS_MODULI",
+    "NEAR_PRIMES",
+    "FAR_PRIMES",
+    "RNS_WIDEN_HORIZON",
     "RNSPhaseClock",
+    "widen_bucket_with_rns_residue",
+    "unwiden_bucket_rns_key",
+    "smem_swz256",
+    "compute_vortex_dipole_and_aspect_drag",
+    "masked_modular_variance_drop",
+    "leave_one_digit_out_stencil_check",
+    "DualPrimeGraphDetector",
     "ghrr_bind",
     "ghrr_unbind",
     "ghrr_similarity",

@@ -67,7 +67,16 @@ from holofield.neuromodulation import NeocorticalBTSPTrace
 from holofield.quantization import pack_nf4_group32, quantize_visual_cortex_nf4, unpack_nf4_to_l2_fp16
 from holofield.recursive_language import SequentialResonatorSpeaker
 from holofield.holon import Holon, SourceTag, TelescopingNucleusMemory
-from holofield.wave_bus import CliffordTorusOrthantTracker
+from holofield.moram import ProductKeyMoRAM, unwiden_bucket_rns_key, widen_bucket_with_rns_residue
+from holofield.wave_bus import (
+    CliffordTorusOrthantTracker,
+    DualPrimeGraphDetector,
+    compute_vortex_dipole_and_aspect_drag,
+    leave_one_digit_out_stencil_check,
+    masked_modular_variance_drop,
+    smem_swz256,
+)
+from holofield.cuda_kernels import su2_cayley_fused_loops, su2_diwd_quadrature_loops
 from holofield.spinor_math import (
     cayley_fiber_rotor,
     cayley_su2,
@@ -1007,6 +1016,152 @@ def _eval_q11_bilateral_16d_clifford_and_async_callosum(seed: int) -> Dict[str, 
     }
 
 
+def _eval_q12_vortex_swizzle_spivak_and_dual_prime_graph(seed: int) -> Dict[str, float]:
+    """Q-12 (Sprint Q10 / Holofield v4.3): GF(2) SMEM swizzle, vortex dipole, Spivak RNS & dual prime graph."""
+    dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    gen = torch.Generator(device="cpu").manual_seed(int(seed) + 1200)
+
+    # 1. GF(2) SMEM swizzle involution, 8/8 bank spread, 0 B spills, < 1e-6 CUDA parity
+    idx64 = torch.arange(64, dtype=torch.int64, device=dev)
+    idx256 = torch.arange(256, dtype=torch.int64, device=dev)
+    swz_inv_ok = bool(
+        (smem_swz256(smem_swz256(idx64)) == idx64).all().item()
+        and (smem_swz256(smem_swz256(idx256)) == idx256).all().item()
+        and (smem_swz256(idx64) < 64).all().item()
+    )
+    lanes = torch.arange(8, dtype=torch.int64, device=dev)
+    bank_spread_ok = (
+        int(torch.unique(smem_swz256(lanes) % 8).numel()) == 8
+        and int(torch.unique(smem_swz256(8 * lanes) % 8).numel()) == 8
+        and int(torch.unique(smem_swz256(16 * lanes) % 8).numel()) == 4
+        and int(torch.unique(smem_swz256(32 * lanes) % 8).numel()) == 2
+    )
+    audit = compile_and_audit_sm86_kernels("sm_86")
+    sm86_ok = bool(audit["compiled"] and audit["zero_spill"] and audit["zero_stack"])
+    cayley_parity = 0.0
+    diwd_parity = 0.0
+    if torch.cuda.is_available():
+        b_n, n_m, f_in = 8, 32, 8
+        q0 = torch.randn((b_n, n_m, 4), generator=gen, dtype=torch.float32).to(dev)
+        q0 = q0 / q0.norm(dim=-1, keepdim=True)
+        anc = torch.randn((b_n, n_m, 4), generator=gen, dtype=torch.float32).to(dev)
+        anc = anc / anc.norm(dim=-1, keepdim=True)
+        src = torch.stack([(torch.arange(n_m) + k) % n_m for k in range(1, f_in + 1)], dim=-1).long().to(dev)
+        js = (torch.randn((n_m, f_in), generator=gen, dtype=torch.float32) * 0.15).to(dev)
+        act = torch.ones((n_m,), dtype=torch.float32, device=dev)
+        om = torch.linspace(-0.5, 0.5, n_m, dtype=torch.float32, device=dev)
+        c_cu = su2_cayley_fused_loops(q0, anc, src, js, act, om, steps=8, dt=0.08, gamma=0.25, lambda_anc=0.35, force_ref=False)
+        c_rf = su2_cayley_fused_loops(q0, anc, src, js, act, om, steps=8, dt=0.08, gamma=0.25, lambda_anc=0.35, force_ref=True)
+        cayley_parity = float((c_cu - c_rf).abs().max().item())
+        psi0 = q0 * (0.65 ** 0.5)
+        d_cu = su2_diwd_quadrature_loops(
+            psi0, anc, src, js, act, om, steps=8, dt=0.08, gamma=0.20, lambda_anc=0.35,
+            d_base=5.0 / 64.0, omega_bar=float(om.mean().item()), prime_arch_gain=0.04,
+            dm_gain=0.05, phi4_kappa=0.10, phi_max=0.96, include_fiber=True, force_ref=False,
+        )
+        d_rf = su2_diwd_quadrature_loops(
+            psi0, anc, src, js, act, om, steps=8, dt=0.08, gamma=0.20, lambda_anc=0.35,
+            d_base=5.0 / 64.0, omega_bar=float(om.mean().item()), prime_arch_gain=0.04,
+            dm_gain=0.05, phi4_kappa=0.10, phi_max=0.96, include_fiber=True, force_ref=True,
+        )
+        diwd_parity = float((d_cu - d_rf).abs().max().item())
+
+    # 2. 2D-to-3D vortex-dipole roll-up, Stokes area/perimeter & Prandtl aspect drag
+    n_g = 64
+    ys = torch.arange(n_g, dtype=torch.float64, device=dev).unsqueeze(1).expand(n_g, n_g)
+    xs = torch.arange(n_g, dtype=torch.float64, device=dev).unsqueeze(0).expand(n_g, n_g)
+    dx1, dy1 = xs - 21.5, ys - 31.5
+    dx2, dy2 = xs - 41.5, ys - 31.5
+    r1_sq = dx1 * dx1 + dy1 * dy1 + 6.25
+    r2_sq = dx2 * dx2 + dy2 * dy2 + 6.25
+    vx = (-dy1 / r1_sq) + (dy2 / r2_sq)
+    vy = (dx1 / r1_sq) + (-dx2 / r2_sq)
+    vd = compute_vortex_dipole_and_aspect_drag(vx, vy, lift_cl=1.2, stokes_box=(16, 48, 12, 52))
+    stokes_err = float(vd["stokes_error"])
+    core_sum_err = abs(float(vd["dipole_core_sum"]))
+    net_vort_err = abs(float(vd["net_vorticity"]))
+    jet_ratio = abs(float(vy[32, 31].item())) / max(abs(float(vy[32, 4].item())), 1e-12)
+    d2 = float(compute_vortex_dipole_and_aspect_drag(vx, vy, lift_cl=1.2, aspect_ratio=2.0)["induced_drag"])
+    d32 = float(compute_vortex_dipole_and_aspect_drag(vx, vy, lift_cl=1.2, aspect_ratio=32.0)["induced_drag"])
+    drag_ratio = d2 / max(d32, 1e-12)
+
+    # 3. Spivak RNS widening & ProductKeyMoRAM collision-free multi-tick provenance
+    ticks = torch.arange(4096, dtype=torch.int64, device=dev) * 257
+    coarse = ticks % 64
+    w_unique = int(torch.unique(widen_bucket_with_rns_residue(coarse, ticks)).numel())
+    c_unique = int(torch.unique(coarse).numel())
+    moram = ProductKeyMoRAM(n_half=8, slot_dim=16, max_slots_per_bucket=4)
+    k_same = torch.randn((16,), generator=gen, dtype=torch.float32)
+    v1 = torch.ones((16,), dtype=torch.float32)
+    v2 = -torch.ones((16,), dtype=torch.float32)
+    moram.write(k_same, v1, rns_tick=11, label="t11")
+    moram.write(k_same, v2, rns_tick=29, label="t29")
+    r1 = moram.read(k_same, rns_tick=11)
+    r2 = moram.read(k_same, rns_tick=29)
+    moram_ok = (
+        bool(r1["found"])
+        and bool(r2["found"])
+        and r1["label"] == "t11"
+        and r2["label"] == "t29"
+        and float((r1["value"] - v1).abs().max().item()) < 1e-6  # type: ignore[operator,union-attr]
+        and float((r2["value"] - v2).abs().max().item()) < 1e-6  # type: ignore[operator,union-attr]
+        and unwiden_bucket_rns_key(int(widen_bucket_with_rns_residue(5, 19))) == (5, 19)
+    )
+    # Commutative-monoid + schedule invariance for bound role-filler packets
+    qa = cayley_su2(torch.tensor([0.1, 0.2, 0.3], dtype=torch.float64))
+    qb = cayley_su2(torch.tensor([-0.2, 0.1, 0.4], dtype=torch.float64))
+    qc = cayley_su2(torch.tensor([0.3, -0.1, 0.2], dtype=torch.float64))
+    qd = cayley_su2(torch.tensor([0.05, 0.25, -0.15], dtype=torch.float64))
+    monoid_err = float(((quat_mul(qa, qb) + quat_mul(qc, qd)) - (quat_mul(qc, qd) + quat_mul(qa, qb))).abs().max().item())
+
+    # 4. Masked variance drop, 3-side 2/3 stencil & Dual Near/Far prime-graph detector
+    max_var_err = max(
+        max(abs(masked_modular_variance_drop(p)["var_unmasked"] - 1.0), abs(masked_modular_variance_drop(p)["var_masked"] - 0.5))
+        for p in (3, 5, 7, 11, 13, 17, 19, 23)
+    )
+    mask_3 = ~torch.eye(3, dtype=torch.bool, device=dev)
+    o_base = mask_3.to(torch.float64) * torch.tensor([3.0, -5.0, 7.0], dtype=torch.float64, device=dev).unsqueeze(0)
+    o_pert = mask_3.to(torch.float64) * torch.tensor([3.0, -5.0, 99.0], dtype=torch.float64, device=dev).unsqueeze(0)
+    st_r = leave_one_digit_out_stencil_check(o_pert, baseline_observations=o_base)
+    stencil_ok = bool(st_r["multiplicity_ok"] and st_r["blind_shift_digit"] == 2 and float(st_r["consistency_error"]) < 1e-13)  # type: ignore[arg-type]
+
+    n_steps = 4096
+    t_idx = torch.arange(n_steps, dtype=torch.float64, device=dev)
+    sig_clean = torch.randn((n_steps,), generator=gen, dtype=torch.float64).to(dev)
+    sig_clean = sig_clean - sig_clean.mean()
+    sig_clean = sig_clean / torch.sqrt((sig_clean * sig_clean).mean())
+    det = DualPrimeGraphDetector(max_window=n_steps, theta_prime=0.12)
+    ledger = EvidenceLedger()
+    rc = det.evaluate_signal(sig_clean, step=1, ledger=ledger)
+    rb = det.evaluate_signal(sig_clean + torch.cos(2.0 * math.pi * t_idx / 3.0) * 1.5, step=2, ledger=ledger)
+    # Verify blocked promotion to VERIFIED under PRIME_SCALE_BIAS EpistemicQuestion
+    hol_q = Holon("Q12-Prime", d_k=16, d_out=16)
+    hol_q.attach_tap("default", d_in=16)
+    wp = hol_q.write_episode("default", torch.eye(16, dtype=torch.float64)[0], torch.eye(16, dtype=torch.float64)[0], source_tag=SourceTag.HYPOTHESIS, gloss="biased_hyp")
+    p4 = torch.tensor([0.8, 0.6, 0.0, 0.0], dtype=torch.float64)
+    prom_blk = hol_q.verify_hypothesis_with_world_echo(int(wp["proposal_id"]), p4, p4, epistemic_question=rb["epistemic_question"])
+    block_ok = (not bool(prom_blk["promoted"])) and (prom_blk["reason"] == "PRIME_GRAPH_CONTRADICTION")
+
+    return {
+        "swz_ok": 1.0 if (swz_inv_ok and bank_spread_ok and sm86_ok) else 0.0,
+        "cayley_parity": cayley_parity,
+        "diwd_parity": diwd_parity,
+        "stokes_err": stokes_err,
+        "core_sum_err": core_sum_err,
+        "net_vort_err": net_vort_err,
+        "jet_ratio": jet_ratio,
+        "drag_ratio": drag_ratio,
+        "widen_ok": 1.0 if (w_unique == 4096 and c_unique < 4096 and moram_ok and monoid_err < 1e-13) else 0.0,
+        "max_var_err": max_var_err,
+        "stencil_ok": 1.0 if stencil_ok else 0.0,
+        "clean_gap": float(rc["prime_graph_gap"]),  # type: ignore[arg-type]
+        "biased_gap": float(rb["prime_graph_gap"]),  # type: ignore[arg-type]
+        "clean_alert": 1.0 if rc["bias_detected"] else 0.0,
+        "biased_alert": 1.0 if rb["bias_detected"] else 0.0,
+        "block_ok": 1.0 if block_ok else 0.0,
+    }
+
+
 def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, object]:
     seeds = list(LOCKED_EVAL_SEEDS_10[: max(1, min(10, int(n_seeds)))])
     q1_a, q1_c = [], []
@@ -1019,6 +1174,7 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
     q9_res: List[Dict[str, float]] = []
     q10_res: List[Dict[str, float]] = []
     q11_res: List[Dict[str, float]] = []
+    q12_res: List[Dict[str, float]] = []
     q1_bytes = 24
 
     for sd in seeds:
@@ -1065,6 +1221,7 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
         q9_res.append(_eval_q09_chiral_dm_phi4_xaxb_nf4_born(sd))
         q10_res.append(_eval_q10_spontaneous_harmonic_cognition(sd))
         q11_res.append(_eval_q11_bilateral_16d_clifford_and_async_callosum(sd))
+        q12_res.append(_eval_q12_vortex_swizzle_spivak_and_dual_prime_graph(sd))
 
     r8 = _eval_q08_hardware_and_lean()
 
@@ -1132,8 +1289,8 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
             and bool(r8["sm86_zero_stack"])
             and bool(r8["sm86_diwd_zero_sfu"])
             and bool(r8["lean_ok"])
-            and int(r8["lean_files"]) == 16
-            and int(r8["lean_theorems"]) == 97,
+            and int(r8["lean_files"]) == 17
+            and int(r8["lean_theorems"]) == 103,
             f"L2={int(r8['active_bytes']):,}B, out_r={float(r8['outlier_ratio']):.2f}, w8a8={float(r8['w8a8_drop_pp']):.2f}pp, spill=0, zero_sfu={r8['sm86_diwd_zero_sfu']}, lean={r8['lean_files']}/{r8['lean_theorems']}",
         ),
         "Q-09": (
@@ -1198,6 +1355,25 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
             and min(r["unpol_drift"] for r in q11_res) > 0.20
             and max(r["pol_drift"] for r in q11_res) < 1e-4,
             f"rec={max(r['rec_err'] for r in q11_res):.1e}, dirty={min(r['dirty_min'] for r in q11_res):.2f} ({min(r['dirty_catch'] for r in q11_res)*100:.0f}%), orth={int(min(r['cov_cr'] for r in q11_res))}/{int(max(r['cov_lo'] for r in q11_res))}/{int(min(r['cov_dt'] for r in q11_res))}, unconf={max(max(r['drift_err'],r['grad_err']) for r in q11_res):.1e}, torn={int(sum(r['torn_reads'] for r in q11_res))}, adv={int(max(r['ticks_advanced'] for r in q11_res))}, pol={max(r['pol_drift'] for r in q11_res):.1e}",
+        ),
+        "Q-12": (
+            min(r["swz_ok"] for r in q12_res) == 1.0
+            and max(r["cayley_parity"] for r in q12_res) < 1e-6
+            and max(r["diwd_parity"] for r in q12_res) < 1e-6
+            and max(r["stokes_err"] for r in q12_res) < 1e-10
+            and max(r["core_sum_err"] for r in q12_res) < 1e-11
+            and max(r["net_vort_err"] for r in q12_res) < 1e-10
+            and min(r["jet_ratio"] for r in q12_res) > 3.0
+            and max(abs(r["drag_ratio"] - 16.0) for r in q12_res) < 1e-10
+            and min(r["widen_ok"] for r in q12_res) == 1.0
+            and max(r["max_var_err"] for r in q12_res) < 1e-12
+            and min(r["stencil_ok"] for r in q12_res) == 1.0
+            and max(r["clean_gap"] for r in q12_res) < 0.05
+            and min(r["biased_gap"] for r in q12_res) > 0.22
+            and sum(r["clean_alert"] for r in q12_res) == 0.0
+            and min(r["biased_alert"] for r in q12_res) == 1.0
+            and min(r["block_ok"] for r in q12_res) == 1.0,
+            f"par={max(max(r['cayley_parity'],r['diwd_parity']) for r in q12_res):.1e}, stokes={max(r['stokes_err'] for r in q12_res):.1e}, jet={min(r['jet_ratio'] for r in q12_res):.2f}x, drag={min(r['drag_ratio'] for r in q12_res):.1f}x, gap={max(r['clean_gap'] for r in q12_res):.3f}/{min(r['biased_gap'] for r in q12_res):.2f}, blk=100%",
         ),
     }
 

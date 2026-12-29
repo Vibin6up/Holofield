@@ -579,9 +579,54 @@ class TestHolofieldPhase6Possibility(unittest.TestCase):
         )
         self.assertLess(float((out_sub * out_sub).sum(dim=-1).max().item()), 0.50)
 
+    def test_q10_gate_q12_vortex_swizzle_spivak_and_dual_prime_graph(self) -> None:
+        from benchmarks.bench_phase6_quantum_possibility import _eval_q12_vortex_swizzle_spivak_and_dual_prime_graph
+        from holofield.developmental_agent import AutonomousMarmosetAgent
+        from holofield.evidence_ledger import EpistemicQuestion
+        from holofield.grounded_language import GroundedGHRRCodec, LexicalAnchorMemory
+        from holofield.holon import SourceTag
+        from holofield.marmoset_world import DualMarmosetWorld
+
+        r12 = _eval_q12_vortex_swizzle_spivak_and_dual_prime_graph(seed=2026)
+        self.assertEqual(r12["swz_ok"], 1.0)
+        self.assertLess(r12["cayley_parity"], 1e-6)
+        self.assertLess(r12["diwd_parity"], 1e-6)
+        self.assertEqual(r12["widen_ok"], 1.0)
+        self.assertEqual(r12["stencil_ok"], 1.0)
+        self.assertEqual(r12["clean_alert"], 0.0)
+        self.assertEqual(r12["biased_alert"], 1.0)
+        self.assertEqual(r12["block_ok"], 1.0)
+
+        # Agent verify_world_echo blocks VERIFIED promotion on PRIME_SCALE_BIAS
+        brain_p = MarmosetBrain(name="Q12-Agent", layer=2, seed=42, bilateral_v4=True)
+        ag_p = AutonomousMarmosetAgent(brain_p, GroundedGHRRCodec(seed=42), LexicalAnchorMemory(), seed=42)
+        hol_p = brain_p.holons["HippocampalHolon"]
+        w_p = hol_p.write_episode(
+            "dorsal_where",
+            torch.eye(hol_p.d_k, dtype=torch.float64)[0],
+            torch.eye(hol_p.d_out, dtype=torch.float64)[0],
+            source_tag=SourceTag.HYPOTHESIS,
+            gloss="prime_bias_hyp",
+        )
+        p4 = torch.tensor([0.8, 0.6, 0.0, 0.0], dtype=torch.float64)
+        q_pb = EpistemicQuestion(why_syndrome=0.45, what_anchor="dual_prime_graph", where_slot=3, ambiguity_kind="PRIME_SCALE_BIAS")
+        res_blk = ag_p.verify_world_echo(int(w_p["proposal_id"]), p4, p4, epistemic_question=q_pb)
+        self.assertFalse(res_blk["promoted"])
+        self.assertEqual(res_blk["reason"], "PRIME_GRAPH_CONTRADICTION")
+
+        # Observatory / DualMarmosetWorld telemetry surfaces prime_graph_gap
+        tel = brain_p.snapshot_telemetry(include_eyes=False)
+        self.assertIn("prime_graph_gap", tel)
+        self.assertIn("prime_bias_alert", tel)
+        w2 = DualMarmosetWorld(seed=17)
+        fr = w2.step()
+        self.assertIn("prime_graph_gap", fr["learning"])  # type: ignore[operator]
+        self.assertIn("prime_bias_alert", fr["learning"])  # type: ignore[operator]
+        self.assertIn("prime_graph_gap", fr["brain_a"])  # type: ignore[operator]
+
     def test_q6_all_8_falsification_gates_pass(self) -> None:
         res = run_benchmark(n_seeds=10, dequant_audit=True)
-        self.assertEqual(len(res["gates"]), 11)
+        self.assertEqual(len(res["gates"]), 12)
         self.assertTrue(res["all_pass"], f"Failed gates: {[k for k, (ok, _) in res['gates'].items() if not ok]}")
 
 

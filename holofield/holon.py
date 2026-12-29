@@ -1029,14 +1029,23 @@ class Holon:
         theta_echo: float = 0.55,
         prev_e_diss: float | None = None,
         btsp_trace: object | None = None,
+        prime_bias_blocked: bool = False,
+        epistemic_question: object | None = None,
     ) -> Dict[str, object]:
-        """Promote quarantined HYPOTHESIS -> VERIFIED strictly after consonant sensory echo."""
+        """Promote quarantined HYPOTHESIS -> VERIFIED strictly after consonant sensory echo.
+
+        Refuses promotion when prime_bias_blocked is True or an EpistemicQuestion flags
+        PRIME_SCALE_BIAS contradiction from the dual near/far prime-graph detector.
+        """
         rec = None
         for q_rec in self.quarantine_episodes:
             if int(q_rec.get("proposal_id", -1)) == int(proposal_id):
                 rec = q_rec
                 break
         gate = compute_world_echo_gate(psi_pred, psi_echo)
+        q_kind = str(getattr(epistemic_question, "ambiguity_kind", "")) if epistemic_question is not None else ""
+        if prime_bias_blocked or q_kind == "PRIME_SCALE_BIAS":
+            return {"promoted": False, "reason": "PRIME_GRAPH_CONTRADICTION", **gate}
         if rec is None:
             return {"promoted": False, "reason": "PROPOSAL_NOT_FOUND", **gate}
         diss_ok = (
