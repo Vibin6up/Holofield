@@ -19,7 +19,10 @@
     "RNSClockPeriod.lean": [
       "rns_period_exact",
       "rns_lcm_exact",
-      "rns_crt_collision_free"
+      "rrns_min_six_prime_period",
+      "rns_crt_collision_free",
+      "rrns_any_6_of_8_collision_free",
+      "rrns_single_error_unique_correction"
     ],
     "GudermannianBridge.lean": [
       "gc_cayley_normSq",
@@ -63,17 +66,47 @@
       "householder4_normSq_preserved",
       "householder4_involution_exact",
       "ikeda_odd_stencil_cancels_gradient_bias"
+    ],
+    "SpacetimeAndCausalDiamond.lean": [
+      "sta_gamma_clifford_relations",
+      "sta_pseudoscalar_sq_neg_one",
+      "sta_even8_spatial_rotor_norm",
+      "conformal_null_cone_blind_to_scale",
+      "conformal_diamond_volume_locks_scale",
+      "causal_diamond_idle_zero_and_pinch_deficit"
+    ],
+    "ModularLanglandsAndContextuality.lean": [
+      "weil_subunit_denom_pos_and_z2_character",
+      "cnoidal_fork_elliptic_cross_ratio",
+      "elliptic_x3_minus_x_modular_rns_primes",
+      "atg_rect3x4_triple_six_vs_hull_seven",
+      "cat0_reshetnyak_quad_detects_4cycle_lie",
+      "anselmi_midpoint_deadzone_bifurcation",
+      "disjunction_sure_thing_interference_violation",
+      "leggett_garg_classical_vs_cayley_spinor"
+    ],
+    "GenesisPrimeTensionAndCayleyPassivity.lean": [
+      "method2_zero_tension_iff_prime_witness",
+      "mobius_kalmar_dual_resolvents_exact",
+      "local_springs_buckle_at_zero_wall",
+      "prime_ligaments_restore_positive_stiffness",
+      "lps_eight_primes_four_squares_ramanujan",
+      "cayley_schur_passivity_defect_identity",
+      "warburg_half_order_bisector_passivity"
     ]
   },
   "files": {
     "SU2CayleyNorm.lean": "89424ef8f73de22de5d686f1047bd8073eec276288c69694ef7b1b47b5c90cf8",
     "JointNullspace.lean": "2299c8de79f66d069f5fbb75ed2c00842650ae013181e97291e32215595ad4da",
-    "RNSClockPeriod.lean": "7192fa0c8010ee35b247fe4e009634e4bab927846feeba6909003dabf94abc37",
+    "RNSClockPeriod.lean": "6c93fa9b0dec900400cc04b9ae1ed23ab830fe2f80dc10ac1d4713366311559a",
     "GudermannianBridge.lean": "adf8cc34edbb5af247bd949624f1620264709b0e5f2c6c7521c289136300fa39",
     "CnoidalQuadrature.lean": "d49131ddccfd382189946e1e83a649bd9189b71267167be05200ec7b212997a5",
     "DarkSectorAndHolonomy.lean": "06be5b5de6eb6c23bd96e1d65b71066afe7804db61a6376dc94036f3c47cef53",
     "CompetingHazardAndQQ.lean": "472b9eff24f6a9d129aca60b88bf7c14710ed2e83dd9a87d2fe8c524e42314c0",
     "BilateralSheafAndBAC.lean": "bfdb881c7cefb7688fd4fbdf715508df022589bbadb1326810e9e9c5b8573734",
-    "FLINTAndIkedaStencils.lean": "5fc604efedbc6714852d5f777c3431f03c160e7e04db8891ec02d701a89df821"
+    "FLINTAndIkedaStencils.lean": "5fc604efedbc6714852d5f777c3431f03c160e7e04db8891ec02d701a89df821",
+    "SpacetimeAndCausalDiamond.lean": "3c013dbe6695609ae2745a2be6685c105b93174f3b312116160023d0846e26cd",
+    "ModularLanglandsAndContextuality.lean": "db440392e97b62fce7eb45babecf76d5e4fc8e3e1fd71803614c1aafa1e3996b",
+    "GenesisPrimeTensionAndCayleyPassivity.lean": "984513f378764bb6a85b4af425255e1df78e065b8748ce0d2b050f264ffea7c7"
   }
 }

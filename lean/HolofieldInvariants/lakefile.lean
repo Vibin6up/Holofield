@@ -15,5 +15,8 @@ lean_lib HolofieldInvariants where
     `DarkSectorAndHolonomy,
     `CompetingHazardAndQQ,
     `BilateralSheafAndBAC,
-    `FLINTAndIkedaStencils
+    `FLINTAndIkedaStencils,
+    `SpacetimeAndCausalDiamond,
+    `ModularLanglandsAndContextuality,
+    `GenesisPrimeTensionAndCayleyPassivity
   ]
