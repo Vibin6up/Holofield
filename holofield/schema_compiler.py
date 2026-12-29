@@ -43,18 +43,43 @@ _ACT_TO_IDX: Dict[str, int] = {a: i for i, a in enumerate(SCHEMA_ACTIONS)}
 
 def encode_relational_situation_key(
     goal: str,
-    rel_bearing: str,
+    rel_bearing: str | float,
     obstacle_ahead: bool,
     rule_mode: str = "normal",
     d_k: int = 32,
 ) -> Tensor:
-    """Encode purely relational situation `(goal, rel_bearing, obstacle_ahead, rule_mode)` on S^(d_k-1)."""
-    sig = f"holofield_rel:{goal}:{rel_bearing}:{int(bool(obstacle_ahead))}:{rule_mode}"
-    digest = hashlib.sha256(sig.encode("utf-8")).digest()
-    seed = int.from_bytes(digest[:4], "little") & 0x7FFFFFFF
-    gen = torch.Generator(device="cpu").manual_seed(seed)
-    v = torch.randn((int(d_k),), generator=gen, dtype=torch.float32)
-    return v / v.norm().clamp_min(1e-8)
+    """Continuous toroidal RNS-FHRR key for relational situation `(goal, bearing, obstacle, rule)`."""
+    from holofield.wave_bus import toroidal_rns_wave_key
+
+    if isinstance(rel_bearing, (int, float)):
+        b_val = float(rel_bearing)
+    else:
+        rb = str(rel_bearing).strip().lower()
+        if rb == "left":
+            b_val = -1.0
+        elif rb == "right":
+            b_val = 1.0
+        elif rb in ("center", "ahead", "front"):
+            b_val = 0.0
+        elif rb in ("behind", "back"):
+            b_val = 2.0
+        else:
+            b_val = 0.5
+    v_sym = toroidal_rns_wave_key(
+        symbol=f"rel:{goal}:{int(bool(obstacle_ahead))}:{rule_mode}",
+        d_k=int(d_k),
+        dtype=torch.float64,
+    )
+    v_brg = toroidal_rns_wave_key(
+        symbol="",
+        coords=(b_val, 0.25 if obstacle_ahead else -0.25),
+        d_k=int(d_k),
+        coord_scale=1.35,
+        dtype=torch.float64,
+    )
+    # Elementwise harmonic binding gives cos(left, right) < 0.25 while cos(0.0, 0.15) > 0.88!
+    bound = v_sym * v_brg
+    return (bound / bound.norm().clamp_min(1e-12)).to(dtype=torch.float32)
 
 
 def _action_to_vec(action: str, d_k: int = 32) -> Tensor:

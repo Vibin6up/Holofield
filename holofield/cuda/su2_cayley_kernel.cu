@@ -234,6 +234,11 @@ __device__ __forceinline__ void su2_update_single(
         const float inv2 = 1.0f / (1.0f + w2_2);
         const float4 r2 = make_float4((1.0f - w2_2) * inv2, 2.0f * wx2 * inv2, 2.0f * wy2 * inv2, 2.0f * wz2 * inv2);
         q = qmul(r2, q_mid);
+        // B2 (evaluated BEFORE right U(1) fiber precession so equilibrium torque matches spinor_math.py)
+        const float4 trq1 = qmul_conj_rhs(h_tot, q);
+        v.x = fmaf(half_dt_mu, trq1.y, vx);
+        v.y = fmaf(half_dt_mu, trq1.z, vy);
+        v.z = fmaf(half_dt_mu, trq1.w, vz);
         if (include_fiber) {
             q = make_float4(
                 q.x * rf_w - q.w * rf_z,
@@ -242,11 +247,6 @@ __device__ __forceinline__ void su2_update_single(
                 q.w * rf_w + q.x * rf_z
             );
         }
-        // B2
-        const float4 trq1 = qmul_conj_rhs(h_tot, q);
-        v.x = fmaf(half_dt_mu, trq1.y, vx);
-        v.y = fmaf(half_dt_mu, trq1.z, vy);
-        v.z = fmaf(half_dt_mu, trq1.w, vz);
     } else {
         const float half_dt_gamma = 0.5f * dt * gamma;
         const float4 trq = qmul_conj_rhs(h_tot, q);
@@ -590,6 +590,270 @@ void su2_adaptive_fused_loops_kernel(
     }
 }
 
+// Kernel 6 (v4.0): Fused SMEM-resident zero-SFU two-stage DIWD sub-unit SU(2) quadrature kernel.
+// float4 layout: .x = psi_w (real scalar q0), .y = psi_x, .z = psi_y, .w = psi_z.
+// Zero transcendental/root SFUs (no sqrtf, rsqrtf, sinf, cosf, expf, __sincosf).
+extern "C" __global__ __launch_bounds__(256)
+void su2_diwd_quadrature_kernel(
+    const float4* __restrict__ state_in,
+    const float4* __restrict__ anchor_in,
+    const float4* __restrict__ bus_apical_in,
+    const int64_t* __restrict__ src_idx,
+    const float* __restrict__ j_sparse,
+    const float* __restrict__ active_mask,
+    const float* __restrict__ omega_z,
+    const float* __restrict__ eta_bus,
+    float4* __restrict__ state_out,
+    int B,
+    int n_max,
+    int fan_in,
+    int steps,
+    float dt,
+    float gamma,
+    float lambda_anc,
+    float j_scale,
+    float g_winfree,
+    float g_bac,
+    float d_base,
+    float wk_kappa,
+    float gaba_b_shunt,
+    float omega_bar,
+    float prime_arch_gain,
+    float dm_gain,
+    float phi4_kappa,
+    float phi4_alpha,
+    int include_fiber,
+    int sc_popout
+) {
+    __shared__ float4 s_psi[256];
+    __shared__ float s_act[64];
+
+    const int tid = threadIdx.x;
+    const int k_rooms = 256 / n_max;
+    const int local_r = tid / n_max;
+    const int i = tid - local_r * n_max;
+    const int b = blockIdx.x * k_rooms + local_r;
+    const bool valid_lane = (local_r < k_rooms) && (i < n_max) && (b < B);
+
+    if (tid < n_max) {
+        s_act[tid] = active_mask[tid];
+    }
+
+    const int s_base = local_r * n_max;
+    const int offset = valid_lane ? (b * n_max + i) : 0;
+    float4 psi = make_float4(1.0f, 0.0f, 0.0f, 0.0f);
+    float4 anc = make_float4(1.0f, 0.0f, 0.0f, 0.0f);
+    float4 apical = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float eta_i = 0.0f;
+
+    if (valid_lane) {
+        psi = state_in[offset];
+        anc = anchor_in[offset];
+        if (bus_apical_in != nullptr) {
+            apical = bus_apical_in[offset];
+        }
+        if (eta_bus != nullptr) {
+            eta_i = eta_bus[offset];
+        }
+        s_psi[s_base + i] = psi;
+    }
+    __syncthreads();
+
+    const float half_dt_gamma = 0.5f * dt * gamma;
+    const float delta_oz = valid_lane ? (omega_z[i] - omega_bar) : 0.0f;
+    const float fib_t = 0.5f * dt * delta_oz;
+    const float fib_t2 = fib_t * fib_t;
+    const float fib_inv = __frcp_rn(1.0f + fib_t2);
+    const float rf_w = (1.0f - fib_t2) * fib_inv;
+    const float rf_z = (2.0f * fib_t) * fib_inv;
+    const int row_base = valid_lane ? (i * fan_in) : 0;
+    const float inv_shunt = __frcp_rn(1.0f + fmaxf(0.0f, gaba_b_shunt));
+    const float apical_e = fmaf(
+        apical.x, apical.x, fmaf(apical.y, apical.y, fmaf(apical.z, apical.z, apical.w * apical.w))
+    );
+    const float4 u3 = make_float4(-0.333333343f, 0.666666687f, 0.666666687f, 0.0f);
+    const float4 u3_c = make_float4(-0.333333343f, -0.666666687f, -0.666666687f, 0.0f);
+    const float4 u5 = make_float4(0.6f, 0.8f, 0.0f, 0.0f);
+    const float4 u5_c = make_float4(0.6f, -0.8f, 0.0f, 0.0f);
+
+    for (int step = 0; step < steps; ++step) {
+        if (valid_lane) {
+            // Stage I: Unitary SU(2) phase-coherent interference (norm Phi_i preserved)
+            float hx = lambda_anc * anc.x;
+            float hy = lambda_anc * anc.y;
+            float hz = lambda_anc * anc.z;
+            float hw = lambda_anc * anc.w;
+
+            for (int k = 0; k < fan_in; ++k) {
+                const int j = static_cast<int>(src_idx[row_base + k]);
+                const float coeff = (j_sparse[row_base + k] * j_scale) * s_act[j];
+                const float4 qj = s_psi[s_base + j];
+                hx = fmaf(coeff, qj.x, hx);
+                hy = fmaf(coeff, qj.y, hy);
+                hz = fmaf(coeff, qj.z, hz);
+                hw = fmaf(coeff, qj.w, hw);
+            }
+
+            // Odd-width {+/-1, +/-3, +/-5} LPS 4-square prime-ligament chord stencil
+            if (prime_arch_gain > 0.0f && n_max >= 6) {
+                const int jp1 = (i + 1 < n_max) ? (i + 1) : (i + 1 - n_max);
+                const int jm1 = (i - 1 >= 0) ? (i - 1) : (i - 1 + n_max);
+                const int jp3 = (i + 3 < n_max) ? (i + 3) : (i + 3 - n_max);
+                const int jm3 = (i - 3 >= 0) ? (i - 3) : (i - 3 + n_max);
+                const int jp5 = (i + 5 < n_max) ? (i + 5) : (i + 5 - n_max);
+                const int jm5 = (i - 5 >= 0) ? (i - 5) : (i - 5 + n_max);
+
+                const float4 pp1 = s_psi[s_base + jp1];
+                const float4 pm1 = s_psi[s_base + jm1];
+                const float cp1 = prime_arch_gain * s_act[jp1];
+                const float cm1 = prime_arch_gain * s_act[jm1];
+                hx = fmaf(cp1, pp1.x, fmaf(cm1, pm1.x, hx));
+                hy = fmaf(cp1, pp1.y, fmaf(cm1, pm1.y, hy));
+                hz = fmaf(cp1, pp1.z, fmaf(cm1, pm1.z, hz));
+                hw = fmaf(cp1, pp1.w, fmaf(cm1, pm1.w, hw));
+
+                const float4 rp3 = qmul(u3, s_psi[s_base + jp3]);
+                const float4 rm3 = qmul(u3_c, s_psi[s_base + jm3]);
+                const float cp3 = prime_arch_gain * s_act[jp3];
+                const float cm3 = prime_arch_gain * s_act[jm3];
+                hx = fmaf(cp3, rp3.x, fmaf(cm3, rm3.x, hx));
+                hy = fmaf(cp3, rp3.y, fmaf(cm3, rm3.y, hy));
+                hz = fmaf(cp3, rp3.z, fmaf(cm3, rm3.z, hz));
+                hw = fmaf(cp3, rp3.w, fmaf(cm3, rm3.w, hw));
+
+                const float4 rp5 = qmul(u5, s_psi[s_base + jp5]);
+                const float4 rm5 = qmul(u5_c, s_psi[s_base + jm5]);
+                const float cp5 = prime_arch_gain * s_act[jp5];
+                const float cm5 = prime_arch_gain * s_act[jm5];
+                hx = fmaf(cp5, rp5.x, fmaf(cm5, rm5.x, hx));
+                hy = fmaf(cp5, rp5.y, fmaf(cm5, rm5.y, hy));
+                hz = fmaf(cp5, rp5.z, fmaf(cm5, rm5.z, hz));
+                hw = fmaf(cp5, rp5.w, fmaf(cm5, rm5.w, hw));
+            }
+
+            // Conservative chiral DM cross-product field on odd offsets {+/-1, +/-3} (0 SFUs)
+            if (dm_gain != 0.0f && n_max >= 4) {
+                const int jp1 = (i + 1 < n_max) ? (i + 1) : (i + 1 - n_max);
+                const int jm1 = (i - 1 >= 0) ? (i - 1) : (i - 1 + n_max);
+                const int jp3 = (i + 3 < n_max) ? (i + 3) : (i + 3 - n_max);
+                const int jm3 = (i - 3 >= 0) ? (i - 3) : (i - 3 + n_max);
+                const float ap1 = s_act[jp1], am1 = s_act[jm1];
+                const float4 pp1 = s_psi[s_base + jp1], pm1 = s_psi[s_base + jm1];
+                const float d1x = fmaf(ap1, pp1.y, -am1 * pm1.y);
+                const float d1y = fmaf(ap1, pp1.z, -am1 * pm1.z);
+                hy = fmaf(-dm_gain, d1y, hy);
+                hz = fmaf(dm_gain, d1x, hz);
+
+                const float dm3 = 0.5f * dm_gain;
+                const float ap3 = s_act[jp3], am3 = s_act[jm3];
+                const float4 pp3 = s_psi[s_base + jp3], pm3 = s_psi[s_base + jm3];
+                const float d3y = fmaf(ap3, pp3.z, -am3 * pm3.z);
+                const float d3z = fmaf(ap3, pp3.w, -am3 * pm3.w);
+                hz = fmaf(-dm3, d3z, hz);
+                hw = fmaf(dm3, d3y, hw);
+            }
+
+            // Zero-SFU exact conservative -grad Phi_4^log stabilizer (0 rsqrtf, 0 logf)
+            if (phi4_kappa > 0.0f) {
+                const float a_eff = fmaxf(0.0f, phi4_alpha) * phi4_kappa;
+                const float g1 = psi.x, u1 = psi.y;
+                const float c1 = (-0.5f * phi4_kappa * g1 * u1) * __frcp_rn(fmaf(a_eff, g1 * g1 * u1 * u1, 1.0f));
+                hx = fmaf(c1, u1, hx);
+                hy = fmaf(c1, g1, hy);
+                const float g2 = psi.z, u2 = psi.w;
+                const float c2 = (-0.5f * phi4_kappa * g2 * u2) * __frcp_rn(fmaf(a_eff, g2 * g2 * u2 * u2, 1.0f));
+                hz = fmaf(c2, u2, hz);
+                hw = fmaf(c2, g2, hw);
+            }
+
+            // Winfree conjugate anchor
+            if (g_winfree != 0.0f) {
+                hx = fmaf(g_winfree, anc.x, hx);
+                hy = fmaf(-g_winfree, anc.y, hy);
+                hz = fmaf(-g_winfree, anc.z, hz);
+                hw = fmaf(-g_winfree, anc.w, hw);
+            }
+
+            // Causal-asymmetric L5 BAC bilinear apical modulation (0 burst when Psi == 0)
+            const float phi_cur = fmaf(
+                psi.x, psi.x, fmaf(psi.y, psi.y, fmaf(psi.z, psi.z, psi.w * psi.w))
+            );
+            if (g_bac != 0.0f) {
+                const float bac_scale = g_bac * phi_cur * (1.0f + 3.5f * apical_e);
+                hx = fmaf(bac_scale, apical.x, hx);
+                hy = fmaf(bac_scale, apical.y, hy);
+                hz = fmaf(bac_scale, apical.z, hz);
+                hw = fmaf(bac_scale, apical.w, hw);
+            }
+
+            const float4 h_tot = make_float4(hx, hy, hz, hw);
+            const float4 trq = qmul_conj_rhs(h_tot, psi);
+            float wx = half_dt_gamma * trq.y;
+            float wy = half_dt_gamma * trq.z;
+            float wz = half_dt_gamma * trq.w;
+            float w2 = fmaf(wx, wx, fmaf(wy, wy, wz * wz));
+
+            // Zero-SFU rational Jia step-angle clamp: ||w||^2 <= 1.0 (|theta| <= pi/2 < pi)
+            if (w2 > 1.0f) {
+                const float s_jia = 2.0f * __frcp_rn(1.0f + w2);
+                wx *= s_jia;
+                wy *= s_jia;
+                wz *= s_jia;
+                w2 = fmaf(wx, wx, fmaf(wy, wy, wz * wz));
+            }
+            const float inv_d = __frcp_rn(1.0f + w2);
+            const float4 rotor_l = make_float4(
+                (1.0f - w2) * inv_d,
+                (2.0f * wx) * inv_d,
+                (2.0f * wy) * inv_d,
+                (2.0f * wz) * inv_d
+            );
+            psi = qmul(rotor_l, psi);
+
+            if (include_fiber) {
+                psi = make_float4(
+                    psi.x * rf_w - psi.w * rf_z,
+                    psi.y * rf_w + psi.z * rf_z,
+                    psi.z * rf_w - psi.y * rf_z,
+                    psi.w * rf_w + psi.x * rf_z
+                );
+            }
+
+            // Stage II: Zero-SFU cnoidal-WK-Anselmi radial quadrature & single-div Pade sqrt
+            float phi = fmaf(
+                psi.x, psi.x, fmaf(psi.y, psi.y, fmaf(psi.z, psi.z, psi.w * psi.w))
+            );
+            phi = fminf(1.0f, fmaxf(0.04f, phi));
+            if (sc_popout != 0) {
+                // 3 scalar Halley/Pade sub-steps for 1-tick exogenous SC reflex pop-out (0.04 -> 0.99998)
+                for (int sp = 0; sp < 3; ++sp) {
+                    const float sc = (phi + 3.0f) * __frcp_rn(3.0f * phi + 1.0f);
+                    psi = make_float4(psi.x * sc, psi.y * sc, psi.z * sc, psi.w * sc);
+                    phi = phi * sc * sc;
+                }
+            } else {
+                const float w_quad = phi * (1.0f - phi);
+                const float d_eff = d_base * (1.0f + wk_kappa * w_quad) * inv_shunt;
+                float d_phi = dt * d_eff * w_quad * (2.0f * phi - 1.0f + eta_i);
+                if (phi4_kappa > 0.0f) {
+                    const float a_eff = fmaxf(0.0f, phi4_alpha) * phi4_kappa;
+                    d_phi *= __frcp_rn(fmaf(a_eff, phi * phi, 1.0f));
+                }
+                const float phi_new = fminf(1.0f, fmaxf(0.04f, phi + d_phi));
+                const float scale = (phi + 3.0f * phi_new) * __frcp_rn(3.0f * phi + phi_new);
+                psi = make_float4(psi.x * scale, psi.y * scale, psi.z * scale, psi.w * scale);
+            }
+
+            s_psi[s_base + i] = psi;
+        }
+        __syncthreads();
+    }
+
+    if (valid_lane) {
+        state_out[offset] = psi;
+    }
+}
+
 #ifdef HOLOFIELD_STANDALONE_CUBIN
 // Plain C ABI entrypoints (zero Python.h / PyBind11 required — callable via ctypes.CDLL)
 extern "C" int launch_su2_cayley_fused(
@@ -800,6 +1064,76 @@ extern "C" int launch_su2_adaptive_fused(
     );
     return static_cast<int>(cudaGetLastError());
 }
+
+extern "C" int launch_su2_diwd_quadrature(
+    const float* state_in,
+    const float* anchor_in,
+    const float* bus_apical_in,
+    const int64_t* src_idx,
+    const float* j_sparse,
+    const float* active_mask,
+    const float* omega_z,
+    const float* eta_bus,
+    float* state_out,
+    int B,
+    int n_max,
+    int fan_in,
+    int steps,
+    float dt,
+    float gamma,
+    float lambda_anc,
+    float j_scale,
+    float g_winfree,
+    float g_bac,
+    float d_base,
+    float wk_kappa,
+    float gaba_b_shunt,
+    float omega_bar,
+    float prime_arch_gain,
+    float dm_gain,
+    float phi4_kappa,
+    float phi4_alpha,
+    int include_fiber,
+    int sc_popout,
+    cudaStream_t stream
+) {
+    if (n_max > 64 || B <= 0 || n_max <= 0) return -1;
+    const int k_rooms = 256 / n_max;
+    dim3 grid((B + k_rooms - 1) / k_rooms);
+    dim3 block(k_rooms * n_max);
+    su2_diwd_quadrature_kernel<<<grid, block, 0, stream>>>(
+        reinterpret_cast<const float4*>(state_in),
+        reinterpret_cast<const float4*>(anchor_in),
+        reinterpret_cast<const float4*>(bus_apical_in),
+        src_idx,
+        j_sparse,
+        active_mask,
+        omega_z,
+        eta_bus,
+        reinterpret_cast<float4*>(state_out),
+        B,
+        n_max,
+        fan_in,
+        steps,
+        dt,
+        gamma,
+        lambda_anc,
+        j_scale,
+        g_winfree,
+        g_bac,
+        d_base,
+        wk_kappa,
+        gaba_b_shunt,
+        omega_bar,
+        prime_arch_gain,
+        dm_gain,
+        phi4_kappa,
+        phi4_alpha,
+        include_fiber,
+        sc_popout
+    );
+    return static_cast<int>(cudaGetLastError());
+}
 #else
 
 torch::Tensor su2_cayley_fused_cuda(
@@ -893,6 +1227,71 @@ torch::Tensor su2_ghrr_bind_decay_cuda(
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("su2_cayley_fused_cuda", &su2_cayley_fused_cuda, "Fused SM_86 zero-SFU SU(2) Cayley loop");
     m.def("su2_ghrr_bind_decay_cuda", &su2_ghrr_bind_decay_cuda, "Fused SM_86 SU(2) GHRR bind + DIWD decay");
+    m.def("su2_diwd_quadrature_cuda", [](
+        torch::Tensor state_in,
+        torch::Tensor anchor_in,
+        torch::Tensor bus_apical_in,
+        torch::Tensor src_idx,
+        torch::Tensor j_sparse,
+        torch::Tensor active_mask,
+        torch::Tensor omega_z,
+        torch::Tensor eta_bus,
+        int64_t steps,
+        double dt,
+        double gamma,
+        double lambda_anc,
+        double j_scale,
+        double g_winfree,
+        double g_bac,
+        double d_base,
+        double wk_kappa,
+        double gaba_b_shunt,
+        double omega_bar,
+        double prime_arch_gain,
+        double dm_gain,
+        double phi4_kappa,
+        double phi4_alpha,
+        bool include_fiber,
+        bool sc_popout
+    ) {
+        const int B = static_cast<int>(state_in.size(0));
+        const int N_max = static_cast<int>(state_in.size(1));
+        const int F = static_cast<int>(src_idx.size(1));
+        auto s_c = state_in.contiguous();
+        auto a_c = anchor_in.contiguous();
+        auto ap_c = bus_apical_in.contiguous();
+        auto src_c = src_idx.to(torch::kInt64).contiguous();
+        auto j_c = j_sparse.to(torch::kFloat32).contiguous();
+        auto act_c = active_mask.to(torch::kFloat32).contiguous();
+        auto om_c = omega_z.to(torch::kFloat32).contiguous();
+        auto eta_c = eta_bus.to(torch::kFloat32).contiguous();
+        auto out = torch::empty_like(s_c);
+        const int k_rooms = 256 / N_max;
+        dim3 grid((B + k_rooms - 1) / k_rooms);
+        dim3 block(k_rooms * N_max);
+        su2_diwd_quadrature_kernel<<<grid, block>>>(
+            reinterpret_cast<const float4*>(s_c.data_ptr<float>()),
+            reinterpret_cast<const float4*>(a_c.data_ptr<float>()),
+            ap_c.numel() > 0 ? reinterpret_cast<const float4*>(ap_c.data_ptr<float>()) : nullptr,
+            src_c.data_ptr<int64_t>(),
+            j_c.data_ptr<float>(),
+            act_c.data_ptr<float>(),
+            om_c.data_ptr<float>(),
+            eta_c.numel() > 0 ? eta_c.data_ptr<float>() : nullptr,
+            reinterpret_cast<float4*>(out.data_ptr<float>()),
+            B, N_max, F, static_cast<int>(steps),
+            static_cast<float>(dt), static_cast<float>(gamma),
+            static_cast<float>(lambda_anc), static_cast<float>(j_scale),
+            static_cast<float>(g_winfree), static_cast<float>(g_bac),
+            static_cast<float>(d_base), static_cast<float>(wk_kappa),
+            static_cast<float>(gaba_b_shunt), static_cast<float>(omega_bar),
+            static_cast<float>(prime_arch_gain),
+            static_cast<float>(dm_gain), static_cast<float>(phi4_kappa),
+            static_cast<float>(phi4_alpha),
+            include_fiber ? 1 : 0, sc_popout ? 1 : 0
+        );
+        return out;
+    }, "Fused SM_86 zero-SFU two-stage DIWD sub-unit SU(2) quadrature loop");
 }
 
 #endif

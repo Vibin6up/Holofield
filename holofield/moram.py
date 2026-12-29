@@ -24,6 +24,7 @@ Design constraints:
 from __future__ import annotations
 
 import hashlib
+import math
 import mmap
 import os
 import struct
@@ -343,6 +344,58 @@ class ProductKeyMoRAM:
             "sim": float(sim),
             "key_id": matched_id,
             "label": label,
+        }
+
+    def read_soft_wave(
+        self,
+        key_vec: Tensor | np.ndarray,
+        *,
+        top_k_buckets: int = 4,
+        min_sim: float = 0.15,
+    ) -> Dict[str, object]:
+        """Soft multi-bucket continuous wave lookup across top-k adjacent product-key buckets."""
+        k_u = self._norm_np(key_vec)
+        lo = k_u[: self.half_dim]
+        hi = k_u[self.half_dim :]
+        s1 = self.C1 @ lo
+        s2 = self.C2 @ hi
+        m = min(self.n_half, max(2, int(math.isqrt(max(1, top_k_buckets))) + 1))
+        top1 = np.argsort(s1)[-m:][::-1]
+        top2 = np.argsort(s2)[-m:][::-1]
+        cand_bids = []
+        for i1 in top1:
+            for i2 in top2:
+                cand_bids.append((float(s1[i1] + s2[i2]), int(i1) * self.n_half + int(i2)))
+        cand_bids.sort(key=lambda x: x[0], reverse=True)
+
+        acc_val = np.zeros((self.slot_dim,), dtype=np.float32)
+        acc_w = 0.0
+        best_sim = 0.0
+        best_label = ""
+        best_bid = cand_bids[0][1] if cand_bids else 0
+        for _, bid in cand_bids[: max(1, int(top_k_buckets))]:
+            b = self.buckets.get(bid)
+            if b is None or not b.keys:
+                continue
+            val, sim, matched_id, label = b.read(k_u)
+            if matched_id is not None and self.tombstones.contains(matched_id):
+                continue
+            if sim >= float(min_sim):
+                w = float(sim * sim)
+                acc_val += w * val
+                acc_w += w
+                if sim > best_sim:
+                    best_sim = float(sim)
+                    best_label = label
+                    best_bid = bid
+        found = acc_w > 0.0
+        out_v = (acc_val / max(acc_w, 1e-8)) if found else np.zeros((self.slot_dim,), dtype=np.float32)
+        return {
+            "found": found,
+            "value": torch.from_numpy(out_v),
+            "bucket_id": best_bid,
+            "sim": best_sim,
+            "label": best_label,
         }
 
     def delete(self, key_vec: Tensor | np.ndarray, *, key_id: int | None = None) -> bool:

@@ -229,21 +229,19 @@ class AutonomousMarmosetAgent:
         self.vocal_attempts: int = 0
         self.vocal_hits: int = 0
 
-    def _tile_holon_key(self, gx: int, gy: int) -> Tensor:
-        """Deterministic SHA-256-seeded unit 32-D key for tile (gx, gy) in SubcorticalHolon."""
+    def _tile_holon_key(self, gx: float, gy: float) -> Tensor:
+        """Continuous toroidal RNS-FHRR wave key for (gx, gy) (ZERO SHA-256!)."""
+        from holofield.wave_bus import toroidal_rns_wave_key
+
         d_k = self.brain.holons["SubcorticalHolon"].d_k
-        digest = hashlib.sha256(f"tile_{int(gx)}_{int(gy)}".encode("utf-8")).digest()
-        vals = [((digest[i % len(digest)] / 127.5) - 1.0) + 0.15 * math.sin(float(i + 1) * digest[0]) for i in range(d_k)]
-        k = torch.tensor(vals, dtype=torch.float64)
-        return k / k.norm().clamp_min(1e-12)
+        return toroidal_rns_wave_key(symbol="tile", coords=(float(gx), float(gy)), d_k=d_k, coord_scale=0.55, dtype=torch.float64)
 
     def _word_holon_key(self, word: str) -> Tensor:
-        """Deterministic unit-normalized 32-D SHA-256 key for concept in LexicalSemanticHolon."""
+        """Deterministic algebraic RNS-FHRR key for concept in LexicalSemanticHolon (ZERO SHA-256!)."""
+        from holofield.wave_bus import toroidal_rns_wave_key
+
         d_k = self.brain.holons["LexicalSemanticHolon"].d_k
-        digest = hashlib.sha256(word.encode("utf-8")).digest()
-        vals = [((digest[i % len(digest)] / 127.5) - 1.0) + 0.15 * math.sin(float(i + 1) * digest[0]) for i in range(d_k)]
-        k = torch.tensor(vals, dtype=torch.float64)
-        return k / k.norm().clamp_min(1e-12)
+        return toroidal_rns_wave_key(symbol=f"word:{word}", d_k=d_k, dtype=torch.float64)
 
     def record_subcortical_hazard(
         self,
@@ -857,6 +855,32 @@ class AutonomousMarmosetAgent:
                 return [vocab[chosen_local]]
             k_pick = min(max_arity, len(vocab))
             draw_idx = torch.multinomial(probs, num_samples=k_pick, replacement=False, generator=self.rng).tolist()
+            if getattr(self.brain, "bilateral_v4", False) and max_arity >= 3:
+                # Lift single-word-per-role lock via SequentialResonatorSpeaker (allows "red locked door"!)
+                from holofield.recursive_language import SequentialResonatorSpeaker
+
+                if not hasattr(self, "_res_speaker"):
+                    self._res_speaker = SequentialResonatorSpeaker()
+                items = []
+                for li in draw_idx:
+                    w = vocab[int(li)]
+                    role = self.custom_word_roles.get(w, WORD_ROLE.get(w, "EPIST"))
+                    if w not in self._res_speaker.codec.word_vecs:
+                        if w in self.custom_word_defs and all(
+                            t in self._res_speaker.codec.word_vecs for t in self.custom_word_defs[w]
+                        ):
+                            self._res_speaker.codec.register_alias(w, tuple(self.custom_word_defs[w]))
+                        elif w in self.codec.word_vecs:
+                            self._res_speaker.codec.vocab.append(w)
+                            self._res_speaker.codec.word_vecs[w] = self.codec.word_vecs[w].clone()
+                            self._res_speaker.codec.word_role_map[w] = role
+                    if w in self._res_speaker.codec.word_vecs:
+                        items.append((role, w, float(0.6 + 0.4 * probs[int(li)].item())))
+                if items:
+                    res = self._res_speaker.speak(items, max_tokens=max_arity, lambda_cost=0.05)
+                    toks = list(res["tokens"])  # type: ignore[arg-type]
+                    if toks:
+                        return toks
             by_role: Dict[str, str] = {}
             for li in draw_idx:
                 w = vocab[int(li)]

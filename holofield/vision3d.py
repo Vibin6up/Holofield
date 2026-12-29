@@ -248,13 +248,22 @@ class BinocularS2VisualCortex3D(nn.Module):
         use_mean_field: bool = True,
         use_mono_kernel: bool = True,
         use_retina: bool = True,
+        bilateral_v4: bool = False,
+        use_chiral_dm: bool = False,
+        dm_gain: float = 0.08,
+        use_centered_born: bool = False,
         seed: int = 101,
     ) -> None:
         super().__init__()
         self.c0 = int(c0)
         self.c1 = int(c1)
         self.img_size = int(img_size)
-        self.k_ticks = int(k_ticks)
+        self.bilateral_v4 = bool(bilateral_v4)
+        self.use_chiral_dm = bool(use_chiral_dm)
+        self.dm_gain = float(dm_gain) if self.use_chiral_dm else 0.0
+        self.use_centered_born = bool(use_centered_born)
+        self.k_ticks = max(2, int(k_ticks)) if self.bilateral_v4 else int(k_ticks)
+        self.multi_peak_collapse = self.bilateral_v4
         self.dt = float(dt)
         self.alpha = float(alpha)
         self.mu = float(mu)
@@ -289,6 +298,7 @@ class BinocularS2VisualCortex3D(nn.Module):
                 use_dilated_wave=self.use_dilated_wave,
                 use_mean_field=self.use_mean_field,
                 use_mono_kernel=self.use_mono_kernel,
+                dm_gain=self.dm_gain,
                 seed=seed + 1,
             )
             self.proj1 = nn.Conv2d(fuse_ch, d1, kernel_size=3, stride=2, padding=1, bias=True)
@@ -303,6 +313,7 @@ class BinocularS2VisualCortex3D(nn.Module):
                 use_dilated_wave=self.use_dilated_wave,
                 use_mean_field=self.use_mean_field,
                 use_mono_kernel=self.use_mono_kernel,
+                dm_gain=self.dm_gain,
                 seed=seed + 17,
             )
             self.proj2_dw = nn.Conv2d(d1, d1, kernel_size=3, padding=1, groups=d1, bias=False)
@@ -318,6 +329,7 @@ class BinocularS2VisualCortex3D(nn.Module):
                 use_dilated_wave=self.use_dilated_wave,
                 use_mean_field=self.use_mean_field,
                 use_mono_kernel=self.use_mono_kernel,
+                dm_gain=self.dm_gain,
                 seed=seed + 37,
             )
 
@@ -328,6 +340,14 @@ class BinocularS2VisualCortex3D(nn.Module):
         self.door_locked_head = nn.Linear(feat_dim, 1, bias=True)
         self.switch_locked_head = nn.Linear(feat_dim, 1, bias=True)
         self.loc_head = nn.Conv2d(d1, len(VISION_CLASSES), kernel_size=1, bias=True)
+        if self.use_centered_born:
+            from holofield.frame_readout import CenteredBornValueReadout
+
+            self.born_value_head: Optional[CenteredBornValueReadout] = CenteredBornValueReadout(
+                d_in=d1, dtype=torch.float16
+            )
+        else:
+            self.born_value_head = None
 
         g_lin = torch.linspace(-1.0, 1.0, grid_side, dtype=torch.float32)
         gy, gx = torch.meshgrid(g_lin, g_lin, indexing="ij")
@@ -458,9 +478,16 @@ class BinocularS2VisualCortex3D(nn.Module):
         lb = self.loc_head.bias.detach() if quantize else self.loc_head.bias
         loc_logits = F.conv2d(qs2(s2_nchw), lw, lb).view(B, len(VISION_CLASSES), n_cells)
         loc_probs = torch.softmax(loc_logits, dim=-1)
-        bx = (loc_probs * self.grid_x).sum(dim=-1)
-        by = (loc_probs * self.grid_y).sum(dim=-1)
-        bearing_xy = torch.stack([bx, by], dim=-1)
+        peak_info = None
+        if self.multi_peak_collapse and not self.training:
+            from holofield.vision import collapse_spatial_peaks
+
+            peak_info = collapse_spatial_peaks(loc_probs, self.grid_x, self.grid_y, top_m=3)
+            bearing_xy = peak_info["collapsed_xy"]
+        else:
+            bx = (loc_probs * self.grid_x).sum(dim=-1)
+            by = (loc_probs * self.grid_y).sum(dim=-1)
+            bearing_xy = torch.stack([bx, by], dim=-1)
 
         rw = qf(self.readout.weight.detach()) if quantize else self.readout.weight
         rb = self.readout.bias.detach() if quantize else self.readout.bias
@@ -489,6 +516,16 @@ class BinocularS2VisualCortex3D(nn.Module):
             "eq_loss": (eq0 + eq1 + eq2) / 3.0,
             "fp_loss": (fp0 + fp1 + fp2) / 3.0,
         }
+        if peak_info is not None:
+            out["top_peaks"] = peak_info["top_peaks"]
+            out["bimodal_entropy"] = peak_info["bimodal_entropy"]
+            out["spatial_p_abstain"] = peak_info["spatial_p_abstain"]
+        if self.born_value_head is not None:
+            x_flat = s2_nchw.flatten(2).transpose(1, 2)  # (B, N_cells, D1)
+            phi_map = loc_probs.amax(dim=1)  # (B, N_cells) Born-like spatial peak density
+            b_dual, b_val = self.born_value_head.forward_features(x_flat, phi_map)
+            out["born_dual_feat"] = b_dual
+            out["born_value"] = b_val
         if return_intermediates:
             out["s0_l"] = s0_l
             out["s0_r"] = s0_r
@@ -498,6 +535,199 @@ class BinocularS2VisualCortex3D(nn.Module):
             out["feat"] = feat
         return out
 
+    def online_ipc_jfb_step(
+        self,
+        eye_l: Tensor,
+        eye_r: Tensor,
+        lr: float = 1e-3,
+    ) -> float:
+        """1-step online self-consistency JFB readout update on post-collapse high-surprise frames."""
+        with torch.enable_grad():
+            res = self.forward(eye_l, eye_r, return_intermediates=True)
+            feat = res["feat"].detach().requires_grad_(False)  # type: ignore[union-attr]
+            logits = F.linear(feat, self.readout.weight, self.readout.bias)
+            probs = torch.sigmoid(logits.detach())
+            # Sharpen confident foreground hypotheses weakly without erasing uncertainty
+            target = (probs >= 0.5).to(dtype=logits.dtype) * 0.85 + probs * 0.15
+            loss = F.binary_cross_entropy_with_logits(logits, target)
+            gw, gb = torch.autograd.grad(loss, (self.readout.weight, self.readout.bias))
+            with torch.no_grad():
+                self.readout.weight.add_(-float(lr) * gw)
+                self.readout.bias.add_(-float(lr) * gb)
+            return float(loss.detach().item())
+
+
+class SchrodingerBridgeSweeper:
+    """8 Hz alternating theta Schrodinger-Bridge sweeper with passive Cayley-Schur wake rim.
+
+    Pure parameter-free geometric operator driven STRICTLY by binocular pixels/disparity
+    (ZERO oracle (x, y, z) environment reads — StrictPixelProxy compliant).
+    Outputs calibrated causal-diamond volume V_diamond, intrinsic cognitive proper time
+    delta_tau_cog = sqrt(2 * V_diamond), and Gibbons-Solodukhin obstacle curvature deficit
+    kappa_diamond = 1 - V_diamond / (V_flat + eps).
+    """
+
+    def __init__(
+        self,
+        grid_size: int = 64,
+        rim_width: int = 12,
+        rim_strength: float = 1.2,
+        eps_colliculus: float = 0.08,
+        dt: float = 0.4,
+    ) -> None:
+        self.grid_size = int(grid_size)
+        self.rim_width = int(rim_width)
+        self.rim_strength = float(rim_strength)
+        self.eps_colliculus = float(eps_colliculus)
+        self.dt = float(dt)
+        self._theta_step: int = 0
+        self._prev_lum: Optional[Tensor] = None
+
+    def _build_rim_damping(self, absorb_rim: bool, device: torch.device, dtype: torch.dtype) -> Tensor:
+        xs = torch.arange(self.grid_size, device=device, dtype=dtype)
+        dist_edge = torch.minimum(xs, (self.grid_size - 1) - xs)
+        rim_norm = torch.clamp((float(self.rim_width) - dist_edge) / max(1.0, float(self.rim_width)), 0.0, 1.0)
+        return (rim_norm * rim_norm) * (self.rim_strength if absorb_rim else 0.0)
+
+    def measure_rim_reflection_ratio(self, steps: int = 140) -> float:
+        """Verify passive Cayley-Schur wake rim suppresses boundary reflections > 20x."""
+        g = self.grid_size
+        xs = torch.arange(g, dtype=torch.float64)
+
+        def _refl(absorb: bool) -> float:
+            u = torch.exp(-0.5 * ((xs - 0.375 * g) / 3.0) ** 2)
+            v = ((xs - 0.375 * g) / 9.0) * u * 0.85
+            init_e = float((0.5 * (v * v).sum() + 0.5 * ((u[1:] - u[:-1]) ** 2).sum()).item())
+            rim_k = self._build_rim_damping(absorb, xs.device, torch.float64)
+            dt = self.dt
+            for _ in range(steps):
+                lap = torch.zeros_like(u)
+                lap[1:-1] = u[2:] + u[:-2] - 2.0 * u[1:-1]
+                v = ((1.0 - 0.5 * dt * rim_k) * v + dt * lap) / (1.0 + 0.5 * dt * rim_k)
+                u = u + dt * v
+                u[0] = 0.0
+                u[-1] = 0.0
+            i0, i1 = max(1, g // 5), min(g - 1, (4 * g) // 5)
+            refl_e = float((0.5 * (v[i0:i1] ** 2).sum() + 0.5 * ((u[i0 + 1 : i1] - u[i0 : i1 - 1]) ** 2).sum()).item())
+            return refl_e / max(init_e, 1e-12)
+
+        return _refl(False) / max(_refl(True), 1e-12)
+
+    def _propagate_sweep(
+        self,
+        source_profile: Tensor,
+        barrier_pot: Tensor,
+        absorb_rim: bool = True,
+        n_iters: int = 18,
+    ) -> Tensor:
+        """Passive Cayley-Schur damped 1D wave propagation over azimuthal FOV ray lattice."""
+        g = self.grid_size
+        rim_k = self._build_rim_damping(absorb_rim, source_profile.device, source_profile.dtype)
+        u = source_profile.clone()
+        v = torch.zeros_like(u)
+        dt = self.dt
+        # Barrier absorbs/attenuates forward-backward reachability along occluded rays
+        damp_tot = rim_k + 2.8 * barrier_pot
+        for _ in range(n_iters):
+            lap = torch.zeros_like(u)
+            lap[1:-1] = u[2:] + u[:-2] - 2.0 * u[1:-1]
+            v = ((1.0 - 0.5 * dt * damp_tot) * v + dt * (lap - 1.5 * barrier_pot * u)) / (1.0 + 0.5 * dt * damp_tot)
+            u = u + dt * v
+            u[0] = 0.0
+            u[-1] = 0.0
+        return (u * u).clamp(min=0.0)
+
+    def step(
+        self,
+        eye_l: Tensor,
+        eye_r: Tensor,
+        *,
+        disparity: Tensor | float = 0.0,
+        hl_certainty: float = 0.5,
+        flux_eps: float = 1e-4,
+        absorb_rim: bool = True,
+    ) -> Dict[str, float]:
+        """Run one 8 Hz alternating theta sweep strictly from binocular pixel/disparity arrays."""
+        self._theta_step += 1
+        # Alternating L/R sweep sign (8 Hz theta half-cycles)
+        sweep_sign = 1.0 if (self._theta_step % 2 == 1) else -1.0
+        cert = max(0.0, min(1.0, float(hl_certainty)))
+        cone_width = 0.42 / (1.0 + 2.0 * cert)
+
+        el = eye_l.detach().float().cpu()
+        er = eye_r.detach().float().cpu()
+        if el.dim() == 4:
+            el = el[0]
+            er = er[0]
+        # Build azimuthal luminance & pixel-edge barrier profile (strictly from retina pixels!)
+        lum_l = 0.299 * el[..., 0] + 0.587 * el[..., 1] + 0.114 * el[..., 2]
+        lum_r = 0.299 * er[..., 0] + 0.587 * er[..., 1] + 0.114 * er[..., 2]
+        lum_avg = 0.5 * (lum_l + lum_r)  # (H, W)
+        # Resample horizontal azimuthal profile to grid_size
+        az_lum = F.interpolate(
+            lum_avg.mean(dim=0).view(1, 1, -1), size=self.grid_size, mode="linear", align_corners=False
+        ).view(self.grid_size)
+        az_disp_raw = F.interpolate(
+            (lum_l - lum_r).abs().mean(dim=0).view(1, 1, -1), size=self.grid_size, mode="linear", align_corners=False
+        ).view(self.grid_size)
+        if isinstance(disparity, Tensor):
+            disp_scalar = float(disparity.detach().float().mean().item())
+        else:
+            disp_scalar = float(disparity)
+
+        # Temporal pixel flux drives forward wave energy (0.0 on identical static blank-wall idle frames!)
+        if self._prev_lum is None:
+            flux = float((az_lum - az_lum.mean()).abs().mean().item()) + abs(disp_scalar) * 0.2
+        else:
+            flux = float((lum_avg - self._prev_lum).abs().mean().item())
+        self._prev_lum = lum_avg.clone()
+
+        if flux <= flux_eps:
+            return {
+                "v_diamond": 0.0,
+                "v_flat": 0.0,
+                "delta_tau_cog": 0.0,
+                "kappa_diamond": 0.0,
+                "collicular_bias": 0.0,
+                "sweep_sign": sweep_sign,
+            }
+
+        xs = torch.linspace(-1.0, 1.0, self.grid_size, dtype=torch.float32)
+        center = sweep_sign * 0.30 * (1.0 - 0.5 * cert)
+        src_fwd = torch.exp(-0.5 * ((xs - center) / cone_width) ** 2) * min(1.5, 0.4 + 4.0 * flux)
+        # Goal-twisted backward wave originates from open low-disparity visual horizon
+        src_bwd = torch.exp(-0.5 * ((xs + 0.1 * center) / (cone_width * 1.25)) ** 2)
+
+        # Interior obstacle barrier inferred purely from binocular edge difference + disparity
+        grad_x = torch.zeros_like(az_lum)
+        grad_x[1:-1] = (az_lum[2:] - az_lum[:-2]).abs() * 0.5
+        barrier_pot = (3.5 * az_disp_raw + 2.0 * grad_x + max(0.0, disp_scalar - 0.15) * 2.0).clamp(0.0, 6.0)
+        zero_barrier = torch.zeros_like(barrier_pot)
+
+        phi_fwd = self._propagate_sweep(src_fwd, barrier_pot, absorb_rim=absorb_rim)
+        phi_bwd = self._propagate_sweep(src_bwd, barrier_pot, absorb_rim=absorb_rim)
+        phi_fwd_flat = self._propagate_sweep(src_fwd, zero_barrier, absorb_rim=absorb_rim)
+        phi_bwd_flat = self._propagate_sweep(src_bwd, zero_barrier, absorb_rim=absorb_rim)
+
+        v_diamond = float((phi_fwd * phi_bwd).mean().item())
+        v_flat = float((phi_fwd_flat * phi_bwd_flat).mean().item())
+        delta_tau_cog = math.sqrt(max(0.0, 2.0 * v_diamond))
+        kappa_diamond = max(0.0, min(1.0, 1.0 - v_diamond / (v_flat + 1e-8)))
+
+        # Asymmetric open-path energy leaks weak sub-threshold gaze/turn bias into SC
+        mid = self.grid_size // 2
+        asym = float((phi_fwd[mid:] * phi_bwd[mid:]).mean().item() - (phi_fwd[:mid] * phi_bwd[:mid]).mean().item())
+        collicular_bias = float(self.eps_colliculus * math.tanh(4.0 * asym + 0.25 * sweep_sign))
+
+        return {
+            "v_diamond": v_diamond,
+            "v_flat": v_flat,
+            "delta_tau_cog": delta_tau_cog,
+            "kappa_diamond": kappa_diamond,
+            "collicular_bias": collicular_bias,
+            "sweep_sign": sweep_sign,
+        }
+
 
 __all__ = [
     "make_sinh_foveation_grid",
@@ -506,4 +736,5 @@ __all__ = [
     "axis_angle_quat",
     "ActiveOculomotorController",
     "BinocularS2VisualCortex3D",
+    "SchrodingerBridgeSweeper",
 ]

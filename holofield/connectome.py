@@ -35,17 +35,35 @@ import torch
 from torch import Tensor
 
 from holofield.evidence_ledger import EvidenceLedger
-from holofield.hemispheres import DualHemisphereController
+from holofield.frame_readout import canonicalize_h3_two_sided
+from holofield.hemispheres import BilateralCallosalBridge, CoupledExactXAXBPool, DualHemisphereController
 from holofield.holon import Holon
-from holofield.holosphere import Holosphere, HolosphereConfig, ManifoldKind
-from holofield.neuromodulation import HomeostaticDrives, NeuromodulatorQuadrant, OpALStarGate
+from holofield.holosphere import Holosphere, HolosphereConfig, ManifoldKind, Resonator2QCFA
+from holofield.neuromodulation import (
+    G3FWaveTraceBuffer,
+    HomeostaticDrives,
+    NeocorticalBTSPTrace,
+    NeuromodulatorQuadrant,
+    OpALStarGate,
+)
 from holofield.sleep_controller import HomeostaticSleepController
-from holofield.spinor_math import poincare_to_su2_cayley, quat_conj, quat_mul
+from holofield.spinor_math import (
+    jia_clamp_cayley_vec,
+    poincare_to_su2_cayley,
+    quat_conj,
+    quat_mul,
+    su2_to_poincare_cayley,
+    tangent_project_sd,
+)
 from holofield.vision import VISION_CLASSES, BinocularS2VisualCortex, encode_rgb_b64
 from holofield.wave_bus import (
     EventBoundaryStamp,
     ExecutiveEventBoundaryDetector,
     HolographicWaveBus,
+    abrikosov_vortex_core,
+    l5_bac_bilinear_couple,
+    meissner_screen_factor,
+    mobius_strip_harmonics,
     sln_weight,
 )
 
@@ -163,8 +181,20 @@ class ToroidalGridAttractor:
         return [-c for c in self.coords]
 
 
+BILATERAL_TWIN_NAMES: Tuple[str, ...] = (
+    "cerebellar_predictor",
+    "ventral_what",
+    "dorsal_where",
+    "auditory_text_comprehension",
+    "vocal_text_production",
+    "parietal_numeric_compute",
+    "granular_pfc_planner",
+    "social_other_tracker",
+)
+
+
 class MarmosetBrain:
-    """Cumulative layered mammalian/marmoset brain chassis (Layer 0, 1, or 2)."""
+    """Cumulative layered mammalian/marmoset brain chassis (Layer 0, 1, 2, or 3)."""
 
     def __init__(
         self,
@@ -176,6 +206,8 @@ class MarmosetBrain:
         integrator: Literal["cayley", "baoab"] = "baoab",
         use_glial: bool = True,
         wk_kappa: float = 0.12,
+        bilateral_v4: bool = True,
+        use_exact_xaxb_warmstart: bool = False,
         dtype: torch.dtype = torch.float32,
     ) -> None:
         self.name = name
@@ -185,17 +217,23 @@ class MarmosetBrain:
         self.integrator = integrator
         self.use_glial = use_glial
         self.wk_kappa = float(wk_kappa)
+        self.bilateral_v4 = bool(bilateral_v4)
+        self.use_exact_xaxb_warmstart = bool(use_exact_xaxb_warmstart)
         self.dtype = dtype
 
         self.specs: List[GanglionSpec] = [g for g in MARMOSET_GANGLIA if g.layer <= layer]
         self.ganglia: Dict[str, Holosphere] = {}
+        self.ganglia_r: Dict[str, Holosphere] = {}
+        self.ganglia_l: Dict[str, Holosphere] = {}
         self.spec_map: Dict[str, GanglionSpec] = {}
         self.ganglion_index: Dict[str, int] = {}
 
         for idx, spec in enumerate(self.specs):
             gamma_g, j_g = murray_chaudhuri_params(spec.hierarchy_h)
+            is_bilat = self.bilateral_v4 and (spec.name in BILATERAL_TWIN_NAMES)
+            is_v4_su2 = self.bilateral_v4 and (spec.manifold == "su2")
             g_integrator: Literal["cayley", "baoab"] = (
-                integrator if spec.manifold in ("su2", "s2") else "cayley"
+                "cayley" if is_v4_su2 else (integrator if spec.manifold in ("su2", "s2") else "cayley")
             )
             cfg = HolosphereConfig(
                 name=spec.name,
@@ -214,11 +252,49 @@ class MarmosetBrain:
                 integrator=g_integrator,
                 use_glial_projection=use_glial,
                 wk_kappa=float(wk_kappa),
+                subunit_diwd=is_v4_su2,
+                use_demodulated_fiber=is_v4_su2,
+                d_fork=(5.0 / 64.0) if (is_bilat and spec.manifold == "su2") else 0.0,
+                prime_arch_gain=0.06 if (is_bilat and spec.manifold == "su2") else 0.0,
+                g_winfree=0.04 if (is_bilat and spec.manifold == "su2") else 0.0,
+                g_bac=0.18 if (is_bilat and spec.manifold == "su2") else 0.0,
                 dtype=dtype,
             )
-            self.ganglia[spec.name] = Holosphere(config=cfg, seed=seed * 31 + idx)
+            g_main = Holosphere(config=cfg, seed=seed * 31 + idx)
+            self.ganglia[spec.name] = g_main
             self.spec_map[spec.name] = spec
             self.ganglion_index[spec.name] = idx
+
+            if is_bilat:
+                # Left hemisphere H_L aliases self.ganglia[name] (preserves len(self.ganglia) == 4/7/12/14)
+                self.ganglia_l[spec.name] = g_main
+                # Right hemisphere H_R twin: unforked possibility gauge (d_R=0.0, 2-8 Hz theta)
+                cfg_r = HolosphereConfig(
+                    name=f"{spec.name}_r",
+                    manifold=spec.manifold,
+                    n_content=spec.n_content,
+                    n_status=spec.n_status,
+                    n_dormant=spec.n_dormant,
+                    sphere_dim=spec.sphere_dim,
+                    fan_in=6,
+                    omega=0.35 * 0.25,
+                    gamma=gamma_g * 0.45,
+                    lambda_anc=0.65,
+                    j_scale=j_g,
+                    hierarchy_h=spec.hierarchy_h,
+                    role_tier=spec.role_tier,
+                    integrator=g_integrator,
+                    use_glial_projection=use_glial,
+                    wk_kappa=float(wk_kappa),
+                    subunit_diwd=is_v4_su2,
+                    use_demodulated_fiber=is_v4_su2,
+                    d_fork=0.0,
+                    prime_arch_gain=0.06 if spec.manifold == "su2" else 0.0,
+                    g_winfree=0.04 if spec.manifold == "su2" else 0.0,
+                    g_bac=0.22 if spec.manifold == "su2" else 0.0,
+                    dtype=dtype,
+                )
+                self.ganglia_r[spec.name] = Holosphere(config=cfg_r, seed=seed * 97 + idx + 19)
 
         self.wave_bus = HolographicWaveBus(n_blocks=512, n_ganglia=len(self.specs), k_active=4, dtype=dtype)
         self._wave_roles: Dict[str, Tensor] = self.wave_bus.make_role_codebook(
@@ -233,13 +309,13 @@ class MarmosetBrain:
 
         # Cumulative Holon hubs (one per ring layer)
         self.holons: Dict[str, Holon] = {}
-        sub_h = Holon(name="SubcorticalHolon", d_k=d_holon, d_out=d_holon)
+        sub_h = Holon(name="SubcorticalHolon", d_k=d_holon, d_out=d_holon, use_flint_context=self.bilateral_v4)
         sub_h.attach_tap("sensory_colliculus", d_holon)
         sub_h.attach_tap("basal_action_gate", d_holon)
         self.holons["SubcorticalHolon"] = sub_h
 
         if layer >= 1:
-            hip_h = Holon(name="HippocampalHolon", d_k=d_holon, d_out=d_holon)
+            hip_h = Holon(name="HippocampalHolon", d_k=d_holon, d_out=d_holon, use_flint_context=self.bilateral_v4)
             hip_h.attach_tap("ventral_what", d_holon)
             hip_h.attach_tap("dorsal_where", d_holon)
             if layer >= 3:
@@ -247,7 +323,9 @@ class MarmosetBrain:
             self.holons["HippocampalHolon"] = hip_h
 
         self.vision: BinocularS2VisualCortex | None = (
-            BinocularS2VisualCortex(seed=seed * 37) if layer >= 3 else None
+            BinocularS2VisualCortex(seed=seed * 37, multi_peak_collapse=self.bilateral_v4)
+            if layer >= 3
+            else None
         )
         self.last_visual_disparity: float = 0.0
         self.last_visual_glial_l: float = 0.0
@@ -262,7 +340,7 @@ class MarmosetBrain:
         self._vis_att: int = 0
 
         if layer >= 2:
-            lex_h = Holon(name="LexicalSemanticHolon", d_k=d_holon, d_out=d_holon)
+            lex_h = Holon(name="LexicalSemanticHolon", d_k=d_holon, d_out=d_holon, use_flint_context=self.bilateral_v4)
             lex_h.attach_tap("auditory_text_comprehension", d_holon)
             lex_h.attach_tap("vocal_text_production", d_holon)
             lex_h.attach_tap("social_other_tracker", d_holon)
@@ -298,7 +376,23 @@ class MarmosetBrain:
         self.last_sheaf_energy: float = 0.0
         self.last_sheaf_outlier: str = "NONE"
         self.last_sheaf_temp_scale: float = 1.0
-        self.hemispheres = DualHemisphereController()
+        self.hemispheres: DualHemisphereController | BilateralCallosalBridge = (
+            BilateralCallosalBridge(n_slots=34, degree=3, seed=seed + 2026, dtype=dtype)
+            if self.bilateral_v4
+            else DualHemisphereController()
+        )
+        self.callosal_bridge: BilateralCallosalBridge | None = (
+            self.hemispheres if isinstance(self.hemispheres, BilateralCallosalBridge) else None
+        )
+        self.xaxb_pool: CoupledExactXAXBPool | None = (
+            CoupledExactXAXBPool() if self.use_exact_xaxb_warmstart else None
+        )
+        self.resonator_2qcfa = Resonator2QCFA(dtype=dtype) if self.bilateral_v4 else None
+        self.g3f_trace = G3FWaveTraceBuffer() if self.bilateral_v4 else None
+        self.btsp_trace = NeocorticalBTSPTrace(n_pre=d_holon) if self.bilateral_v4 else None
+        self.last_md_context: Tensor = torch.zeros((16,), dtype=dtype)
+        self.last_p_abstain: float = 0.0
+        self.last_sc_popout: bool = False
 
         # Layer-0 verification convenience
         self.position: List[float] = [0.0] * spatial_dim
@@ -313,6 +407,18 @@ class MarmosetBrain:
         )
         for g in self.ganglia.values():
             total += g.core_bytes
+        for g_r in self.ganglia_r.values():
+            total += g_r.core_bytes
+        if self.callosal_bridge is not None:
+            total += self.callosal_bridge.nbytes
+        if self.xaxb_pool is not None:
+            total += self.xaxb_pool.nbytes
+        if self.resonator_2qcfa is not None:
+            total += self.resonator_2qcfa.state_bytes
+        if self.g3f_trace is not None:
+            total += self.g3f_trace.nbytes
+        if self.btsp_trace is not None:
+            total += self.btsp_trace.nbytes
         for h in self.holons.values():
             for ch in h.channels:
                 total += ch.weight.numel() * 2  # packed FP16 active footprint estimate
@@ -488,8 +594,15 @@ class MarmosetBrain:
         winners, gains = self.wave_bus.trn_gate(sal)
         self.last_trn_winners = winners
 
-        # Real bidirectional corpus-callosum anchor coupling (Logic H^3 <-> Creative SU(2))
-        if "granular_pfc_planner" in self.ganglia and "social_other_tracker" in self.ganglia:
+        # Real bidirectional corpus-callosum anchor coupling
+        use_xaxb = self.use_exact_xaxb_warmstart and (self.xaxb_pool is not None) and bool(self.ganglia_r)
+        sc_alert_now = float(max(0.0, min(1.0, sal.get("sensory_colliculus", 0.0) - 0.5)))
+        if (not use_xaxb) and self.callosal_bridge is not None and self.ganglia_r:
+            for twin_name, g_r in self.ganglia_r.items():
+                g_l = self.ganglia_l.get(twin_name)
+                if g_l is not None:
+                    self.callosal_bridge.couple_pair(g_l, g_r, dt=g_l.cfg.dt, sc_alert=sc_alert_now)
+        elif (not use_xaxb) and "granular_pfc_planner" in self.ganglia and "social_other_tracker" in self.ganglia:
             self.hemispheres.couple_hemispheres(
                 self.ganglia["granular_pfc_planner"],
                 self.ganglia["social_other_tracker"],
@@ -502,6 +615,7 @@ class MarmosetBrain:
         ach_now = self.neuromod.ach
         if ne_now > 0.55:
             self.wave_bus.flush_slow_on_ne(ne_now)
+        prev_was_b = bool(self.last_boundary_stamp and self.last_boundary_stamp.is_boundary)
         tens_acc = 0.0
         with torch.no_grad():
             for idx, spec in enumerate(self.specs):
@@ -510,23 +624,66 @@ class MarmosetBrain:
                 if spec.name == "granular_pfc_planner" and ne_now > 0.55:
                     gamma_mult *= (1.0 + 1.25 * ne_now)
                 s_val = float(sal.get(spec.name, 0.15))
-                if g.cp_state != "PNN_LOCKED":
-                    if wm_hold is not None and spec.role_tier == "rich_club_core":
-                        gamma_val: float = float(g.dynamic_gamma(wm_hold, a1r_gamma_mult=gamma_mult).item())
-                    else:
-                        gamma_val = g.cfg.gamma * gamma_mult
-                    v_in = g.velocity if (g.cfg.integrator == "baoab" and g.cfg.manifold in ("su2", "s2")) else None
-                    next_s, _ = g.step(
-                        state=g.state,
-                        anchor=g.last_anchor,
-                        gamma_override=gamma_val,
-                        j_scale=j_mult,
-                        velocity=v_in,
+                if use_xaxb and spec.name in self.ganglia_r and self.xaxb_pool is not None:
+                    gr_twin = self.ganglia_r[spec.name]
+                    g_l_val = (
+                        float(g.dynamic_gamma(wm_hold, a1r_gamma_mult=gamma_mult).item())
+                        if (wm_hold is not None and spec.role_tier == "rich_club_core")
+                        else (g.cfg.gamma * gamma_mult)
                     )
-                    g.state.copy_(next_s.detach())
-                    if v_in is not None and g._last_step_velocity is not None:
-                        g._last_step_velocity = g._last_step_velocity.detach()
-                        g.velocity.copy_(g._last_step_velocity)
+                    self.xaxb_pool.step_coupled_ganglia(
+                        spec.name,
+                        g,
+                        gr_twin,
+                        bridge=self.callosal_bridge,
+                        gamma_l=g_l_val,
+                        gamma_r=gr_twin.cfg.gamma * gamma_mult,
+                        j_mult=j_mult,
+                        sc_alert=sc_alert_now,
+                        sc_popout=(self.last_sc_popout and spec.name == "sensory_colliculus"),
+                        is_reset=(ne_now > 0.55 or prev_was_b),
+                    )
+                    if gr_twin.cfg.subunit_diwd and gr_twin.cfg.manifold == "su2":
+                        gr_twin.last_collapse = gr_twin.hazard_halter.evaluate(
+                            gr_twin.state, active_mask=gr_twin.active_mask, serotonin_5ht=self.neuromod.serotonin
+                        )
+                else:
+                    if g.cp_state != "PNN_LOCKED":
+                        if wm_hold is not None and spec.role_tier == "rich_club_core":
+                            gamma_val: float = float(g.dynamic_gamma(wm_hold, a1r_gamma_mult=gamma_mult).item())
+                        else:
+                            gamma_val = g.cfg.gamma * gamma_mult
+                        v_in = g.velocity if (g.cfg.integrator == "baoab" and g.cfg.manifold in ("su2", "s2")) else None
+                        next_s, _ = g.step(
+                            state=g.state,
+                            anchor=g.last_anchor,
+                            gamma_override=gamma_val,
+                            j_scale=j_mult,
+                            velocity=v_in,
+                            sc_popout=(self.last_sc_popout and spec.name == "sensory_colliculus"),
+                        )
+                        g.state.copy_(next_s.detach())
+                        if v_in is not None and g._last_step_velocity is not None:
+                            g._last_step_velocity = g._last_step_velocity.detach()
+                            g.velocity.copy_(g._last_step_velocity)
+                    if self.bilateral_v4 and spec.name in self.ganglia_r:
+                        gr_twin = self.ganglia_r[spec.name]
+                        if gr_twin.cp_state != "PNN_LOCKED":
+                            gr_next, _ = gr_twin.step(
+                                state=gr_twin.state,
+                                anchor=gr_twin.last_anchor,
+                                gamma_override=gr_twin.cfg.gamma * gamma_mult,
+                                j_scale=j_mult,
+                            )
+                            gr_twin.state.copy_(gr_next.detach())
+                            if gr_twin.cfg.subunit_diwd and gr_twin.cfg.manifold == "su2":
+                                gr_twin.last_collapse = gr_twin.hazard_halter.evaluate(
+                                    gr_twin.state, active_mask=gr_twin.active_mask, serotonin_5ht=self.neuromod.serotonin
+                                )
+                if self.bilateral_v4 and g.cfg.subunit_diwd and g.cfg.manifold == "su2":
+                    g.last_collapse = g.hazard_halter.evaluate(
+                        g.state, active_mask=g.active_mask, serotonin_5ht=self.neuromod.serotonin
+                    )
                 tens_acc += g.last_glial_tension
                 # Combine TRN winner gain + salience for visual firing intensity in [0.05, 1.0]
                 boost = 0.45 if spec.name in winners else 0.0
@@ -546,6 +703,14 @@ class MarmosetBrain:
                 manifold=exec_g.cfg.manifold,
                 curvature_c=exec_g.cfg.curvature_c,
             )
+            if self.bilateral_v4:
+                is_b = bool(self.last_boundary_stamp and self.last_boundary_stamp.is_boundary)
+                cue_v = exec_g.state.detach().reshape(-1)
+                for h_obj in self.holons.values():
+                    h_obj.on_event_boundary(is_b, cue_vec=cue_v if is_b else None)
+                if self.g3f_trace is not None:
+                    drv = self.wave_bus.field_fast.detach()[:10, 0].to(dtype=torch.float32, device="cpu")
+                    self.g3f_trace.step(0, drv)
 
             # Advance real SU(2)^(M/2) GHRR HolographicWaveBus cycle (ENCODE winners / RETRIEVE Holon)
             encode_packets: Dict[str, Tensor] = {}
@@ -553,21 +718,41 @@ class MarmosetBrain:
                 g_w = self.ganglia.get(w_name)
                 if g_w is None:
                     continue
-                st_mean = g_w.state.detach().to(dtype=self.dtype).mean(dim=0)
-                if g_w.cfg.manifold == "h3":
-                    q_val = poincare_to_su2_cayley(st_mean, c=g_w.cfg.curvature_c)
-                elif g_w.cfg.manifold == "s2":
-                    q_val = torch.cat([st_mean.new_zeros(1), st_mean], dim=-1)
-                elif st_mean.shape[-1] == 8:
-                    # Parietal S^7 (8D) -> fold pair of unit quaternions into SU(2) (4D)
-                    q_val = quat_mul(st_mean[:4], st_mean[4:8])
+                role = self._wave_roles[w_name].to(device=g_w.state.device, dtype=self.dtype)
+                fire_w = float(max(0.05, min(1.0, self.last_firing.get(w_name, 0.25))))
+                if self.bilateral_v4 and g_w.cfg.manifold == "su2":
+                    # FramePacket spectral routing across ALL 512 SU(2) blocks (zero single-vector collapse!)
+                    fp = g_w.frame_readout(g_w.state.detach().to(dtype=self.dtype))
+                    canon = fp.canonical_states  # (N_c, 4) preserving sub-unit Phi_i & chirality
+                    n_c = canon.shape[0]
+                    spec_idx = (torch.arange(self.wave_bus.n_blocks, device=canon.device) * 7) % n_c
+                    q_spec = canon[spec_idx]
+                    pkt = quat_mul(role, q_spec)
+                    encode_packets[w_name] = pkt * fire_w
+                elif self.bilateral_v4 and g_w.cfg.manifold == "h3":
+                    st_h = g_w.state.detach().to(dtype=self.dtype)
+                    q_frame = poincare_to_su2_cayley(st_h.mean(dim=0), c=g_w.cfg.curvature_c)
+                    canon_h = canonicalize_h3_two_sided(st_h, q_frame=q_frame, c=g_w.cfg.curvature_c)
+                    n_c = canon_h.shape[0]
+                    spec_idx = (torch.arange(self.wave_bus.n_blocks, device=canon_h.device) * 7) % n_c
+                    q_spec = canon_h[spec_idx]
+                    pkt = quat_mul(role, q_spec)
+                    encode_packets[w_name] = pkt * fire_w
                 else:
-                    q_val = st_mean[:4] if st_mean.shape[-1] >= 4 else torch.nn.functional.pad(st_mean, (0, 4 - st_mean.shape[-1]))
-                q_unit = q_val / q_val.norm().clamp_min(1e-8)
-                role = self._wave_roles[w_name].to(device=q_unit.device, dtype=self.dtype)
-                # Bind mean ganglion state with its unitary role basis across all M/2=512 blocks
-                pkt = quat_mul(role, q_unit.unsqueeze(0).expand_as(role))
-                encode_packets[w_name] = pkt * float(max(0.05, min(1.0, self.last_firing.get(w_name, 0.25))))
+                    st_mean = g_w.state.detach().to(dtype=self.dtype).mean(dim=0)
+                    if g_w.cfg.manifold == "h3":
+                        q_val = poincare_to_su2_cayley(st_mean, c=g_w.cfg.curvature_c)
+                    elif g_w.cfg.manifold == "s2":
+                        q_val = torch.cat([st_mean.new_zeros(1), st_mean], dim=-1)
+                    elif st_mean.shape[-1] == 8:
+                        # Parietal S^7 (8D) -> fold pair of unit quaternions into SU(2) (4D)
+                        q_val = quat_mul(st_mean[:4], st_mean[4:8])
+                    else:
+                        q_val = st_mean[:4] if st_mean.shape[-1] >= 4 else torch.nn.functional.pad(st_mean, (0, 4 - st_mean.shape[-1]))
+                    q_unit = q_val / q_val.norm().clamp_min(1e-8)
+                    # Bind mean ganglion state with its unitary role basis across all M/2=512 blocks
+                    pkt = quat_mul(role, q_unit.unsqueeze(0).expand_as(role))
+                    encode_packets[w_name] = pkt * fire_w
 
             holon_pkt: Tensor | None = None
             primary_h = self.holons.get("LexicalSemanticHolon") or self.holons.get("HippocampalHolon") or self.holons.get("SubcorticalHolon")
@@ -592,28 +777,121 @@ class MarmosetBrain:
             self.last_phase = wb_stats.phase
             self.last_order_r = wb_stats.order_parameter_r
             self.last_wave_energy = wb_stats.bus_energy
-            # Real WaveBus RETRIEVE read-back: unbind field_fast into active SU(2)/S^2 ganglion anchors
+            # Real WaveBus RETRIEVE read-back: unbind field_fast into active ganglion anchors
             if self.last_phase == "RETRIEVE" and self.last_wave_energy > 1e-6:
                 ff = self.wave_bus.field_fast.detach().to(dtype=self.dtype)
-                for g_name, g_r in self.ganglia.items():
-                    if (
-                        g_r.cp_state == "PNN_LOCKED"
-                        or g_name in ("visual_v1_left", "visual_v1_right")
-                        or g_r.cfg.manifold not in ("su2", "s2")
-                    ):
-                        continue
-                    role_r = self._wave_roles.get(g_name)
-                    if role_r is None:
-                        continue
-                    unbound_q = quat_mul(quat_conj(role_r.to(device=ff.device, dtype=self.dtype)), ff).mean(dim=0)
-                    vec_r = unbound_q[1:] if g_r.cfg.manifold == "s2" else unbound_q
-                    v_norm = float(vec_r.norm().item())
-                    if v_norm > 1e-6:
-                        u_vec = (vec_r / v_norm).to(device=g_r.last_anchor.device, dtype=g_r.last_anchor.dtype)
-                        anc = g_r.last_anchor
-                        blended = 0.92 * anc + 0.08 * u_vec.unsqueeze(0)
-                        blended = blended / blended.norm(dim=-1, keepdim=True).clamp_min(1e-8)
-                        g_r.last_anchor.copy_(blended.detach())
+                if self.bilateral_v4:
+                    # MD 16-D context bottleneck from TRN + interoceptive drives (0 MLPs/LayerNorm)
+                    trn_g = self.ganglia.get("trn_thalamic_gate")
+                    if trn_g is not None:
+                        flat_trn = trn_g.state.detach().to(dtype=self.dtype).reshape(-1)
+                        n_t = min(16, flat_trn.numel())
+                        self.last_md_context.zero_()
+                        self.last_md_context[:n_t] = flat_trn[:n_t]
+                    l6b_orexin = 1.0 if self.sleep.mode == "WAKE" else (0.0 if self.sleep.mode == "NREM" else 0.35)
+                    ping_gamma = 0.5 + 0.5 * max(0.0, min(1.0, self.last_order_r))
+                    g_eph = self.sleep.astro.ephaptic_gain(self.sleep.mode, ne_now)
+                    r_core = abrikosov_vortex_core(self.wave_bus.clock.slow_phase, n_blocks=self.wave_bus.n_blocks)
+                    # Strip harmonic overtones across 8 frequency bands via exact Mobius resolvent (I + T_div)^{-1}
+                    band_norms = ff.view(8, -1, 4).norm(dim=-1).mean(dim=-1)
+                    stripped = mobius_strip_harmonics(band_norms)
+                    band_scale = (stripped.abs() / band_norms.clamp_min(1e-6)).clamp(0.25, 2.0)
+                    ff_mod = (ff.view(8, -1, 4) * band_scale.view(8, 1, 1)).reshape_as(ff)
+                    p_abs_vals: List[float] = []
+                    for g_name, g_r in self.ganglia.items():
+                        if g_r.cp_state == "PNN_LOCKED" or g_name in ("visual_v1_left", "visual_v1_right"):
+                            continue
+                        role_r = self._wave_roles.get(g_name)
+                        if role_r is None:
+                            continue
+                        unbound_all = quat_mul(quat_conj(role_r.to(device=ff_mod.device, dtype=self.dtype)), ff_mod)
+                        # Sample away from vortex core r_0 for London/Meissner screened field
+                        end_idx = (r_core + 64) % self.wave_bus.n_blocks
+                        if r_core < end_idx:
+                            apical_q = unbound_all[r_core:end_idx].mean(dim=0)
+                        else:
+                            apical_q = torch.cat([unbound_all[r_core:], unbound_all[:end_idx]], dim=0).mean(dim=0)
+                        if g_r.cfg.manifold == "su2":
+                            anc = g_r.last_anchor
+                            basal_e = (anc * anc).sum(dim=-1, keepdim=True)
+                            ap_t = apical_q.unsqueeze(0).expand_as(anc).to(device=anc.device, dtype=anc.dtype)
+                            # Orthogonal distractor component screened by London/Meissner factor
+                            proj_coeff = (ap_t * anc).sum(dim=-1, keepdim=True) / basal_e.clamp_min(1e-6)
+                            ap_perp = ap_t - proj_coeff * anc
+                            perp_sq = (ap_perp * ap_perp).sum(dim=-1, keepdim=True)
+                            s_meiss = meissner_screen_factor(
+                                perp_sq,
+                                r_sync=g_r.last_collapse.get("r_sync", self.last_order_r),
+                                phi_bar=g_r.last_collapse.get("phi_mean", 1.0),
+                                d_eff=g_r.cfg.d_fork / (1.0 + g_r.gaba_b_shunt),
+                            )
+                            ap_screened = proj_coeff * anc + s_meiss * ap_perp
+                            bac_delta = l5_bac_bilinear_couple(
+                                anc, ap_screened, l6b_orexin=l6b_orexin, ping_gamma=ping_gamma * g_eph
+                            )
+                            # Depth-2 semidirect Lie clamping (theta_max <= pi/2 < pi)
+                            bac_vec = jia_clamp_cayley_vec(bac_delta[..., 1:4])
+                            bac_eff = torch.cat([bac_delta[..., :1], bac_vec], dim=-1)
+                            new_anc = 0.92 * anc + 0.08 * (anc + 0.15 * bac_eff)
+                            phi_na = (new_anc * new_anc).sum(dim=-1, keepdim=True).clamp(min=0.04, max=1.0)
+                            if g_r.cfg.subunit_diwd:
+                                # Scale down cleanly into [0.04, 1.0] without unit clamping
+                                over = phi_na > 1.0
+                                if bool(over.any().item()):
+                                    new_anc = torch.where(over, new_anc / phi_na.sqrt(), new_anc)
+                            else:
+                                new_anc = new_anc / phi_na.sqrt()
+                            g_r.last_anchor.copy_(new_anc.detach())
+                            p_abs_vals.append(float(g_r.last_collapse.get("p_abstain", 0.0)))
+                        elif g_r.cfg.manifold == "s2":
+                            vec_r = apical_q[1:]
+                            v_norm = float(vec_r.norm().item())
+                            if v_norm > 1e-6:
+                                u_vec = (vec_r / v_norm).to(device=g_r.last_anchor.device, dtype=g_r.last_anchor.dtype)
+                                blended = 0.94 * g_r.last_anchor + 0.06 * u_vec.unsqueeze(0)
+                                g_r.last_anchor.copy_((blended / blended.norm(dim=-1, keepdim=True).clamp_min(1e-8)).detach())
+                        elif g_r.cfg.manifold == "sd" and g_r.cfg.state_dim == 8:
+                            # Parietal S^7 read-back using quaternion pair projection + tangent retraction
+                            ap_8 = torch.cat([apical_q, quat_conj(apical_q)], dim=-1).to(
+                                device=g_r.last_anchor.device, dtype=g_r.last_anchor.dtype
+                            )
+                            ap_8 = ap_8 / ap_8.norm().clamp_min(1e-6)
+                            tan_d = tangent_project_sd(g_r.last_anchor, ap_8.unsqueeze(0).expand_as(g_r.last_anchor))
+                            upd = g_r.last_anchor + 0.06 * l6b_orexin * tan_d
+                            g_r.last_anchor.copy_((upd / upd.norm(dim=-1, keepdim=True).clamp_min(1e-8)).detach())
+                        elif g_r.cfg.manifold == "h3":
+                            # PFC H^3 Poincare-ball read-back via su2_to_poincare_cayley + rational clamp
+                            y_ap = su2_to_poincare_cayley(apical_q.unsqueeze(0), c=g_r.cfg.curvature_c).to(
+                                device=g_r.last_anchor.device, dtype=g_r.last_anchor.dtype
+                            )
+                            y_cur = g_r.last_anchor
+                            y_new = y_cur + 0.06 * l6b_orexin * (y_ap - y_cur)
+                            y_sq = (y_new * y_new).sum(dim=-1, keepdim=True)
+                            lim = 0.92 / max(1e-6, g_r.cfg.curvature_c)
+                            y_new = torch.where(y_sq > lim, y_new * (lim / y_sq.clamp_min(1e-6)).sqrt(), y_new)
+                            g_r.last_anchor.copy_(y_new.detach())
+                    if p_abs_vals:
+                        self.last_p_abstain = float(sum(p_abs_vals) / len(p_abs_vals))
+                else:
+                    for g_name, g_r in self.ganglia.items():
+                        if (
+                            g_r.cp_state == "PNN_LOCKED"
+                            or g_name in ("visual_v1_left", "visual_v1_right")
+                            or g_r.cfg.manifold not in ("su2", "s2")
+                        ):
+                            continue
+                        role_r = self._wave_roles.get(g_name)
+                        if role_r is None:
+                            continue
+                        unbound_q = quat_mul(quat_conj(role_r.to(device=ff.device, dtype=self.dtype)), ff).mean(dim=0)
+                        vec_r = unbound_q[1:] if g_r.cfg.manifold == "s2" else unbound_q
+                        v_norm = float(vec_r.norm().item())
+                        if v_norm > 1e-6:
+                            u_vec = (vec_r / v_norm).to(device=g_r.last_anchor.device, dtype=g_r.last_anchor.dtype)
+                            anc = g_r.last_anchor
+                            blended = 0.92 * anc + 0.08 * u_vec.unsqueeze(0)
+                            blended = blended / blended.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+                            g_r.last_anchor.copy_(blended.detach())
             # Downsample real field_fast scalar band (512 -> 64 samples) for Observatory canvas
             wave_vec = self.wave_bus.field_fast.detach()[:, 0]
             self.last_wave_samples = [

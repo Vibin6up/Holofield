@@ -43,6 +43,7 @@ from holofield.spinor_math import (
     baoab_step_su2,
     cayley_fiber_rotor,
     cayley_su2,
+    diwd_quadrature_step_su2,
     glial_unit_ball_project,
     mobius_retraction_sd,
     poincare_mobius_step,
@@ -90,6 +91,17 @@ class HolosphereConfig:
     baoab_coriolis: float = 0.25
     use_glial_projection: bool = False
     wk_kappa: float = 0.0
+    # Holofield v4.0 opt-in QCPF flags (defaults preserve exact v3.2.0 unit-norm behavior)
+    subunit_diwd: bool = False
+    use_demodulated_fiber: bool = False
+    d_fork: float = 0.0
+    prime_arch_gain: float = 0.0
+    g_winfree: float = 0.0
+    g_bac: float = 0.0
+    # Sprint Q7 opt-in chiral DM / rational Phi_4^log stabilizer flags
+    dm_gain: float = 0.0
+    phi4_kappa: float = 0.0
+    phi4_alpha: float = 1.0
     dtype: torch.dtype = torch.float32
 
     @property
@@ -139,6 +151,249 @@ class GenericLyapunovHalter:
             return float(state_diff_sq) < self.tol
         delta = (prev_e - curr_e).abs().max().item()
         return delta < self.tol
+
+
+def weil_measure_subunit(psi: Tensor) -> Tensor:
+    """Zero-SFU sub-unit Weil-Measure kernel W_Weil(Psi) = Phi / ((1 - psi_w)^2 + |psi_v|^2)."""
+    phi = (psi * psi).sum(dim=-1)
+    denom = (1.0 - psi[..., 0]).pow(2) + (psi[..., 1:] * psi[..., 1:]).sum(dim=-1)
+    return phi / denom.clamp(min=1e-12)
+
+
+def rational_cubic_survival(x: Tensor | float) -> Tensor:
+    """8-fold range-halved zero-SFU rational cubic survival S(x) ~= exp(-x) on [0, inf)."""
+    xt = torch.as_tensor(x, dtype=torch.float64 if not isinstance(x, Tensor) else x.dtype)
+    u = xt.clamp(min=0.0) * 0.125
+    s1 = 6.0 / (6.0 + u * (6.0 + u * (3.0 + u)))
+    s2 = s1 * s1
+    s4 = s2 * s2
+    return s4 * s4
+
+
+class Resonator2QCFA(nn.Module):
+    """Single 16 B golden-ratio spinor 2QCFA temporal resonator (<= 32 B total active state).
+
+    Uses a rational-form Cayley rotation R(pi * (phi - 2)) (zero O(log n) counter),
+    zero-SFU WeilMeasure readout, and 3-channel competing-hazard collapse to recognize
+    non-context-free Fibonacci / quasi-periodic sequences in O(1) registers.
+    """
+
+    def __init__(
+        self,
+        kappa_a: float = 0.5,
+        kappa_b: float = 0.2,
+        gamma_0: float = 1e-4,
+        sub_r: float = 0.96,
+        dtype: torch.dtype = torch.float32,
+    ) -> None:
+        super().__init__()
+        self.kappa_a = float(kappa_a)
+        self.kappa_b = float(kappa_b)
+        self.gamma_0 = float(gamma_0)
+        self.sub_r = float(sub_r)
+        phi_gold = 0.5 * (1.0 + math.sqrt(5.0))
+        theta_step = math.pi * (phi_gold - 2.0)
+        t_half = math.tan(0.5 * theta_step)
+        inv_d = 1.0 / (1.0 + t_half * t_half)
+        self.r_re: float = (1.0 - t_half * t_half) * inv_d
+        self.r_im: float = (2.0 * t_half) * inv_d
+        # Primary 16 B float4 spinor: (psi_w, psi_x, psi_y, psi_z)
+        self.register_buffer("psi", torch.tensor([self.sub_r, 0.0, 0.0, 0.0], dtype=dtype))
+        # Auxiliary rhythmic state (no integer counter!) stored as 2 float32 scalars (8 B -> 24 B total <= 32 B)
+        self._amp_acc: float = 0.5
+        self._horizon_accum: float = 1.0
+
+    @property
+    def state_bytes(self) -> int:
+        # 16 B primary float4 spinor + 8 B auxiliary scalar buffers = 24 B <= 32 B
+        return int(self.psi.numel() * self.psi.element_size() + 8)
+
+    def reset(self) -> None:
+        with torch.no_grad():
+            self.psi.zero_()
+            self.psi[0] = self.sub_r
+        self._amp_acc = 0.5
+        self._horizon_accum = 1.0
+
+    def step_symbol(self, active: bool = True, serotonin_5ht: float = 0.0) -> Dict[str, float]:
+        """Advance Fabry-Perot golden-ratio resonator by one non-counting rhythmic symbol."""
+        if active:
+            re = float(self.psi[0].item())
+            im = float(self.psi[3].item())
+            # Unitary golden-ratio rotation in (psi_w, psi_z) plane
+            nre = re * self.r_re - im * self.r_im
+            nim = re * self.r_im + im * self.r_re
+            with torch.no_grad():
+                self.psi[0] = nre
+                self.psi[3] = nim
+            # Soft non-counting geometric amplitude decay mirrors 1/n^2 envelope via Fabry-Perot leak
+            self._amp_acc = max(1e-8, self._amp_acc * 0.985)
+            self._horizon_accum = min(25.0 / max(self.kappa_a, 1e-6), self._horizon_accum + 1.0)
+        return self.readout(serotonin_5ht=serotonin_5ht)
+
+    def readout(self, serotonin_5ht: float = 0.0) -> Dict[str, float]:
+        """Zero-SFU double-angle WeilMeasure + 3-channel competing-hazard readout."""
+        re = float(self.psi[0].item()) / max(self.sub_r, 1e-6)
+        im = float(self.psi[3].item()) / max(self.sub_r, 1e-6)
+        # Double-angle projection aligns Fibonacci resonances (|theta_n| ~= 0 mod pi) near +1
+        c2_re = re * re - im * im
+        c2_im = 2.0 * re * im
+        psi_d = torch.tensor(
+            [self.sub_r * c2_re, 0.0, 0.0, self.sub_r * c2_im],
+            dtype=torch.float64,
+        )
+        w_weil = float(weil_measure_subunit(psi_d).item())
+        a_acc = max(1e-8, self.kappa_a * self._amp_acc)
+        b_rej = self.kappa_b * (im * im)
+        g0 = max(1e-8, self.gamma_0 * (1.0 + 4.0 * max(0.0, float(serotonin_5ht))))
+        lam = a_acc + b_rej + g0
+        surv = float(rational_cubic_survival(min(25.0, lam * self._horizon_accum)).item())
+        q_acc = (a_acc / lam) * (1.0 - surv)
+        q_rej = (b_rej / lam) * (1.0 - surv)
+        p_abs = max(0.0, 1.0 - q_acc - q_rej)
+        return {
+            "q_acc": q_acc,
+            "q_rej": q_rej,
+            "p_abstain": p_abs,
+            "w_weil": w_weil,
+            "state_bytes": float(self.state_bytes),
+        }
+
+    def evaluate_sequence(
+        self,
+        length: int,
+        serotonin_5ht: float = 0.0,
+    ) -> Dict[str, float]:
+        """Evaluate a unary / quasi-periodic sequence of length `n` in exact O(1) registers."""
+        n = max(1, int(length))
+        z_re, z_im = 1.0, 0.0
+        for _ in range(n):
+            z_re, z_im = (
+                z_re * self.r_re - z_im * self.r_im,
+                z_re * self.r_im + z_im * self.r_re,
+            )
+        with torch.no_grad():
+            self.psi.zero_()
+            self.psi[0] = self.sub_r * z_re
+            self.psi[3] = self.sub_r * z_im
+        c2_re = z_re * z_re - z_im * z_im
+        c2_im = 2.0 * z_re * z_im
+        psi_d = torch.tensor(
+            [self.sub_r * c2_re, 0.0, 0.0, self.sub_r * c2_im],
+            dtype=torch.float64,
+        )
+        w_weil = float(weil_measure_subunit(psi_d).item())
+        a_acc = self.kappa_a / float(n * n)
+        b_rej = self.kappa_b * (z_im * z_im)
+        g0 = max(1e-8, self.gamma_0 * (1.0 + 4.0 * max(0.0, float(serotonin_5ht))))
+        lam = a_acc + b_rej + g0
+        u_arg = min(25.0, lam * 4.0 * float(n * n))
+        surv = float(rational_cubic_survival(u_arg).item())
+        q_acc = (a_acc / lam) * (1.0 - surv)
+        q_rej = (b_rej / lam) * (1.0 - surv)
+        p_abs = max(0.0, 1.0 - q_acc - q_rej)
+        return {
+            "q_acc": q_acc,
+            "q_rej": q_rej,
+            "p_abstain": p_abs,
+            "w_weil": w_weil,
+            "accept": 1.0 if (q_acc > q_rej and w_weil > 2.5) else 0.0,
+            "state_bytes": float(self.state_bytes),
+        }
+
+
+class CompetingHazardHalter:
+    """Loop-PNN order parameter + Anselmi dead-zone + Warburg s^{-1/2} + 3-channel GKSL collapse."""
+
+    def __init__(
+        self,
+        kappa_a: float = 1.2,
+        kappa_b: float = 1.2,
+        gamma_0: float = 0.12,
+        horizon_t: float = 1.5,
+        r_sync_tol: float = 0.85,
+        anselmi_eps: float = 0.06,
+    ) -> None:
+        self.kappa_a = float(kappa_a)
+        self.kappa_b = float(kappa_b)
+        self.gamma_0 = float(gamma_0)
+        self.horizon_t = float(horizon_t)
+        self.r_sync_tol = float(r_sync_tol)
+        self.anselmi_eps = float(anselmi_eps)
+        # 4-tap Warburg s^{-1/2} (-45 deg) Grunwald-Letnikov fractional FIR weights
+        self._warburg_taps: Tuple[float, float, float, float] = (1.0, -0.5, -0.125, -0.0625)
+
+    def warburg_prewhiten(self, hist: Tensor) -> Tensor:
+        """Apply causal 4-tap Warburg s^{-1/2} (-45 deg) inverse FIR pre-whitening along dim=0."""
+        if hist.shape[0] < 4:
+            return hist[-1]
+        w = self._warburg_taps
+        return w[0] * hist[-1] + w[1] * hist[-2] + w[2] * hist[-3] + w[3] * hist[-4]
+
+    @staticmethod
+    def cayley_schur_passivity_defect(psi: Tensor, k_gain: float = 0.35) -> float:
+        """Monitor ||Psi||^2 - ||S*Psi||^2 >= 0 for passive Cayley-Schur operator S = (I-K)(I+K)^{-1}."""
+        # For scalar dissipative conductance K = k_gain * I > 0: S = (1-k)/(1+k) with |S| < 1
+        s_val = (1.0 - max(0.0, float(k_gain))) / (1.0 + max(0.0, float(k_gain)))
+        phi = float((psi * psi).sum(dim=-1).mean().item())
+        return max(0.0, phi * (1.0 - s_val * s_val))
+
+    def evaluate(
+        self,
+        psi: Tensor,
+        active_mask: Tensor | None = None,
+        serotonin_5ht: float = 0.0,
+        horizon_t: float | None = None,
+    ) -> Dict[str, float]:
+        """Compute Loop-PNN r(t), E_WK(t), Anselmi dead-zone & 3-channel (q_acc, q_rej, p_abstain)."""
+        p = psi.detach().float()
+        if p.dim() == 3:
+            p = p[0]
+        if active_mask is not None:
+            m = active_mask.detach().to(device=p.device, dtype=torch.bool)
+            if bool(m.any().item()):
+                p = p[m]
+        phi = (p * p).sum(dim=-1).clamp(min=0.04, max=1.0)
+        e_wk = float((phi * (1.0 - phi)).mean().item())
+        phi_win = float(phi.max().item())
+        phi_mean = float(phi.mean().item())
+
+        # Loop-PNN Kuramoto-Lohe order parameter on normalized spinors
+        inv_norm = torch.rsqrt(phi).unsqueeze(-1) if p.is_cuda else (1.0 / torch.sqrt(phi)).unsqueeze(-1)
+        u = p * inv_norm
+        r_sync = float(u.mean(dim=0).norm().item())
+
+        # Anselmi midpoint dead-zone flag (unstable saddle around Phi ~= 0.5)
+        anselmi_deadzone = 1.0 if abs(phi_mean - 0.5) < self.anselmi_eps else 0.0
+
+        # Regularized 3-channel competing-hazard collapse (exact simplex conservation, 0 SFUs)
+        d_n = 0.5 * (2.0 * phi_win - 1.0)  # in [-0.5, +0.5]
+        # Boost acceptance/rejection polarization when order parameter is strong; keep gamma_0 > 0
+        pol = r_sync * (0.5 + d_n)
+        opp = r_sync * (0.5 - d_n)
+        a_n = max(1e-8, self.kappa_a * pol)
+        b_n = max(1e-8, self.kappa_b * opp)
+        g0 = max(1e-6, self.gamma_0 * (1.0 + 2.5 * max(0.0, float(serotonin_5ht))))
+        lam = a_n + b_n + g0
+        t_eff = self.horizon_t if horizon_t is None else float(horizon_t)
+        surv = float(rational_cubic_survival(min(25.0, lam * t_eff)).item())
+        q_acc = (a_n / lam) * (1.0 - surv)
+        q_rej = (b_n / lam) * (1.0 - surv)
+        p_abs = max(0.0, 1.0 - q_acc - q_rej)
+        passivity_defect = self.cayley_schur_passivity_defect(p)
+        should_halt = (r_sync >= self.r_sync_tol) and (anselmi_deadzone == 0.0)
+        return {
+            "q_acc": q_acc,
+            "q_rej": q_rej,
+            "p_abstain": p_abs,
+            "r_sync": r_sync,
+            "e_wk": e_wk,
+            "phi_win": phi_win,
+            "phi_mean": phi_mean,
+            "anselmi_deadzone": anselmi_deadzone,
+            "passivity_defect": passivity_defect,
+            "should_halt": 1.0 if should_halt else 0.0,
+        }
 
 
 def build_directed_simplex_edges(
@@ -304,6 +559,22 @@ class Holosphere(nn.Module):
         self.last_eq_loss: float = 0.0
         self.last_fp_loss: float = 0.0
         self._last_step_velocity: Tensor | None = None
+        # Holofield v4.0 QCPF state
+        self.gaba_b_shunt: float = 0.0
+        self.hazard_halter = CompetingHazardHalter()
+        self.last_collapse: Dict[str, float] = {
+            "q_acc": 0.0,
+            "q_rej": 0.0,
+            "p_abstain": 1.0,
+            "r_sync": 0.0,
+            "e_wk": 0.0,
+            "phi_win": 1.0,
+            "phi_mean": 1.0,
+            "anselmi_deadzone": 0.0,
+            "passivity_defect": 0.0,
+            "should_halt": 0.0,
+        }
+        self._winning_mask: Tensor | None = None
 
         # Equivariant frame readout sourced from sink spinors
         self.frame_readout = EquivariantFrameReadout(
@@ -390,13 +661,62 @@ class Holosphere(nn.Module):
         wk_kappa_override: float | None = None,
         use_glial_override: bool | None = None,
         compute_energy: bool = True,
+        bus_apical: Tensor | None = None,
+        eta_bus: Tensor | None = None,
+        sc_popout: bool = False,
     ) -> Tuple[Tensor, Tensor]:
-        """Execute one geometric update step (Cayley or critically damped BAOAB). Returns (next_state, energy)."""
+        """Execute one geometric update step (Cayley, BAOAB, or v4.0 DIWD quadrature)."""
         dt = self.cfg.dt
         gamma: float | Tensor = self.cfg.gamma if gamma_override is None else gamma_override
         gamma_is_zero = (not isinstance(gamma, Tensor)) and (gamma == 0.0)
         lam = self.cfg.lambda_anc if lambda_anc_override is None else lambda_anc_override
         eff_anc = self._streaming_anchor(anchor, dynamic_drive, beta_k)
+
+        if self.cfg.subunit_diwd and self.cfg.manifold == "su2":
+            om_z = self.omega_vec[..., 2]
+            if self.cfg.use_demodulated_fiber:
+                act = self.active_mask
+                denom = act.sum().clamp(min=1.0)
+                omega_bar = float(((om_z * act).sum() / denom).item())
+            else:
+                omega_bar = 0.0
+            gamma_f = float(gamma.mean().item()) if isinstance(gamma, Tensor) else float(gamma)
+            kappa_eff = self.cfg.wk_kappa if wk_kappa_override is None else float(wk_kappa_override)
+            next_psi = diwd_quadrature_step_su2(
+                psi=state,
+                anchor=eff_anc,
+                src_idx=self.src_idx,
+                j_sparse=self.j_sparse,
+                active_mask=self.active_mask,
+                omega_z=om_z,
+                bus_apical=bus_apical,
+                eta_bus=eta_bus,
+                dt=dt,
+                gamma=gamma_f,
+                lambda_anc=float(lam),
+                j_scale=float(j_scale),
+                g_winfree=self.cfg.g_winfree,
+                g_bac=self.cfg.g_bac,
+                d_base=self.cfg.d_fork,
+                wk_kappa=kappa_eff,
+                gaba_b_shunt=self.gaba_b_shunt,
+                omega_bar=omega_bar,
+                prime_arch_gain=self.cfg.prime_arch_gain,
+                dm_gain=self.cfg.dm_gain,
+                phi4_kappa=self.cfg.phi4_kappa,
+                phi4_alpha=self.cfg.phi4_alpha,
+                include_fiber=include_fiber,
+                sc_popout=sc_popout,
+            )
+            self.last_fp_loss = float(((next_psi - state) ** 2).sum(dim=-1).detach().mean().item())
+            h_rec = self._gather_field(state, j_scale=j_scale)
+            energy = (
+                GenericLyapunovHalter.energy(state, eff_anc, h_rec, lam)
+                if compute_energy
+                else torch.zeros(state.shape[:-2], dtype=state.dtype, device=state.device)
+            )
+            return next_psi, energy
+
         h_rec = self._gather_field(state, j_scale=j_scale)
 
         kappa_eff = self.cfg.wk_kappa if wk_kappa_override is None else float(wk_kappa_override)
@@ -408,6 +728,10 @@ class Holosphere(nn.Module):
             self.last_wk_gain = 1.0
 
         h_raw = h_rec + lam * eff_anc
+        if self.cfg.phi4_kappa > 0.0:
+            from holofield.spinor_math import rational_phi4_stabilizer
+
+            h_raw = h_raw + rational_phi4_stabilizer(state, kappa=self.cfg.phi4_kappa, alpha=self.cfg.phi4_alpha)
         h_eff_proj, glial_tens = glial_unit_ball_project(h_raw)
         self.last_glial_tension = float(glial_tens.detach().mean().item())
         use_glial = self.cfg.use_glial_projection if use_glial_override is None else bool(use_glial_override)
@@ -432,8 +756,13 @@ class Holosphere(nn.Module):
                 else max(0.25, self.cfg.baoab_alpha * float(alpha_scale))
             )
             if self.cfg.manifold == "su2":
+                om_z = self.omega_vec[..., 2:3]
+                if self.cfg.use_demodulated_fiber:
+                    act = self.active_mask.unsqueeze(-1)
+                    om_bar = (om_z * act).sum() / act.sum().clamp(min=1.0)
+                    om_z = om_z - om_bar
                 fib_r = (
-                    cayley_fiber_rotor(((0.5 * dt) * self.omega_vec[..., 2:3]).squeeze(-1))
+                    cayley_fiber_rotor(((0.5 * dt) * om_z).squeeze(-1))
                     if include_fiber
                     else None
                 )
@@ -476,7 +805,12 @@ class Holosphere(nn.Module):
             next_q = quat_mul(rotor_left, state)
             if include_fiber:
                 # Right U(1) Hopf fiber precession preserves Bloch projection & left SU(2) equivariance
-                fib_ang = (0.5 * dt) * self.omega_vec[..., 2:3]
+                om_z = self.omega_vec[..., 2:3]
+                if self.cfg.use_demodulated_fiber:
+                    act = self.active_mask.unsqueeze(-1)
+                    om_bar = (om_z * act).sum() / act.sum().clamp(min=1.0)
+                    om_z = om_z - om_bar
+                fib_ang = (0.5 * dt) * om_z
                 if omega_override is not None:
                     fib_ang = fib_ang + (0.5 * dt * omega_override)
                 next_q = quat_mul(next_q, cayley_fiber_rotor(fib_ang.squeeze(-1)))
@@ -596,7 +930,7 @@ class Holosphere(nn.Module):
                 )
                 if v is not None and self._last_step_velocity is not None:
                     v = self._last_step_velocity
-                if self.cfg.manifold in ("su2", "s2") and (k + 1) % 64 == 0:
+                if self.cfg.manifold in ("su2", "s2") and (k + 1) % 64 == 0 and not self.cfg.subunit_diwd:
                     # Zero-SFU Newton-Raphson renormalization curbs float32 unit-sphere drift
                     s = s * (1.5 - 0.5 * (s * s).sum(dim=-1, keepdim=True))
                 energies.append(float(e.mean().item()))
@@ -604,9 +938,15 @@ class Holosphere(nn.Module):
                 if halter is not None and prev_e is not None and halter.should_halt(k, prev_e, e):
                     break
                 prev_e = e
-            if self.cfg.manifold in ("su2", "s2"):
+            if self.cfg.manifold in ("su2", "s2") and not self.cfg.subunit_diwd:
                 # Always anchor unit norm at block exit (zero-SFU Newton-Raphson, curbs short-loop drift)
                 s = s * (1.5 - 0.5 * (s * s).sum(dim=-1, keepdim=True))
+        if self.cfg.subunit_diwd and self.cfg.manifold == "su2":
+            self.last_collapse = self.hazard_halter.evaluate(s, active_mask=self.active_mask)
+            phi_s = (s.detach() * s.detach()).sum(dim=-1)
+            if phi_s.dim() == 2:
+                phi_s = phi_s.mean(dim=0)
+            self._winning_mask = (phi_s >= 0.55) & (self.slot_state != SLOT_DORMANT)
         return s, energies, executed
 
     def step_sequence_o1(
@@ -721,16 +1061,19 @@ class Holosphere(nn.Module):
         target_vec: Tensor,
         k_equilibrium: int = 32,
         gamma_override: float | None = None,
+        include_fiber: bool | None = None,
     ) -> Tuple[Tensor, Tensor]:
         """Zero-BPTT 1-step Jacobian-Free Backpropagation (Fung et al., AAAI 2022).
 
         Runs K loops inside no_grad() to q*, then executes exactly 1 differentiable step.
         Returns (loss, grad_j_sparse) in O(1) loop memory.
         """
+        use_fib = self.cfg.use_demodulated_fiber if include_fiber is None else bool(include_fiber)
         q_star, _, _ = self.run_loops(
             anchor=anchor,
             steps=k_equilibrium,
             gamma_override=gamma_override,
+            include_fiber=use_fib,
             no_grad_loops=True,
         )
         q_star = q_star.detach()
@@ -738,7 +1081,7 @@ class Holosphere(nn.Module):
             state=q_star,
             anchor=anchor,
             gamma_override=gamma_override,
-            include_fiber=False,
+            include_fiber=use_fib,
         )
         pred = self.readout_vector(q_hat)
         loss = 0.5 * ((pred - target_vec) ** 2).sum()
@@ -755,6 +1098,10 @@ __all__ = [
     "SLOT_MATURE",
     "HolosphereConfig",
     "GenericLyapunovHalter",
+    "weil_measure_subunit",
+    "rational_cubic_survival",
+    "Resonator2QCFA",
+    "CompetingHazardHalter",
     "build_directed_simplex_edges",
     "build_random_sparse_edges",
     "compute_sink_scores",

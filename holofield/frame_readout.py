@@ -173,6 +173,45 @@ class EquivariantFrameReadout(nn.Module):
         return FramePacket(frame_rotor=q_frame, canonical_states=q_tilde, sink_solid_angles=omega)
 
 
+def dual_uniform_centered_born_pool(x: Tensor, phi: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
+    """Orthogonal dual uniform mean + centered Born-density pooling (0 background leakage).
+
+    Because <1, phi - mean(phi)> == 0 identically, the centered Born pool is strictly orthogonal
+    to uniform spatial mean pooling and isolates localized high-density peaks with zero bias leak.
+    """
+    u_mean = x.mean(dim=-2)
+    phi_f = phi.to(dtype=x.dtype, device=x.device)
+    phi_c = phi_f - phi_f.mean(dim=-1, keepdim=True)
+    b_pool = (phi_c.unsqueeze(-1) * x).mean(dim=-2)
+    return u_mean, b_pool, torch.cat((u_mean, b_pool), dim=-1)
+
+
+class CenteredBornValueReadout(nn.Module):
+    """Compact (< 256 B in FP16 for D <= 63) dual uniform + centered-Born value/EFE readout."""
+
+    def __init__(self, d_in: int = 36, dtype: torch.dtype = torch.float16) -> None:
+        super().__init__()
+        self.d_in = int(d_in)
+        self.proj = nn.Linear(2 * self.d_in, 1, bias=True).to(dtype=dtype)
+        with torch.no_grad():
+            self.proj.weight.zero_()
+            self.proj.bias.zero_()
+
+    @property
+    def nbytes(self) -> int:
+        return int(sum(p.numel() * p.element_size() for p in self.parameters()))
+
+    def forward_features(self, x: Tensor, phi: Tensor) -> Tuple[Tensor, Tensor]:
+        _, _, dual = dual_uniform_centered_born_pool(x, phi)
+        w = self.proj.weight.to(device=dual.device, dtype=dual.dtype)
+        b = self.proj.bias.to(device=dual.device, dtype=dual.dtype)
+        val = torch.nn.functional.linear(dual, w, b).squeeze(-1)
+        return dual, val
+
+    def forward(self, x: Tensor, phi: Tensor) -> Tensor:
+        return self.forward_features(x, phi)[1]
+
+
 __all__ = [
     "FramePacket",
     "relative_holonomy",
@@ -180,4 +219,6 @@ __all__ = [
     "canonicalize_h3_two_sided",
     "canonicalize_so3_gram_schmidt",
     "EquivariantFrameReadout",
+    "dual_uniform_centered_born_pool",
+    "CenteredBornValueReadout",
 ]

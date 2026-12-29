@@ -18,5 +18,6 @@ lean_lib HolofieldInvariants where
     `FLINTAndIkedaStencils,
     `SpacetimeAndCausalDiamond,
     `ModularLanglandsAndContextuality,
-    `GenesisPrimeTensionAndCayleyPassivity
+    `GenesisPrimeTensionAndCayleyPassivity,
+    `ChiralDMAndVariationalPhi4
   ]

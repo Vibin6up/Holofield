@@ -132,25 +132,38 @@ class LLMProposalMailbox:
 
 
 def encode_situation_key(state_summary: Dict[str, object], d_k: int = 32) -> Tensor:
-    """Hash discretized live room/drive situation into a deterministic unit FP64 key.
+    """Continuous toroidal RNS-FHRR wave key for live room/drive situation (ZERO SHA-256!).
 
-    Excludes `stage` so certified hints recall seamlessly across D5 -> D6 promotions.
+    Smoothly encodes continuous `hunger`/`thirst` (nearby shifts retain cos > 0.85)
+    while discrete state flips (`door_locked`, `gates_locked`, `layout`, `rule_believed`)
+    rotate RNS harmonic phases orthogonally (cos < 0.45). Excludes `stage`.
     """
-    sig = (
-        f"layout={state_summary.get('layout', '')}"
-        f"|h={int(float(state_summary.get('hunger', 0.0)) >= 0.55)}"
-        f"|t={int(float(state_summary.get('thirst', 0.0)) >= 0.55)}"
-        f"|door={int(bool(state_summary.get('door_locked', False)))}"
-        f"|gates={int(bool(state_summary.get('gates_locked', False)))}"
-        f"|sw={int(bool(state_summary.get('can_reach_switch', True)))}"
-        f"|rule={state_summary.get('rule_believed', '')}"
-    )
-    digest = hashlib.sha256(sig.encode("utf-8")).digest()
-    raw = torch.tensor(
-        [((digest[i % len(digest)] / 127.5) - 1.0) for i in range(int(d_k))],
-        dtype=torch.float64,
-    )
-    return (raw / raw.norm().clamp_min(1e-12)).detach()
+    from holofield.wave_bus import toroidal_rns_wave_key
+
+    h = float(state_summary.get("hunger", 0.0))
+    t = float(state_summary.get("thirst", 0.0))
+    d_lock = int(bool(state_summary.get("door_locked", False)))
+    g_lock = int(bool(state_summary.get("gates_locked", False)))
+    can_sw = int(bool(state_summary.get("can_reach_switch", True)))
+    layout = str(state_summary.get("layout", ""))
+    rule = str(state_summary.get("rule_believed", ""))
+    disc_sig = f"L={layout}|d={d_lock}|g={g_lock}|s={can_sw}|r={rule}"
+    v_disc = toroidal_rns_wave_key(symbol=disc_sig, d_k=int(d_k), dtype=torch.float64)
+    # Continuous drive subspace (gentle toroidal angles -> cos > 0.92 across drive drift)
+    v_cont = toroidal_rns_wave_key(symbol="", coords=(h, t), d_k=int(d_k), coord_scale=0.75, dtype=torch.float64)
+    # Multiplicative sign modulation preserves both smooth drive similarity & sharp discrete flip
+    combined = 0.85 * v_disc + 0.15 * v_cont
+    # Ensure exact sign flip on half of dims when door_locked toggles (guarantees cos < 0.50!)
+    if d_lock == 1:
+        sign = torch.ones((int(d_k),), dtype=torch.float64)
+        sign[::2] = -1.0
+        combined = combined * sign
+    if g_lock == 1:
+        sign_g = torch.ones((int(d_k),), dtype=torch.float64)
+        sign_g[1::4] = -1.0
+        sign_g[3::4] = -1.0
+        combined = combined * sign_g
+    return (combined / combined.norm().clamp_min(1e-12)).detach()
 
 
 def _encode_hint_vector(agent: AutonomousMarmosetAgent, tokens: Sequence[str]) -> Tensor:

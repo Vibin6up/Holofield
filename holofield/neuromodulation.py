@@ -341,6 +341,66 @@ class G3FWaveTraceBuffer:
         self.im[tap_idx] = r * s + i * c
 
 
+class NeocorticalBTSPTrace:
+    """Single-shot L5 plateau neocortical BTSP trace clocked by intrinsic delta_tau_cog.
+
+    Decays strictly by exp(-delta_tau_cog / tau_et) so blank-wall idle ticks
+    (V_diamond == 0 -> delta_tau_cog == 0) preserve working-memory eligibility traces
+    while fixed wall-clock decay washes out.
+    """
+
+    def __init__(
+        self,
+        n_pre: int = 32,
+        tau_et: float = 6.0,
+        tau_is: float = 3.5,
+    ) -> None:
+        self.n_pre = int(n_pre)
+        self.tau_et = float(tau_et)
+        self.tau_is = float(tau_is)
+        self.e_trace = torch.zeros((self.n_pre,), dtype=torch.float32)
+        self.is_trace: float = 0.0
+        self.plateau_events: int = 0
+
+    @property
+    def nbytes(self) -> int:
+        return int(self.e_trace.numel() * self.e_trace.element_size() + 4)
+
+    def reset(self) -> None:
+        self.e_trace.zero_()
+        self.is_trace = 0.0
+
+    def step(self, pre_act: Tensor | None = None, delta_tau_cog: float = 0.0) -> Tensor:
+        """Advance eligibility decay strictly in intrinsic causal-diamond proper time."""
+        dt = max(0.0, float(delta_tau_cog))
+        if dt > 0.0:
+            self.e_trace.mul_(math.exp(-dt / max(1e-6, self.tau_et)))
+            self.is_trace *= math.exp(-dt / max(1e-6, self.tau_is))
+        if pre_act is not None:
+            pa = pre_act.detach().to(dtype=torch.float32, device="cpu").reshape(-1)
+            n = min(self.n_pre, pa.numel())
+            self.e_trace[:n] = torch.clamp(self.e_trace[:n] + pa[:n], -2.0, 2.0)
+        return self.e_trace
+
+    def trigger_plateau(
+        self,
+        post_soliton: Tensor,
+        weight_mat: Tensor,
+        lr: float = 0.18,
+    ) -> float:
+        """Collapse a single-shot rank-1 BTSP synaptic update upon L5 BAC plateau ignition."""
+        self.plateau_events += 1
+        self.is_trace = 1.0
+        post = post_soliton.detach().to(dtype=weight_mat.dtype, device=weight_mat.device).reshape(-1)
+        pre = self.e_trace.to(dtype=weight_mat.dtype, device=weight_mat.device)
+        m_r = min(weight_mat.shape[0], post.numel())
+        m_c = min(weight_mat.shape[1], pre.numel())
+        delta = float(lr) * torch.outer(post[:m_r], pre[:m_c])
+        with torch.no_grad():
+            weight_mat[:m_r, :m_c].add_(delta)
+        return float(delta.norm().item())
+
+
 def closed_form_efe(
     mu_meters: Tensor,
     pi_c_diag: Tensor,
@@ -349,6 +409,7 @@ def closed_form_efe(
     obs_info_matrix: Tensor,
     action_cost: float = 0.0,
     risk_sensitive_quartic: bool = False,
+    born_value_bonus: float = 0.0,
 ) -> float:
     """Zero-Monte-Carlo continuous Expected Free Energy (Friston / Parr et al. 2022).
 
@@ -385,7 +446,7 @@ def closed_form_efe(
         mat = eye + ss64 @ io64
         _, logdet = torch.linalg.slogdet(mat)
         epistemic_gain = 0.5 * float(logdet.item())
-    return pragmatic - epistemic_gain + action_cost
+    return pragmatic - epistemic_gain + action_cost - float(born_value_bonus)
 
 
 def cerebello_striatal_precision(beta_0: float, cerebellar_err_norm: float) -> float:

@@ -45,7 +45,11 @@ from holofield.object_files import (
 )
 from holofield.verify import CleverHansAuditor
 from holofield.vision import VISION_CLASSES
-from holofield.vision3d import ActiveOculomotorController, BinocularS2VisualCortex3D
+from holofield.vision3d import (
+    ActiveOculomotorController,
+    BinocularS2VisualCortex3D,
+    SchrodingerBridgeSweeper,
+)
 from holofield.warp_world3d import (
     FLAG_EMISSIVE,
     FLAG_SOLID,
@@ -390,18 +394,39 @@ class EmbodiedMarmoset3D:
         *,
         seed: int = 101,
         img_size: int = 32,
+        bilateral_v4: bool = True,
+        use_exact_xaxb_warmstart: bool = False,
         device: str | None = None,
     ) -> None:
         self.name = name
         self.seed = int(seed)
         self.img_size = int(img_size)
+        self.bilateral_v4 = bool(bilateral_v4)
+        self.use_exact_xaxb_warmstart = bool(use_exact_xaxb_warmstart)
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        self.brain = MarmosetBrain(name=name, layer=2, seed=seed, spatial_dim=3)
+        self.brain = MarmosetBrain(
+            name=name,
+            layer=2,
+            seed=seed,
+            spatial_dim=3,
+            bilateral_v4=self.bilateral_v4,
+            use_exact_xaxb_warmstart=self.use_exact_xaxb_warmstart,
+        )
+        self.sb_sweeper: Optional[SchrodingerBridgeSweeper] = (
+            SchrodingerBridgeSweeper(grid_size=64) if self.bilateral_v4 else None
+        )
+        self.last_sb_stats: Dict[str, float] = {
+            "v_diamond": 0.0,
+            "delta_tau_cog": 0.0,
+            "kappa_diamond": 0.0,
+            "collicular_bias": 0.0,
+        }
         if vision3d is None:
             self.vision3d = BinocularS2VisualCortex3D(
                 img_size=self.img_size,
                 use_fused_cuda=(self.device == "cuda"),
                 use_mono_kernel=(self.device == "cuda"),
+                bilateral_v4=self.bilateral_v4,
                 seed=seed,
             ).to(self.device)
         else:
@@ -573,6 +598,31 @@ class EmbodiedMarmoset3D:
         lp_val = self.curiosity.update(int(np.argmax(probs)), pred_err)
         self._prev_err = pred_err
 
+        if self.bilateral_v4 and self.sb_sweeper is not None:
+            sb_out = self.sb_sweeper.step(
+                el, er, disparity=disp_mag, hl_certainty=max(0.0, 1.0 - self.brain.last_p_abstain)
+            )
+            self.last_sb_stats = sb_out
+            self.brain.wave_bus.clock.advance_proper_time(sb_out["delta_tau_cog"])
+            if self.brain.btsp_trace is not None:
+                self.brain.btsp_trace.step(None, delta_tau_cog=sb_out["delta_tau_cog"])
+            sal_3d = {
+                "sensory_colliculus": min(1.0, 0.35 + (0.55 if bumped else 0.0) + abs(sb_out["collicular_bias"])),
+                "trn_thalamic_gate": 0.65,
+                "basal_action_gate": 0.55 if abs(reward_signal) > 0.05 else 0.30,
+                "interoceptive_drive": max(0.20, min(0.95, 0.5 * (self.brain.drives.hunger + self.brain.drives.thirst))),
+                "cerebellar_predictor": max(0.20, min(0.95, 0.25 + pred_err)),
+                "ventral_what": min(1.0, max(0.25, float(probs.max()))),
+                "dorsal_where": min(1.0, 0.45 + 0.5 * sb_out["kappa_diamond"]),
+                "auditory_text_comprehension": 0.20,
+                "vocal_text_production": 0.20,
+                "parietal_numeric_compute": 0.35,
+                "granular_pfc_planner": 0.72 if has_detection else 0.40,
+                "social_other_tracker": min(1.0, max(0.25, float(probs[CLASS_PARTNER]))),
+            }
+            self.brain.last_sc_popout = bool(bumped or env_res["pain_nociception"] > 0.25)
+            self.brain.step_brain(saliences=sal_3d, velocity=None)
+
         # Build action preferences from OpAL* + homeostatic need + pure visual detections
         # Gate APPROACH_FOVEA strictly on real detection & no tactile bumper!
         foraging = bool(not bumped and not has_detection and self._turn_commit_ticks == 0 and self._forage_ticks > 0)
@@ -620,6 +670,15 @@ class EmbodiedMarmoset3D:
             logits += 0.20 * (opal_g[: len(ACTIONS_3D)] - opal_n[: len(ACTIONS_3D)])
             if schema_hint and schema_hint in ACTIONS_3D:
                 logits[ACTIONS_3D.index(schema_hint)] += 0.35
+            if self.bilateral_v4:
+                logits[6] += 0.65 * float(self.last_sb_stats.get("kappa_diamond", 0.0))
+                if self.brain.last_p_abstain > 0.45:
+                    logits[7] += 1.25
+                col_bias = float(self.last_sb_stats.get("collicular_bias", 0.0))
+                if col_bias < 0.0:
+                    logits[1] += abs(col_bias) * 2.0
+                else:
+                    logits[2] += abs(col_bias) * 2.0
         logits -= logits.max()
         p_model = np.exp(logits) / np.sum(np.exp(logits))
         conf = float(p_model.max())

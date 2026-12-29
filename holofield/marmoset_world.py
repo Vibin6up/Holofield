@@ -106,8 +106,10 @@ class DualMarmosetWorld:
         llm_config: LLMBridgeConfig | None = None,
         brain_layer: int = 3,
         pixel_only: bool = False,
+        bilateral_v4: bool = True,
     ) -> None:
         self.pixel_only: bool = bool(pixel_only)
+        self.bilateral_v4: bool = bool(bilateral_v4)
         self._explicit_layout: WorldLayout | None = layout
         self.layout: WorldLayout = layout if layout in ("2room", "4room") else "2room"
         if self.layout == "4room":
@@ -132,8 +134,12 @@ class DualMarmosetWorld:
         self.stage: str = stage if stage is not None else ("D0" if mode == "autonomous" else "D5")
         self.rng = SplitStreamRNG(seed=seed)
 
-        self.brain_a = MarmosetBrain(name="Marmoset-A", layer=brain_layer, seed=self.rng.subseed("agent_a"))
-        self.brain_b = MarmosetBrain(name="Marmoset-B", layer=brain_layer, seed=self.rng.subseed("agent_b"))
+        self.brain_a = MarmosetBrain(
+            name="Marmoset-A", layer=brain_layer, seed=self.rng.subseed("agent_a"), bilateral_v4=self.bilateral_v4
+        )
+        self.brain_b = MarmosetBrain(
+            name="Marmoset-B", layer=brain_layer, seed=self.rng.subseed("agent_b"), bilateral_v4=self.bilateral_v4
+        )
         self.brain_a.position = [2.5, 2.5] if self.layout == "4room" else [1.5, 1.0]
         self.brain_b.position = [12.5, 9.5] if self.layout == "4room" else [6.0, 4.0]
         self.brain_a.drives.hunger = 0.25
@@ -241,12 +247,23 @@ class DualMarmosetWorld:
         self.sleep_cycles += 1
         brain.sleep.mode = "NREM"
         brain.sleep.astro.clear_nrem(dt_nrem=2.2, rho_compacted=0.45)
-        for g_name in ("granular_pfc_planner", "vocal_text_production"):
-            g = brain.ganglia.get(g_name)
+        if brain.bilateral_v4:
+            # Cascade critical-period state across all bilateral ganglia (L0 -> L3)
+            self.cp_ctrl.cascade_brain(brain)
+            # Selective NMDA apoptosis: NO unconditional +0.15 padding!
+            target_ganglia = list(brain.ganglia.items()) + [(f"{k}_r", v) for k, v in brain.ganglia_r.items()]
+        else:
+            target_ganglia = [
+                (gn, brain.ganglia[gn])
+                for gn in ("granular_pfc_planner", "vocal_text_production")
+                if gn in brain.ganglia
+            ]
+        for g_name, g in target_ganglia:
             if g is None or g.cp_state == "PNN_LOCKED":
                 continue
-            with torch.no_grad():
-                g.nmda_survival.add_(g.active_mask * 0.15)
+            if not brain.bilateral_v4:
+                with torch.no_grad():
+                    g.nmda_survival.add_(g.active_mask * 0.15)
             grad_res = graduate_or_prune_immature_spinors(
                 g,
                 da_credit=max(0.20, agent._episode_da_pos),
@@ -974,6 +991,64 @@ class DualMarmosetWorld:
             vis_b, partner_b, self.width, self.height, stage=self.stage  # type: ignore[arg-type]
         )
 
+        # v4.0 Brain-First Execution: run step_brain() BEFORE speaking and BEFORE motor selection!
+        brain_stepped_first = False
+        if self.bilateral_v4:
+            pre_sal_a = {
+                "sensory_colliculus": 0.45 + 0.45 * float(ctx_a[0].item()),
+                "visual_v1_left": float(vis_res_a["v1_l_sal"]),  # type: ignore[arg-type]
+                "visual_v1_right": float(vis_res_a["v1_r_sal"]),  # type: ignore[arg-type]
+                "ventral_what": max(0.65 if vis_a else 0.25, float(vis_res_a["ventral_sal"])),  # type: ignore[arg-type]
+                "dorsal_where": max(0.60, float(vis_res_a["dorsal_sal"])),  # type: ignore[arg-type]
+                "trn_thalamic_gate": 0.65,
+                "basal_action_gate": 0.45,
+                "interoceptive_drive": max(0.20, min(0.95, 0.5 * (self.brain_a.drives.hunger + self.brain_a.drives.thirst))),
+                "cerebellar_predictor": max(0.20, min(0.95, 0.25 + float(self.agent_a.last_cb_err_norm))),
+                "parietal_numeric_compute": 0.42 if self.agent_a.belief.held_item is not None else 0.22,
+                "vocal_text_production": 0.70 if a_speaks else 0.20,
+                "auditory_text_comprehension": 0.70 if b_speaks else 0.20,
+                "granular_pfc_planner": 0.78 if self.stage in ("D4", "D5", "D6") else 0.45,
+                "social_other_tracker": 0.75 if (partner_a is not None) else 0.30,
+            }
+            pre_sal_b = {
+                "sensory_colliculus": 0.45 + 0.45 * float(ctx_b[0].item()),
+                "visual_v1_left": float(vis_res_b["v1_l_sal"]),  # type: ignore[arg-type]
+                "visual_v1_right": float(vis_res_b["v1_r_sal"]),  # type: ignore[arg-type]
+                "ventral_what": max(0.65 if vis_b else 0.25, float(vis_res_b["ventral_sal"])),  # type: ignore[arg-type]
+                "dorsal_where": max(0.60, float(vis_res_b["dorsal_sal"])),  # type: ignore[arg-type]
+                "trn_thalamic_gate": 0.65,
+                "basal_action_gate": 0.45,
+                "interoceptive_drive": max(0.20, min(0.95, 0.5 * (self.brain_b.drives.hunger + self.brain_b.drives.thirst))),
+                "cerebellar_predictor": max(0.20, min(0.95, 0.25 + float(self.agent_b.last_cb_err_norm))),
+                "parietal_numeric_compute": 0.42 if self.agent_b.belief.held_item is not None else 0.22,
+                "vocal_text_production": 0.70 if b_speaks else 0.20,
+                "auditory_text_comprehension": 0.70 if a_speaks else 0.20,
+                "granular_pfc_planner": 0.78 if self.stage in ("D4", "D5", "D6") else 0.45,
+                "social_other_tracker": 0.75 if (partner_b is not None) else 0.30,
+            }
+            wm_a_pre: float | None = (
+                -3.5 if not door.locked
+                else (3.5 if self.agent_a.belief.known_door_color is not None else None)
+            )
+            wm_b_pre: float | None = (
+                -3.5 if not door.locked
+                else (3.5 if self.agent_b.belief.known_door_color is not None else None)
+            )
+            self.brain_a.step_brain(saliences=pre_sal_a, velocity=None, wm_hold=wm_a_pre)
+            self.brain_b.step_brain(saliences=pre_sal_b, velocity=None, wm_hold=wm_b_pre)
+            # Epistemic abstention (p_abstain > 0.45) triggers '?' / 'where' query intention
+            if self.brain_a.last_p_abstain > 0.45 and "?" not in targets_a and self.stage in ("D5", "D6"):
+                targets_a.append("?")
+            if self.brain_b.last_p_abstain > 0.45 and "?" not in targets_b and self.stage in ("D5", "D6"):
+                targets_b.append("?")
+            # Selective NMDA survival strictly to winning post-collapse coalition slots
+            for br_w in (self.brain_a, self.brain_b):
+                for g_w in list(br_w.ganglia.values()) + list(br_w.ganglia_r.values()):
+                    if g_w._winning_mask is not None and g_w.cp_state != "PNN_LOCKED":
+                        with torch.no_grad():
+                            g_w.nmda_survival.add_(g_w._winning_mask.to(dtype=g_w.nmda_survival.dtype) * 0.04)
+            brain_stepped_first = True
+
         # 3. Antiphase unscripted speaking (A speaks on odd ticks, B speaks on even ticks)
         text_a, words_a = self.agent_a.compose_utterance(self.stage, ctx_a, targets_a, allow_speak=a_speaks)
         text_b, words_b = self.agent_b.compose_utterance(self.stage, ctx_b, targets_b, allow_speak=b_speaks)
@@ -1374,8 +1449,9 @@ class DualMarmosetWorld:
                     )
                 )
 
-        self.brain_a.step_brain(saliences=sal_a, velocity=None, wm_hold=wm_hold_a)
-        self.brain_b.step_brain(saliences=sal_b, velocity=None, wm_hold=wm_hold_b)
+        if not brain_stepped_first:
+            self.brain_a.step_brain(saliences=sal_a, velocity=None, wm_hold=wm_hold_a)
+            self.brain_b.step_brain(saliences=sal_b, velocity=None, wm_hold=wm_hold_b)
         self.brain_a.last_da_rpe = da_a
         self.brain_b.last_da_rpe = da_b
 

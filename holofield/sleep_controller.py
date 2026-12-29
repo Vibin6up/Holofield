@@ -69,6 +69,37 @@ class AstrocytePurinergicState:
         self.buf[:, 1] = 0.05  # A(0) baseline adenosine = 0.05
         # Slow astrocytic metaplasticity stability shield m_astro (+56 B @ 14 ganglia, NE-unlocked)
         self.m_astro = np.zeros((n_ganglia,), dtype=np.float32)
+        # Holofield v4.0 scalar glial impedance attributes (0 extra bytes in buf / m_astro!)
+        self.d_left: float = 5.0 / 64.0
+        self.d_right: float = 0.0
+        self.alpha_ecs: float = 1.0
+        self.so_phase: float = 0.0
+
+    @staticmethod
+    def xs_fork_cost(d_fork: float) -> float:
+        """Thermodynamic fork-collapse cost XS(d) = -0.5 * ln(1 - 4 * d^2)."""
+        d2 = min(0.2499, max(0.0, float(d_fork)) ** 2)
+        return -0.5 * math.log(max(1e-6, 1.0 - 4.0 * d2))
+
+    def ephaptic_gain(self, mode: str = "WAKE", ne_level: float = 0.5) -> float:
+        """Glial extracellular impedance gain g_eph = 1 / alpha_ECS (Wake > NREM > REM)."""
+        ne = max(0.0, min(1.0, float(ne_level)))
+        m_u = str(mode).upper()
+        if m_u == "WAKE":
+            alpha_ecs = 0.72 + 0.10 * (1.0 - ne)
+        elif m_u == "NREM":
+            alpha_ecs = 1.18 + 0.12 * (1.0 - ne)
+        else:  # REM
+            alpha_ecs = 1.55 + 0.15 * (1.0 - ne)
+        self.alpha_ecs = alpha_ecs
+        return 1.0 / alpha_ecs
+
+    @staticmethod
+    def nrem_so_phase_gate(so_phase_rad: float) -> float:
+        """NREM slow-oscillation post-peak up-state phase gate (>4x post-peak vs trough)."""
+        # Peak at pi/2; post-peak up-state centered near 0.65 * pi, trough near 1.5 * pi
+        dist_post = math.cos(float(so_phase_rad) - 0.65 * math.pi)
+        return 0.35 + 1.85 * max(0.0, 0.5 * (dist_post + 1.0)) ** 2
 
     @property
     def nbytes(self) -> int:
@@ -142,9 +173,16 @@ class AstrocytePurinergicState:
         alpha_met: float = 0.35,
         alpha_surp: float = 0.45,
         alpha_desync: float = 0.30,
+        d_fork: float = 0.0,
     ) -> float:
-        """Saturating adenosine accumulation across all ganglia during Wake."""
-        load = alpha_met * bus_energy + alpha_surp * cf_err_sq + alpha_desync * (1.0 - r_sync)
+        """Saturating adenosine accumulation across all ganglia during Wake (incl. XS(d_L) fork cost)."""
+        fork_cost = self.xs_fork_cost(d_fork) if d_fork > 0.0 else 0.0
+        load = (
+            alpha_met * bus_energy
+            + alpha_surp * cf_err_sq
+            + alpha_desync * (1.0 - r_sync)
+            + 2.5 * fork_cost
+        )
         a = self.buf[:, 1]
         da = (dt / self.tau_wake) * (1.0 - a) * max(0.0, load)
         self.buf[:, 1] = np.clip(a + da, 0.0, 1.0)
@@ -564,6 +602,33 @@ class HomeostaticSleepController:
             extra=extra,
         )
         return self._record_receipt(rec)
+
+    def run_phasic_rem_hfo_cycle(
+        self,
+        candidates: List[Dict[str, object]],
+        top_k: int = 3,
+        ne_level: float = 0.0,
+    ) -> List[SleepReceipt]:
+        """Run sparse top-k phasic-REM HFO counterfactual consolidation."""
+        if not candidates:
+            return []
+        ranked = sorted(candidates, key=lambda c: float(c.get("salience", 0.0)), reverse=True)
+        receipts: List[SleepReceipt] = []
+        for cand in ranked[: max(1, int(top_k))]:
+            rec = self.run_active_counterfactual_rem(
+                parent_a=cand["parent_a"],  # type: ignore[arg-type]
+                parent_b=cand["parent_b"],  # type: ignore[arg-type]
+                tap_name=str(cand["tap_name"]),
+                raw_key=cand["raw_key"],  # type: ignore[arg-type]
+                proposed_value=cand["proposed_value"],  # type: ignore[arg-type]
+                codebook_a=cand["codebook_a"],  # type: ignore[arg-type]
+                codebook_b=cand["codebook_b"],  # type: ignore[arg-type]
+                candidate_composite=cand["candidate_composite"],  # type: ignore[arg-type]
+                glial_tension=float(cand.get("glial_tension", 0.1)),
+                ne_level=ne_level,
+            )
+            receipts.append(rec)
+        return receipts
 
     def _record_receipt(self, rec: SleepReceipt) -> SleepReceipt:
         self.receipts.append(rec)

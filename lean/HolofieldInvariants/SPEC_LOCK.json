@@ -93,6 +93,15 @@
       "lps_eight_primes_four_squares_ramanujan",
       "cayley_schur_passivity_defect_identity",
       "warburg_half_order_bisector_passivity"
+    ],
+    "ChiralDMAndVariationalPhi4.lean": [
+      "chiral_dm_antisymmetric_and_variational",
+      "llg_lyapunov_dissipation_exact",
+      "joint_quartic_lg4_exact_gradient_and_lyapunov",
+      "rational_saturating_phi4_cures_period2_overshoot",
+      "coupled_exact_xaxb_fixed_point_vs_cross_stage_shock",
+      "marchenko_pastur_cross_alignment_row_perm_collapse",
+      "born_weighted_orthogonal_value_pool_decomposition"
     ]
   },
   "files": {
@@ -107,6 +116,7 @@
     "FLINTAndIkedaStencils.lean": "5fc604efedbc6714852d5f777c3431f03c160e7e04db8891ec02d701a89df821",
     "SpacetimeAndCausalDiamond.lean": "3c013dbe6695609ae2745a2be6685c105b93174f3b312116160023d0846e26cd",
     "ModularLanglandsAndContextuality.lean": "db440392e97b62fce7eb45babecf76d5e4fc8e3e1fd71803614c1aafa1e3996b",
-    "GenesisPrimeTensionAndCayleyPassivity.lean": "984513f378764bb6a85b4af425255e1df78e065b8748ce0d2b050f264ffea7c7"
+    "GenesisPrimeTensionAndCayleyPassivity.lean": "984513f378764bb6a85b4af425255e1df78e065b8748ce0d2b050f264ffea7c7",
+    "ChiralDMAndVariationalPhi4.lean": "2dd24bd30fb954397cb9533ee89e0e6128c0ee599114e259e5c5d280c05eb7f0"
   }
 }

@@ -62,6 +62,13 @@ def fit_orthogonal_procrustes(src: Tensor, dst: Tensor) -> Tuple[Tensor, float]:
     return r.to(dtype=src.dtype, device=src.device), scale
 
 
+def flint_householder_reflect(x: Tensor, v: Tensor) -> Tensor:
+    """Norm-preserving exact-involution FLINT Householder reflection H_v(x) = x - 2<v,x>v."""
+    v64 = v.to(dtype=x.dtype, device=x.device)
+    v_u = v64 / v64.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+    return x - 2.0 * (v_u * x).sum(dim=-1, keepdim=True) * v_u
+
+
 class Rank2CayleyContextSpinor:
     """Lightweight cross-turn context spinor |m_t> in S^(D-1) (Solis Phase 7 pattern)."""
 
@@ -216,12 +223,16 @@ class Holon:
         split_rank_frac: float = 0.50,
         forget_guard_frac: float = 0.85,
         max_hot_slots: int = 256,
+        use_flint_context: bool = False,
     ) -> None:
         self.name = name
         self.d_k = d_k
         self.d_out = d_out
         self.split_rank_frac = split_rank_frac
         self.forget_guard_frac = forget_guard_frac
+        self.use_flint_context = bool(use_flint_context)
+        self.flint_reflection_count: int = 0
+        self.dense_tick_count: int = 0
         self.taps: Dict[str, HolonTap] = {}
         self.channels: List[HolonChannel] = [
             HolonChannel(
@@ -384,6 +395,31 @@ class Holon:
             return ch_id, True
         return ch_id, False
 
+    def on_event_boundary(
+        self,
+        is_boundary: bool,
+        cue_vec: Tensor | None = None,
+    ) -> bool:
+        """Event-triggered FLINT Householder reflection on tap context spinors (zero anchor drift)."""
+        self.dense_tick_count += 1
+        if not is_boundary:
+            return False
+        self.flint_reflection_count += 1
+        for tap in self.taps.values():
+            dim = tap.context_spinor.dim
+            if cue_vec is not None:
+                c = cue_vec.detach().to(dtype=tap.context_spinor.dtype, device=tap.context_spinor.state.device).reshape(-1)
+                v = torch.zeros((dim,), dtype=tap.context_spinor.dtype, device=tap.context_spinor.state.device)
+                n = min(dim, c.numel())
+                v[:n] = c[:n]
+                if float(v.norm().item()) > 1e-9:
+                    tap.context_spinor.state = flint_householder_reflect(tap.context_spinor.state, v)
+                tap.context_spinor.update(c)
+            else:
+                v = torch.ones((dim,), dtype=tap.context_spinor.dtype, device=tap.context_spinor.state.device)
+                tap.context_spinor.state = flint_householder_reflect(tap.context_spinor.state, v)
+        return True
+
     def write_episode(
         self,
         tap_name: str,
@@ -407,6 +443,8 @@ class Holon:
             else self.project_key(tap_name, raw_key).reshape(self.d_k)
         )
         v = value.to(dtype=torch.float64).reshape(self.d_out)
+        if self.use_flint_context and tap_name in self.taps:
+            self.taps[tap_name].context_spinor.update(k)
 
         # Sperber epistemic vigilance quarantine: untrusted/synthetic tags never write MATURE_ANCHOR
         if source_tag in ("PARTNER_TESTIMONY", "LLM_PROPOSAL", "DREAM_SYNTHETIC"):

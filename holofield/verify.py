@@ -273,6 +273,80 @@ class SheafEpistemicArbitrator:
         return max(self.min_temp, float(base_temp) * scale)
 
     @staticmethod
+    def cat0_quad_defect(
+        d_ab_sq: float,
+        d_bc_sq: float,
+        d_cd_sq: float,
+        d_da_sq: float,
+        d_ac_sq: float,
+        d_bd_sq: float,
+    ) -> float:
+        """Reshetnyak CAT(0) 4-point quadrilateral defect (6 adds/subs, 0 SFUs).
+
+        In any CAT(0) (non-positively curved) belief space:
+            d(A,C)^2 + d(B,D)^2 <= d(A,B)^2 + d(B,C)^2 + d(C,D)^2 + d(D,A)^2.
+        A strictly positive return value detects deceptive 4-party contradictions
+        invisible to pairwise and 3-party triangle checks.
+        """
+        return float((d_ac_sq + d_bd_sq) - (d_ab_sq + d_bc_sq + d_cd_sq + d_da_sq))
+
+    @staticmethod
+    def su2_plaquette_holonomy_defect(
+        u_ab: Tensor,
+        u_bc: Tensor,
+        u_cd: Tensor,
+        u_da: Tensor,
+    ) -> float:
+        """4-cycle SU(2) plaquette holonomy defect 1 - Re(U_da U_cd U_bc U_ab).
+
+        Detects both non-trivial holonomy and 2*pi spinor sign flips (U_loop = -I -> defect=2.0)
+        invisible to SO(3) Hopf projections.
+        """
+        from holofield.spinor_math import quat_mul
+
+        u_loop = quat_mul(u_da, quat_mul(u_cd, quat_mul(u_bc, u_ab)))
+        return float((1.0 - u_loop[..., 0]).mean().item())
+
+    def evaluate_4cycle_sheaf(
+        self,
+        spinors_4: Sequence[Tensor],
+        transports_4: Optional[Sequence[Tensor]] = None,
+        cat0_tol: float = 1e-6,
+        holonomy_tol: float = 0.05,
+    ) -> Dict[str, object]:
+        """Evaluate CAT(0) Reshetnyak 4-point defect & optional SU(2) plaquette holonomy."""
+        if len(spinors_4) != 4:
+            raise ValueError(f"Expected 4 spinors for 4-cycle sheaf check, got {len(spinors_4)}")
+        a, b, c, d = (s.detach().float() for s in spinors_4)
+
+        def _sq_dist(x: Tensor, y: Tensor) -> float:
+            diff = x - y
+            return float((diff * diff).sum(dim=-1).mean().item())
+
+        defect = self.cat0_quad_defect(
+            _sq_dist(a, b),
+            _sq_dist(b, c),
+            _sq_dist(c, d),
+            _sq_dist(d, a),
+            _sq_dist(a, c),
+            _sq_dist(b, d),
+        )
+        hol_defect = 0.0
+        if transports_4 is not None:
+            if len(transports_4) != 4:
+                raise ValueError(f"Expected 4 SU(2) edge transports, got {len(transports_4)}")
+            hol_defect = self.su2_plaquette_holonomy_defect(
+                transports_4[0], transports_4[1], transports_4[2], transports_4[3]
+            )
+        violation = (defect > cat0_tol) or (hol_defect > holonomy_tol)
+        return {
+            "cat0_defect": round(defect, 6),
+            "holonomy_defect": round(hol_defect, 6),
+            "violation": bool(violation),
+            "temp_scale": round(self.actuated_temperature(1.0, max(0.0, defect) + max(0.0, hol_defect)), 4),
+        }
+
+    @staticmethod
     def encode_tokens_stalk(tokens: Sequence[str]) -> List[float]:
         """Encode Micro-English tokens into a 3D proposition stalk (0.0 = unasserted)."""
         toks = [t.strip(".,!?").lower() for t in tokens if t.strip(".,!?")]
@@ -942,11 +1016,75 @@ def run_lean_lake_build(lean_dir: str | Path | None = None) -> Dict[str, object]
     return verify_spec_lock(lean_dir=target_dir, require_theorems=True, require_olean=True)
 
 
+def prng_replacement_audit(
+    w_gate: Tensor,
+    w_up: Tensor,
+    *,
+    eval_fn: Optional[Callable[[Tensor], float]] = None,
+    seed: int = 2026,
+) -> Dict[str, float]:
+    """Marchenko-Pastur cross-alignment & operational PRNG-replacement falsification audit.
+
+    Demonstrates why single-matrix SVD pruning fails on orthogonalized/Muon-flattened weights:
+    row-permuting W_up preserves every singular value identically while collapsing cross-matrix
+    alignment W_gate^T W_up. Compares against a norm-matched Gaussian PRNG replacement control.
+    """
+    wg = w_gate.detach().to(dtype=torch.float64)
+    wu = w_up.detach().to(dtype=torch.float64)
+    if wg.ndim != 2 or wu.ndim != 2:
+        raise ValueError("w_gate and w_up must be 2D matrices")
+
+    sv_orig = torch.linalg.svdvals(wu)
+    cross_orig = wg.T @ wu
+    cross_fro_orig = float(torch.linalg.norm(cross_orig).item())
+    is_sq = cross_orig.shape[0] == cross_orig.shape[1]
+    diag_orig = float(cross_orig.diag().abs().mean().item()) if is_sq else 0.0
+    trace_orig = float(torch.trace(cross_orig).abs().item()) if is_sq else 0.0
+
+    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+    perm = torch.randperm(wu.shape[0], generator=gen).to(device=wu.device)
+    wu_perm = wu[perm]
+    sv_perm = torch.linalg.svdvals(wu_perm)
+    sv_max_diff = float((sv_orig - sv_perm).abs().max().item())
+    cross_perm = wg.T @ wu_perm
+    cross_fro_perm = float(torch.linalg.norm(cross_perm).item())
+    diag_perm = float(cross_perm.diag().abs().mean().item()) if is_sq else 0.0
+    trace_perm = float(torch.trace(cross_perm).abs().item()) if is_sq else 0.0
+
+    wu_norm = float(torch.linalg.norm(wu).item())
+    prng = torch.randn(wu.shape, generator=gen, dtype=torch.float64).to(device=wu.device)
+    prng = prng * (wu_norm / max(float(torch.linalg.norm(prng).item()), 1e-12))
+    cross_prng = wg.T @ prng
+    diag_prng = float(cross_prng.diag().abs().mean().item()) if is_sq else 0.0
+    trace_prng = float(torch.trace(cross_prng).abs().item()) if is_sq else 0.0
+
+    op_drop = 0.0
+    if eval_fn is not None:
+        op_drop = float(eval_fn(w_up)) - float(eval_fn(prng.to(device=w_up.device, dtype=w_up.dtype)))
+
+    ref_align = max(diag_orig, 1e-12) if is_sq else max(cross_fro_orig, 1e-12)
+    perm_align = diag_perm if is_sq else cross_fro_perm
+    return {
+        "sv_max_diff": sv_max_diff,
+        "cross_fro_orig": cross_fro_orig,
+        "cross_fro_perm": cross_fro_perm,
+        "diag_align_orig": diag_orig,
+        "diag_align_perm": diag_perm,
+        "diag_align_prng": diag_prng,
+        "trace_orig": trace_orig,
+        "trace_perm": trace_perm,
+        "trace_prng": trace_prng,
+        "alignment_collapse_ratio": float(perm_align / ref_align),
+        "operational_drop": op_drop,
+    }
+
+
 __all__ = [
     "LOCKED_EVAL_SEEDS_10",
     "DEFAULT_LEAN_DIR",
     "verify_spec_lock",
     "run_lean_lake_build",
+    "prng_replacement_audit",
     "assert_disjoint_splits",
     "assert_arm_symmetry",
     "holm_bonferroni",

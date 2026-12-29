@@ -28,9 +28,12 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Dict, Literal
 
 import torch
+import torch.nn as nn
 from torch import Tensor
 
 from holofield.spinor_math import (
+    cayley_fiber_rotor,
+    cayley_su2,
     clamp_poincare_rational,
     hopf_project_s2,
     poincare_to_su2_cayley,
@@ -234,4 +237,390 @@ class DualHemisphereController:
         }
 
 
-__all__ = ["HemisphereMode", "DualHemisphereController"]
+class BilateralCallosalBridge(nn.Module):
+    """Sparse odd-degree Cayley-expander SU(2) sheaf bridge (ZERO hopf_project_s2 erasure!).
+
+    Couples bilateral twin ganglia H_R (d_R=0, 2-8 Hz) and H_L (d_L=5/64, 25-50 Hz) via:
+      - Phase-preserving two-sided SU(2) sheaf rotors U_ba^call weighted by 1/tau_ab
+        and demodulated fiber propagation cay(0.5 * d_omega * tau_ab * e_z).
+      - Fast PV+ GABA_A coincidence / antiphase gate G_PV = ReLU(rho_ba - theta_PV).
+      - Slow L1 GABA_B apical fork-shunt updating d_R_eff / d_L_eff silently without rotating q.
+    """
+
+    def __init__(
+        self,
+        n_slots: int = 34,
+        degree: int = 3,
+        theta_pv: float = 0.15,
+        gaba_b_rate: float = 0.08,
+        gaba_b_max: float = 2.0,
+        seed: int = 2026,
+        dtype: torch.dtype = torch.float32,
+    ) -> None:
+        super().__init__()
+        self.n_slots = int(n_slots)
+        self.degree = int(degree) if (int(degree) % 2 == 1) else (int(degree) + 1)
+        self.theta_pv = float(theta_pv)
+        self.gaba_b_rate = float(gaba_b_rate)
+        self.gaba_b_max = float(gaba_b_max)
+        self.dtype = dtype
+
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        raw_offsets = [0, 1, -1, 3, -3, 5, -5]
+        self.offsets: Tuple[int, ...] = tuple(raw_offsets[: max(1, min(self.degree, len(raw_offsets)))])
+        d = len(self.offsets)
+        w_rl = torch.randn((d, 3), generator=gen, dtype=torch.float32) * 0.12
+        w_lr = torch.randn((d, 3), generator=gen, dtype=torch.float32) * 0.12
+        self.register_buffer("u_call_rl", cayley_su2(w_rl).to(dtype=dtype))
+        self.register_buffer("u_call_lr", cayley_su2(w_lr).to(dtype=dtype))
+        taus = torch.tensor([1.0 + 0.45 * abs(o) for o in self.offsets], dtype=dtype)
+        self.register_buffer("tau_ab", taus)
+        self.register_buffer("inv_tau", (1.0 / taus) / (1.0 / taus).sum().clamp(min=1e-6))
+
+        self.gaba_b_shunt_r: float = 0.0
+        self.gaba_b_shunt_l: float = 0.0
+        self.alpha_logic: float = 0.50
+        self.alpha_bias: float = 0.0
+        self.dominant: HemisphereMode = "BALANCED"
+        self.callosal_coherence: float = 0.50
+        self.creative_breakthroughs: int = 0
+        self.logic_verifications: int = 0
+        self.last_pv_gate_rl: float = 0.0
+        self.last_pv_gate_lr: float = 0.0
+
+    @property
+    def nbytes(self) -> int:
+        total = 0
+        for b in self.buffers():
+            total += int(b.numel() * b.element_size())
+        return total
+
+    def transport_su2(
+        self,
+        psi_src: Tensor,
+        delta_omega_src: Tensor,
+        direction: Literal["r2l", "l2r"] = "r2l",
+        dt: float = 0.1,
+    ) -> Tensor:
+        """Two-sided phase-preserving SU(2) callosal sheaf transport (ZERO hopf_project_s2!)."""
+        u_rotors = self.u_call_rl if direction == "r2l" else self.u_call_lr
+        out = torch.zeros_like(psi_src)
+        for k, offset in enumerate(self.offsets):
+            src_shift = torch.roll(psi_src, shifts=-offset, dims=-2)
+            om_shift = torch.roll(delta_omega_src, shifts=-offset, dims=-1)
+            tau_k = float(self.tau_ab[k].item())
+            w_k = float(self.inv_tau[k].item())
+            u_k = u_rotors[k].to(device=psi_src.device, dtype=psi_src.dtype)
+            fib_r = cayley_fiber_rotor(0.5 * om_shift * (tau_k * dt))
+            transported = quat_mul(quat_mul(u_k, src_shift), fib_r)
+            out = out + w_k * transported
+        return out
+
+    def couple_pair(
+        self,
+        ganglion_l: nn.Module,
+        ganglion_r: nn.Module,
+        dt: float = 0.1,
+        strength: float = 0.12,
+        sc_alert: float = 0.0,
+    ) -> Dict[str, float]:
+        """Couple one bilateral twin pair (H_L, H_R) via PV+ GABA_A & L1 GABA_B shunt."""
+        if getattr(ganglion_l.cfg, "manifold", "") != "su2" or getattr(ganglion_r.cfg, "manifold", "") != "su2":
+            return {"pv_r2l": 0.0, "pv_l2r": 0.0, "rho": 0.0}
+        with torch.no_grad():
+            psi_l = ganglion_l.state.to(dtype=torch.float32)
+            psi_r = ganglion_r.state.to(dtype=torch.float32)
+            n = min(psi_l.shape[0], psi_r.shape[0])
+            pl = psi_l[:n]
+            pr = psi_r[:n]
+            act_l = ganglion_l.active_mask[:n].to(dtype=torch.float32)
+            act_r = ganglion_r.active_mask[:n].to(dtype=torch.float32)
+            om_l = ganglion_l.omega_vec[:n, 2].to(dtype=torch.float32)
+            om_r = ganglion_r.omega_vec[:n, 2].to(dtype=torch.float32)
+            om_bar_l = (om_l * act_l).sum() / act_l.sum().clamp(min=1.0)
+            om_bar_r = (om_r * act_r).sum() / act_r.sum().clamp(min=1.0)
+
+            msg_r2l = self.transport_su2(pr, om_r - om_bar_r, direction="r2l", dt=dt)
+            msg_l2r = self.transport_su2(pl, om_l - om_bar_l, direction="l2r", dt=dt)
+
+            norm_l = (pl * pl).sum(dim=-1).clamp(min=1e-6).sqrt()
+            norm_r = (pr * pr).sum(dim=-1).clamp(min=1e-6).sqrt()
+            norm_m_r2l = (msg_r2l * msg_r2l).sum(dim=-1).clamp(min=1e-6).sqrt()
+            norm_m_l2r = (msg_l2r * msg_l2r).sum(dim=-1).clamp(min=1e-6).sqrt()
+
+            rho_r2l = (pl * msg_r2l).sum(dim=-1) / (norm_l * norm_m_r2l + 1e-6)
+            rho_l2r = (pr * msg_l2r).sum(dim=-1) / (norm_r * norm_m_l2r + 1e-6)
+
+            g_pv_r2l = torch.relu(rho_r2l - self.theta_pv)
+            g_pv_l2r = torch.relu(rho_l2r - self.theta_pv)
+
+            if ganglion_l.cp_state != "PNN_LOCKED":
+                step_l = (strength * g_pv_r2l * act_l).unsqueeze(-1) * (msg_r2l - pl)
+                anc_l = ganglion_l.last_anchor[:n].to(dtype=torch.float32) + 0.35 * step_l
+                phi_al = (anc_l * anc_l).sum(dim=-1, keepdim=True).clamp(min=0.04, max=1.0)
+                if not ganglion_l.cfg.subunit_diwd:
+                    anc_l = anc_l / phi_al.sqrt()
+                ganglion_l.last_anchor[:n].copy_(anc_l.to(dtype=ganglion_l.last_anchor.dtype))
+
+            if ganglion_r.cp_state != "PNN_LOCKED":
+                step_r = (strength * g_pv_l2r * act_r).unsqueeze(-1) * (msg_l2r - pr)
+                anc_r = ganglion_r.last_anchor[:n].to(dtype=torch.float32) + 0.35 * step_r
+                phi_ar = (anc_r * anc_r).sum(dim=-1, keepdim=True).clamp(min=0.04, max=1.0)
+                if not ganglion_r.cfg.subunit_diwd:
+                    anc_r = anc_r / phi_ar.sqrt()
+                ganglion_r.last_anchor[:n].copy_(anc_r.to(dtype=ganglion_r.last_anchor.dtype))
+
+            mean_rho = float(0.5 * (rho_r2l.mean().item() + rho_l2r.mean().item()))
+            pv_r2l_m = float(g_pv_r2l.mean().item())
+            pv_l2r_m = float(g_pv_l2r.mean().item())
+            self.last_pv_gate_rl = pv_r2l_m
+            self.last_pv_gate_lr = pv_l2r_m
+            self.callosal_coherence = max(0.0, min(1.0, 0.5 * (mean_rho + 1.0)))
+
+            incoh = max(0.0, 1.0 - self.callosal_coherence)
+            target_shunt_l = min(self.gaba_b_max, incoh * 0.8 + 1.2 * max(0.0, sc_alert))
+            target_shunt_r = min(self.gaba_b_max, incoh * 0.4)
+            self.gaba_b_shunt_l = (1.0 - self.gaba_b_rate) * self.gaba_b_shunt_l + self.gaba_b_rate * target_shunt_l
+            self.gaba_b_shunt_r = (1.0 - self.gaba_b_rate) * self.gaba_b_shunt_r + self.gaba_b_rate * target_shunt_r
+            ganglion_l.gaba_b_shunt = self.gaba_b_shunt_l
+            ganglion_r.gaba_b_shunt = self.gaba_b_shunt_r
+
+            phi_l_m = float((pl * pl).sum(dim=-1).mean().item())
+            phi_r_m = float((pr * pr).sum(dim=-1).mean().item())
+            self.alpha_logic = max(0.05, min(0.95, phi_l_m / max(1e-6, phi_l_m + phi_r_m) + 0.15 * (1.0 - sc_alert) - 0.25 * sc_alert))
+            if self.alpha_logic >= 0.60:
+                self.dominant = "LOGIC"
+            elif self.alpha_logic <= 0.40:
+                self.dominant = "CREATIVE"
+            else:
+                self.dominant = "BALANCED"
+
+            return {
+                "pv_r2l": pv_r2l_m,
+                "pv_l2r": pv_l2r_m,
+                "rho": mean_rho,
+                "gaba_b_l": self.gaba_b_shunt_l,
+                "gaba_b_r": self.gaba_b_shunt_r,
+            }
+
+    def _update_mode(self) -> None:
+        if self.alpha_logic >= 0.56:
+            self.dominant = "LOGIC"
+        elif self.alpha_logic <= 0.44:
+            self.dominant = "CREATIVE"
+        else:
+            self.dominant = "BALANCED"
+
+    def couple_hemispheres(
+        self,
+        pfc_h3_sphere: Holosphere,
+        social_su2_sphere: Holosphere,
+        base_gain: float = 0.24,
+    ) -> Dict[str, float]:
+        """Compatibility hook returning mode-weighted callosal coupling gains."""
+        return {
+            "k_l2c": round(float(base_gain) * self.alpha_logic, 4),
+            "k_c2l": round(float(base_gain) * (1.0 - self.alpha_logic), 4),
+        }
+
+    def step_callosal_bridge(
+        self,
+        pfc_h3_state: Tensor,
+        social_su2_state: Tensor,
+        cb_err: float,
+        mean_uncertainty: float,
+        surprise_spike: bool = False,
+        glial_ood_score: float = 0.0,
+    ) -> Dict[str, float]:
+        """Compatibility modulator exposing DualHemisphereController keys for agent perceive()."""
+        alpha_target = max(
+            0.25,
+            min(
+                0.85,
+                0.78
+                - 0.55 * float(cb_err)
+                - 0.12 * min(2.0, max(0.0, float(mean_uncertainty)))
+                - 0.18 * min(1.5, max(0.0, float(glial_ood_score)))
+                - (0.22 if surprise_spike else 0.0)
+                + float(self.alpha_bias),
+            ),
+        )
+        self.alpha_logic = max(0.25, min(0.85, 0.75 * self.alpha_logic + 0.25 * alpha_target))
+        if self.alpha_logic >= 0.56:
+            self.dominant = "LOGIC"
+        elif self.alpha_logic <= 0.44:
+            self.dominant = "CREATIVE"
+        else:
+            self.dominant = "BALANCED"
+        return {
+            "alpha_logic": round(self.alpha_logic, 4),
+            "callosal_coherence": round(self.callosal_coherence, 4),
+            "beta_mult": round(0.72 + 0.63 * self.alpha_logic, 4),
+            "epistemic_mult": round(1.45 - 0.55 * self.alpha_logic, 4),
+            "noise_mult": round(1.12 - 0.20 * self.alpha_logic, 4),
+            "vocal_temp_mult": round(1.18 - 0.28 * self.alpha_logic, 4),
+        }
+
+    def record_breakthrough(self) -> None:
+        if self.alpha_logic < 0.50:
+            self.creative_breakthroughs += 1
+        else:
+            self.logic_verifications += 1
+
+    def snapshot(self) -> Dict[str, object]:
+        return {
+            "alpha_logic": round(self.alpha_logic, 3),
+            "callosal_coherence": round(self.callosal_coherence, 3),
+            "dominant": self.dominant,
+            "gaba_b_shunt_l": round(self.gaba_b_shunt_l, 4),
+            "gaba_b_shunt_r": round(self.gaba_b_shunt_r, 4),
+            "pv_gate_rl": round(self.last_pv_gate_rl, 4),
+            "pv_gate_lr": round(self.last_pv_gate_lr, 4),
+            "bridge_bytes": self.nbytes,
+            "creative_breakthroughs": int(self.creative_breakthroughs),
+            "logic_verifications": int(self.logic_verifications),
+        }
+
+
+class CoupledExactXAXBPool:
+    """Block-lower-triangular bilateral warm-start pool (Eq. 2.15, ExactXAXB).
+
+    Persists coupled (s_v1, psi_l, psi_r) states across continuous ticks and iterates:
+        T(X_L, X_R; u) = (F_L(X_L, u), F_R(X_R, F_L(X_L, u)))
+    with ZERO cross-feed X_R -> X_L shock. Cold starts run k_cold sweeps; continuous
+    ticks run k_warm = (2, 2) warm iterations.
+    """
+
+    def __init__(self) -> None:
+        self._pool: Dict[str, Tuple[Tensor, Tensor, Tensor]] = {}
+
+    @property
+    def nbytes(self) -> int:
+        total = 0
+        for s_v1, psi_l, psi_r in self._pool.values():
+            total += s_v1.numel() * s_v1.element_size()
+            total += psi_l.numel() * psi_l.element_size()
+            total += psi_r.numel() * psi_r.element_size()
+        return total
+
+    def reset(self, key: str | None = None) -> None:
+        if key is None:
+            self._pool.clear()
+        else:
+            self._pool.pop(key, None)
+
+    def step_functional(
+        self,
+        key: str,
+        u: Tensor,
+        f_l,
+        f_r,
+        *,
+        is_reset: bool = False,
+        k_cold: int = 16,
+        k_warm: tuple[int, int] = (2, 2),
+    ) -> Tuple[Tensor, Tensor, int]:
+        """Run block-lower-triangular ExactXAXB update with persistent (u, x_l, x_r) state."""
+        cold = bool(is_reset) or (key not in self._pool)
+        if cold:
+            x_l = torch.zeros_like(u)
+            x_r = torch.zeros_like(u)
+            iters = int(k_cold)
+            for _ in range(iters):
+                x_l = f_l(x_l, u)
+                x_r = f_r(x_r, x_l)
+            used = iters
+        else:
+            _, prev_l, prev_r = self._pool[key]
+            x_l = prev_l.to(device=u.device, dtype=u.dtype)
+            x_r = prev_r.to(device=u.device, dtype=u.dtype)
+            kl, kr = int(k_warm[0]), int(k_warm[1])
+            for _ in range(kl):
+                x_l = f_l(x_l, u)
+            for _ in range(kr):
+                x_r = f_r(x_r, x_l)
+            used = kl + kr
+        self._pool[key] = (u.detach().clone(), x_l.detach().clone(), x_r.detach().clone())
+        return x_l, x_r, used
+
+    def step_coupled_ganglia(
+        self,
+        key: str,
+        ganglion_l: Holosphere,
+        ganglion_r: Holosphere,
+        *,
+        bridge: BilateralCallosalBridge | None = None,
+        gamma_l: float | None = None,
+        gamma_r: float | None = None,
+        j_mult: float = 1.0,
+        sc_alert: float = 0.0,
+        sc_popout: bool = False,
+        is_reset: bool = False,
+        k_cold: int = 8,
+        k_warm: tuple[int, int] = (2, 2),
+    ) -> int:
+        """Advance bilateral (H_L, H_R) twins via ExactXAXB without H_R -> H_L shock."""
+        cold = bool(is_reset) or (key not in self._pool)
+        kl, kr = (int(k_cold), int(k_cold)) if cold else (int(k_warm[0]), int(k_warm[1]))
+        with torch.no_grad():
+            if not cold:
+                _, pl_c, pr_c = self._pool[key]
+                ganglion_l.state.copy_(pl_c.to(device=ganglion_l.state.device, dtype=ganglion_l.state.dtype))
+                ganglion_r.state.copy_(pr_c.to(device=ganglion_r.state.device, dtype=ganglion_r.state.dtype))
+
+            s_v1 = ganglion_l.last_anchor.detach().clone()
+            g_l = ganglion_l.cfg.gamma if gamma_l is None else float(gamma_l)
+            g_r = ganglion_r.cfg.gamma if gamma_r is None else float(gamma_r)
+
+            # Block-lower-triangular: advance H_L independently of H_R (0 cross-stage shock)
+            if ganglion_l.cp_state != "PNN_LOCKED":
+                psi_l = ganglion_l.state
+                for _ in range(kl):
+                    psi_l, _ = ganglion_l.step(
+                        state=psi_l,
+                        anchor=ganglion_l.last_anchor,
+                        gamma_override=g_l,
+                        j_scale=j_mult,
+                        sc_popout=sc_popout,
+                    )
+                ganglion_l.state.copy_(psi_l.detach())
+            else:
+                psi_l = ganglion_l.state
+
+            # Unidirectional H_L -> H_R coupling via phase-preserving callosal sheaf transport
+            anc_r = ganglion_r.last_anchor
+            if bridge is not None and ganglion_l.cfg.manifold == "su2" and ganglion_r.cfg.manifold == "su2":
+                n_s = min(psi_l.shape[0], anc_r.shape[0])
+                act_l = ganglion_l.active_mask[:n_s].to(dtype=torch.float32)
+                om_l = ganglion_l.omega_vec[:n_s, 2].to(dtype=torch.float32)
+                om_bar_l = (om_l * act_l).sum() / act_l.sum().clamp(min=1.0)
+                msg_l2r = bridge.transport_su2(
+                    psi_l[:n_s].to(dtype=torch.float32),
+                    om_l - om_bar_l,
+                    direction="l2r",
+                    dt=ganglion_l.cfg.dt,
+                )
+                anc_r = anc_r.clone()
+                if sc_alert > 0.0:
+                    anc_r[:n_s] = (1.0 - 0.15 * sc_alert) * anc_r[:n_s] + (0.15 * sc_alert) * msg_l2r.to(dtype=anc_r.dtype)
+                else:
+                    anc_r[:n_s] = 0.90 * anc_r[:n_s] + 0.10 * msg_l2r.to(dtype=anc_r.dtype)
+
+            if ganglion_r.cp_state != "PNN_LOCKED":
+                psi_r = ganglion_r.state
+                for _ in range(kr):
+                    psi_r, _ = ganglion_r.step(
+                        state=psi_r,
+                        anchor=anc_r,
+                        gamma_override=g_r,
+                        j_scale=j_mult,
+                    )
+                ganglion_r.state.copy_(psi_r.detach())
+            else:
+                psi_r = ganglion_r.state
+
+            self._pool[key] = (s_v1, psi_l.detach().clone(), psi_r.detach().clone())
+        return kl + kr
+
+
+__all__ = ["HemisphereMode", "DualHemisphereController", "BilateralCallosalBridge", "CoupledExactXAXBPool"]

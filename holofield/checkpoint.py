@@ -178,6 +178,19 @@ def _serialize_brain(brain: MarmosetBrain) -> Dict[str, object]:
         }
 
     return {
+        "bilateral_v4": bool(getattr(brain, "bilateral_v4", False)),
+        "ganglia_r": {
+            gn: {
+                "state": _tensor_to_json(gr.state),
+                "last_anchor": _tensor_to_json(gr.last_anchor),
+                "slot_state": _tensor_to_json(gr.slot_state),
+                "slot_age": _tensor_to_json(gr.slot_age),
+                "nmda_survival": _tensor_to_json(gr.nmda_survival),
+                "j_sparse": _tensor_to_json(gr.j_sparse),
+                "w_out": _tensor_to_json(gr.w_out),
+            }
+            for gn, gr in getattr(brain, "ganglia_r", {}).items()
+        },
         "position": [float(x) for x in brain.position],
         "drives": {
             "hunger": float(brain.drives.hunger),
@@ -442,6 +455,20 @@ def _restore_brain(brain: MarmosetBrain, data: Dict[str, object]) -> None:
                     vt = _tensor_from_json(vd)
                     if vt.shape == sd[vk].shape:
                         sd[vk].copy_(vt)
+
+    gr_data = data.get("ganglia_r")
+    if isinstance(gr_data, dict) and getattr(brain, "ganglia_r", None):
+        with torch.no_grad():
+            for gn, gd in gr_data.items():
+                gr = brain.ganglia_r.get(gn)
+                if gr is None or not isinstance(gd, dict):
+                    continue
+                for key in ("state", "last_anchor", "slot_state", "slot_age", "nmda_survival", "j_sparse", "w_out"):
+                    if key in gd:
+                        t_v = _tensor_from_json(gd[key])
+                        dst = getattr(gr, key)
+                        if t_v.shape == dst.shape:
+                            dst.copy_(t_v.to(device=dst.device, dtype=dst.dtype))
 
 
 def _serialize_agent(agent: AutonomousMarmosetAgent) -> Dict[str, object]:

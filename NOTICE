@@ -198,6 +198,18 @@ Conceptual & Scientific Attribution:
     and Jung-Beeman, M. (2005, Trends Cogn. Sci. 9:512-518,
     doi:10.1016/j.tics.2005.09.009) — bi-hemispheric fine/coarse coding and
     callosal integration (deferred Phase 3 roadmap).
+  - Korobochka (@cirnosad) (2025-2026): "Relativistic Soliton Mechanics",
+    "Quantum Mechanics from the Schwinger Limit: A Wave-Based Construction",
+    the SpinorFlow reference architecture, and evaccorp/HexODE (Dec 29, 2026,
+    LicenseRef-MITNC-1.0 — cited strictly as clean-room mathematical and
+    spectroscopic literature; zero source code, PTX, or weights copied).
+  - Landau, L. D., & Lifshitz, E. M. (1935); Gilbert, T. L. (2004);
+    Dzyaloshinskii, I. (1958); Moriya, T. (1960); Bogdanov, A. N., &
+    Yablonskii, D. A. (1989); Marchenko, V. A., & Pastur, L. A. (1967);
+    Dettmers, T., et al. (NeurIPS 2023, QLoRA NF4) — clean-room mathematical
+    literature supporting Holofield v4.0 Sprint Q7 (chiral DM/LLG exchange,
+    variational rational quartic stabilization, Marchenko-Pastur cross-
+    alignment falsification, and group-32 NF4 packing).
   - NVIDIA Warp (https://github.com/NVIDIA/warp, Apache-2.0) — planned
     Phase 2/3 differentiable GPU world-simulation and wp.quat/wp.tile kernel
     tooling.

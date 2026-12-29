@@ -325,6 +325,30 @@ class CriticalPeriodController:
             return 0.25 * base_eta
         return base_eta
 
+    def cascade_brain(
+        self,
+        brain: object,
+        surprise_map: Dict[str, float] | None = None,
+        procrustes_err: float = 0.0,
+    ) -> Dict[str, str]:
+        """Cascade PRE -> OPEN -> PNN_LOCKED hierarchically across ALL bilateral ganglia."""
+        smap = surprise_map or {}
+        states: Dict[str, str] = {}
+        # Update Layer 0 -> 3 across main/H_L ganglia
+        specs = getattr(brain, "specs", [])
+        ganglia = getattr(brain, "ganglia", {})
+        ganglia_r = getattr(brain, "ganglia_r", {})
+        for spec in sorted(specs, key=lambda sp: sp.layer):
+            g = ganglia.get(spec.name)
+            if g is None:
+                continue
+            surp = float(smap.get(spec.name, 0.2))
+            states[spec.name] = self.update(g, ema_surprise=surp, procrustes_err=procrustes_err)
+            gr = ganglia_r.get(spec.name)
+            if gr is not None:
+                states[f"{spec.name}_r"] = self.update(gr, ema_surprise=surp, procrustes_err=procrustes_err)
+        return states
+
 
 __all__ = [
     "dual_gradmax_init",

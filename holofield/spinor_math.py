@@ -411,6 +411,274 @@ def baoab_step_su2(
     return q_next, v_next, eq_res
 
 
+# Exact rational-norm LPS 4-square prime quaternion rotors (||u_p||^2 == 1, 0 sqrt).
+LPS_PRIME_ROTORS: Dict[int, Tuple[float, float, float, float]] = {
+    1: (1.0, 0.0, 0.0, 0.0),
+    -1: (1.0, 0.0, 0.0, 0.0),
+    3: (-1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0, 0.0),
+    -3: (-1.0 / 3.0, -2.0 / 3.0, -2.0 / 3.0, 0.0),
+    5: (3.0 / 5.0, 4.0 / 5.0, 0.0, 0.0),
+    -5: (3.0 / 5.0, -4.0 / 5.0, 0.0, 0.0),
+}
+
+
+def jia_clamp_cayley_vec(w: Tensor) -> Tensor:
+    """Zero-SFU rational Jia step-angle clamp enforcing ||w||^2 <= 1.0 (|theta| <= pi/2 < pi)."""
+    w2 = (w * w).sum(dim=-1, keepdim=True)
+    scale = torch.where(w2 > 1.0, 2.0 / (1.0 + w2), torch.ones_like(w2))
+    return w * scale
+
+
+def prime_ligament_field_su2(
+    psi: Tensor,
+    active_mask: Tensor,
+    prime_arch_gain: float = 0.0,
+) -> Tensor:
+    """Odd-width {+/-1, +/-3, +/-5} LPS 4-square prime-ligament chord stencil on (B, N, 4)."""
+    if prime_arch_gain <= 0.0 or psi.shape[1] < 6:
+        return torch.zeros_like(psi)
+    n_max = psi.shape[1]
+    act = active_mask.to(device=psi.device, dtype=psi.dtype).view(1, n_max, 1)
+    out = torch.zeros_like(psi)
+    for offset in (1, -1, 3, -3, 5, -5):
+        # Gather neighbor j = (i + offset) mod n_max -> roll by -offset along dim=1
+        nb = torch.roll(psi, shifts=-offset, dims=1)
+        nb_act = torch.roll(act, shifts=-offset, dims=1)
+        if abs(offset) == 1:
+            rot_nb = nb
+        else:
+            u = torch.tensor(LPS_PRIME_ROTORS[offset], device=psi.device, dtype=psi.dtype)
+            rot_nb = quat_mul(u.view(1, 1, 4), nb)
+        out = out + (prime_arch_gain * nb_act) * rot_nb
+    return out
+
+
+def chiral_dm_field_s2(s: Tensor, dm_gain: float = 0.0) -> Tensor:
+    """Conservative chiral Dzyaloshinskii-Moriya (DM) cross-product field (0 SFUs, 6 FMAs/bond).
+
+    Supports:
+      - 1D ring `(..., N, 3)`: odd-offset bonds k in {1, 3} with D_1=(0,0,g), D_3=(0.5g,0,0).
+      - 2D spatial spin field `BC3HW` `(B, C, 3, H, W)`: odd 3x3 Rashba/Neel stencil with
+        D_+x=(0, g, 0) along W and D_+y=(-g, 0, 0) along H.
+    Exact negative gradient of H_DM = sum D_ij . (S_i x S_j).
+    """
+    g = float(dm_gain)
+    if g == 0.0:
+        return torch.zeros_like(s)
+    if s.dim() == 5 and s.shape[2] == 3:
+        # 2D BC3HW spatial field: B, C, 3, H, W
+        dx = torch.roll(s, shifts=-1, dims=4) - torch.roll(s, shifts=1, dims=4)
+        dy = torch.roll(s, shifts=-1, dims=3) - torch.roll(s, shifts=1, dims=3)
+        # D_+x = (0, g, 0) => D_+x x dx = (g * dx_z, 0, -g * dx_x)
+        # D_+y = (-g, 0, 0) => D_+y x dy = (0, g * dy_z, -g * dy_y)
+        bx = g * dx[:, :, 2]
+        by = g * dy[:, :, 2]
+        bz = -g * (dx[:, :, 0] + dy[:, :, 1])
+        return torch.stack((bx, by, bz), dim=2)
+    # 1D ring (..., N, 3)
+    n_sites = s.shape[-2]
+    d1 = torch.roll(s, shifts=-1, dims=-2) - torch.roll(s, shifts=1, dims=-2)
+    # D_1 = (0, 0, g) => D_1 x d1 = (-g * d1_y, g * d1_x, 0)
+    bx = -g * d1[..., 1]
+    by = g * d1[..., 0]
+    bz = torch.zeros_like(bx)
+    if n_sites >= 4:
+        g3 = 0.5 * g
+        d3 = torch.roll(s, shifts=-3, dims=-2) - torch.roll(s, shifts=3, dims=-2)
+        # D_3 = (g3, 0, 0) => D_3 x d3 = (0, -g3 * d3_z, g3 * d3_y)
+        by = by - g3 * d3[..., 2]
+        bz = bz + g3 * d3[..., 1]
+    return torch.stack((bx, by, bz), dim=-1)
+
+
+def chiral_dm_field_su2(psi: Tensor, active_mask: Tensor, dm_gain: float = 0.0) -> Tensor:
+    """Conservative chiral DM exchange on odd-offset SU(2) neighbors (B, N, 4), 0 SFUs."""
+    g = float(dm_gain)
+    if g == 0.0 or psi.shape[1] < 4:
+        return torch.zeros_like(psi)
+    act = active_mask.to(device=psi.device, dtype=psi.dtype).view(1, psi.shape[1], 1)
+    p_act = psi * act
+    # Odd offset k = 1: D_1 = (0, 0, g) on imaginary components (x, y, z) = indices (1, 2, 3)
+    d1 = torch.roll(p_act, shifts=-1, dims=1) - torch.roll(p_act, shifts=1, dims=1)
+    bx = -g * d1[..., 2]
+    by = g * d1[..., 1]
+    bz = torch.zeros_like(bx)
+    # Odd offset k = 3: D_3 = (0.5*g, 0, 0)
+    g3 = 0.5 * g
+    d3 = torch.roll(p_act, shifts=-3, dims=1) - torch.roll(p_act, shifts=3, dims=1)
+    by = by - g3 * d3[..., 3]
+    bz = bz + g3 * d3[..., 2]
+    bw = torch.zeros_like(bx)
+    return torch.stack((bw, bx, by, bz), dim=-1)
+
+
+def variational_phi4_log_energy(
+    x: Tensor,
+    g_mat: Tensor,
+    u_mat: Tensor,
+    kappa: Tensor | float,
+    alpha: float = 0.15,
+) -> Tensor:
+    """Exact logarithmic-quartic Ginzburg-Landau potential Phi_4^log(x) (Eq. 2.14)."""
+    a = max(1e-8, float(alpha))
+    gx = x @ g_mat.transpose(-1, -2)
+    ux = x @ u_mat.transpose(-1, -2)
+    q4 = (gx * gx) * (ux * ux)
+    return (torch.log1p(a * kappa * q4) / (4.0 * a)).sum(dim=-1)
+
+
+def variational_phi4_log_force(
+    x: Tensor,
+    g_mat: Tensor,
+    u_mat: Tensor,
+    kappa: Tensor | float,
+    alpha: float = 0.15,
+) -> Tensor:
+    """Zero-SFU exact conservative -grad Phi_4^log(x) (Eq. 2.14; 0 rsqrtf, 0 logf, J = J^T)."""
+    a = max(0.0, float(alpha))
+    gx = x @ g_mat.transpose(-1, -2)
+    ux = x @ u_mat.transpose(-1, -2)
+    q4 = (gx * gx) * (ux * ux)
+    coeff = (kappa * gx * ux) / (2.0 * (1.0 + a * kappa * q4))
+    return -((coeff * ux) @ g_mat + (coeff * gx) @ u_mat)
+
+
+def rational_phi4_stabilizer(x: Tensor, kappa: float = 1.0, alpha: float = 1.0) -> Tensor:
+    """Zero-SFU rational saturating cubic restoring force -k ||x||^2 x / (1 + a k ||x||^2).
+
+    At alpha=1.0, the Euler step x + F(x) == x / (1 + kappa ||x||^2), strictly positive and
+    contractive for every spike amplitude and kappa >= 0 (0 period-2 sign-flip overshoots).
+    """
+    k = max(0.0, float(kappa))
+    if k == 0.0:
+        return torch.zeros_like(x)
+    a = max(0.0, float(alpha))
+    x2 = (x * x).sum(dim=-1, keepdim=True)
+    return -x * ((k * x2) / (1.0 + a * k * x2))
+
+
+def spinor_phi4_log_force(psi: Tensor, kappa: float = 0.0, alpha: float = 1.0) -> Tensor:
+    """Zero-SFU pairwise -grad Phi_4^log on float4 spinor pairs (psi_0,psi_1) and (psi_2,psi_3)."""
+    k = max(0.0, float(kappa))
+    if k == 0.0:
+        return torch.zeros_like(psi)
+    a = max(0.0, float(alpha))
+    g1, u1, g2, u2 = psi[..., 0], psi[..., 1], psi[..., 2], psi[..., 3]
+    c1 = (-0.5 * k * g1 * u1) / (1.0 + a * k * (g1 * g1) * (u1 * u1))
+    c2 = (-0.5 * k * g2 * u2) / (1.0 + a * k * (g2 * g2) * (u2 * u2))
+    return torch.stack((c1 * u1, c1 * g1, c2 * u2, c2 * g2), dim=-1)
+
+
+def diwd_quadrature_step_su2(
+    psi: Tensor,
+    anchor: Tensor,
+    src_idx: Tensor,
+    j_sparse: Tensor,
+    active_mask: Tensor,
+    omega_z: Tensor,
+    *,
+    bus_apical: Tensor | None = None,
+    eta_bus: Tensor | None = None,
+    dt: float = 0.1,
+    gamma: float = 0.25,
+    lambda_anc: float = 0.65,
+    j_scale: float = 1.0,
+    g_winfree: float = 0.0,
+    g_bac: float = 0.0,
+    d_base: float = 0.0,
+    wk_kappa: float = 0.0,
+    gaba_b_shunt: float = 0.0,
+    omega_bar: float = 0.0,
+    prime_arch_gain: float = 0.0,
+    dm_gain: float = 0.0,
+    phi4_kappa: float = 0.0,
+    phi4_alpha: float = 1.0,
+    include_fiber: bool = True,
+    sc_popout: bool = False,
+) -> Tensor:
+    """Single zero-SFU two-stage DIWD sub-unit SU(2) quadrature step (host parity with CUDA).
+
+    Matches su2_diwd_quadrature_kernel bit-for-bit up to FP32 rounding:
+    - Stage I: Unitary SU(2) interference + odd-width LPS prime ligaments + optional chiral DM
+      cross-product exchange + optional zero-SFU rational -grad Phi_4^log stabilizer + Winfree
+      conjugate anchor + causal-asymmetric L5 BAC (0 burst at Psi == 0) + rational Jia clamp
+      (w^2 <= 1) + left Cayley rotor + demodulated right U(1) fiber rotor.
+    - Stage II: Cnoidal-WK-Anselmi radial quadrature with single-division Halley/Pade sqrt
+      (or 3 scalar sub-steps for 1-tick exogenous SC reflex pop-out 0.04 -> 0.99998).
+    """
+    squeeze = False
+    if psi.dim() == 2:
+        psi = psi.unsqueeze(0)
+        anchor = anchor.unsqueeze(0)
+        if bus_apical is not None:
+            bus_apical = bus_apical.unsqueeze(0)
+        if eta_bus is not None and eta_bus.dim() == 1:
+            eta_bus = eta_bus.unsqueeze(0)
+        squeeze = True
+
+    B, N_max, _ = psi.shape
+    F = src_idx.shape[1]
+    src_flat = src_idx.to(device=psi.device, dtype=torch.int64).reshape(-1)
+    act = active_mask.to(device=psi.device, dtype=psi.dtype)
+    j_eff = (j_sparse.to(device=psi.device, dtype=psi.dtype) * j_scale) * act[src_idx.to(device=psi.device, dtype=torch.int64)]
+    nb = psi[:, src_flat, :].view(B, N_max, F, 4)
+    h_tot = lambda_anc * anchor + (j_eff.view(1, N_max, F, 1) * nb).sum(dim=2)
+
+    if prime_arch_gain > 0.0 and N_max >= 6:
+        h_tot = h_tot + prime_ligament_field_su2(psi, act, prime_arch_gain=prime_arch_gain)
+
+    if dm_gain != 0.0 and N_max >= 4:
+        h_tot = h_tot + chiral_dm_field_su2(psi, act, dm_gain=dm_gain)
+
+    if phi4_kappa > 0.0:
+        h_tot = h_tot + spinor_phi4_log_force(psi, kappa=phi4_kappa, alpha=phi4_alpha)
+
+    if g_winfree != 0.0:
+        h_tot = h_tot + g_winfree * quat_conj(anchor)
+
+    if g_bac != 0.0 and bus_apical is not None:
+        apical = bus_apical.to(device=psi.device, dtype=psi.dtype)
+        phi_cur = (psi * psi).sum(dim=-1, keepdim=True)
+        apical_e = (apical * apical).sum(dim=-1, keepdim=True)
+        bac_scale = g_bac * phi_cur * (1.0 + 3.5 * apical_e)
+        h_tot = h_tot + bac_scale * apical
+
+    trq = quat_im(quat_mul(h_tot, quat_conj(psi)))
+    w = jia_clamp_cayley_vec((0.5 * dt * gamma) * trq)
+    rotor_l = cayley_su2(w)
+    psi = quat_mul(rotor_l, psi)
+
+    if include_fiber:
+        delta_oz = omega_z.to(device=psi.device, dtype=psi.dtype) - float(omega_bar)
+        rf = cayley_fiber_rotor(0.5 * delta_oz * dt).view(1, N_max, 4)
+        psi = quat_mul(psi, rf)
+
+    # Stage II: zero-SFU radial quadrature update
+    phi = (psi * psi).sum(dim=-1, keepdim=True).clamp(min=0.04, max=1.0)
+    if sc_popout:
+        for _ in range(3):
+            sc = (phi + 3.0) / (3.0 * phi + 1.0)
+            psi = psi * sc
+            phi = phi * sc * sc
+    else:
+        eta = (
+            eta_bus.to(device=psi.device, dtype=psi.dtype).view(B, N_max, 1)
+            if eta_bus is not None
+            else 0.0
+        )
+        inv_shunt = 1.0 / (1.0 + max(0.0, float(gaba_b_shunt)))
+        w_quad = phi * (1.0 - phi)
+        d_eff = d_base * (1.0 + wk_kappa * w_quad) * inv_shunt
+        d_phi = dt * d_eff * w_quad * (2.0 * phi - 1.0 + eta)
+        if phi4_kappa > 0.0:
+            d_phi = d_phi / (1.0 + max(0.0, float(phi4_alpha)) * float(phi4_kappa) * phi * phi)
+        phi_new = (phi + d_phi).clamp(min=0.04, max=1.0)
+        scale = (phi + 3.0 * phi_new) / (3.0 * phi + phi_new)
+        psi = psi * scale
+
+    return psi.squeeze(0) if squeeze else psi
+
+
 __all__ = [
     "quat_conj",
     "quat_im",
@@ -438,4 +706,14 @@ __all__ = [
     "wk_stiffening_factor",
     "baoab_step_s2",
     "baoab_step_su2",
+    "LPS_PRIME_ROTORS",
+    "jia_clamp_cayley_vec",
+    "prime_ligament_field_su2",
+    "chiral_dm_field_s2",
+    "chiral_dm_field_su2",
+    "variational_phi4_log_energy",
+    "variational_phi4_log_force",
+    "rational_phi4_stabilizer",
+    "spinor_phi4_log_force",
+    "diwd_quadrature_step_su2",
 ]

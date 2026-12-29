@@ -411,6 +411,7 @@ class S2ConvStage(nn.Module):
         use_dilated_wave: bool = False,
         use_mean_field: bool = False,
         use_mono_kernel: bool = False,
+        dm_gain: float = 0.0,
         seed: int = 17,
     ) -> None:
         super().__init__()
@@ -425,6 +426,7 @@ class S2ConvStage(nn.Module):
         self.use_dilated_wave = bool(use_dilated_wave)
         self.use_mean_field = bool(use_mean_field)
         self.use_mono_kernel = bool(use_mono_kernel)
+        self.dm_gain = float(dm_gain)
 
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(seed)
@@ -484,6 +486,7 @@ class S2ConvStage(nn.Module):
         use_mono = (
             self.use_mono_kernel
             and use_cuda
+            and (self.dm_gain == 0.0)
             and (s_init_bc3hw is None)
             and (
                 (C <= 6 and (H * W) <= 144 and (C * H * W) <= 768)
@@ -537,6 +540,10 @@ class S2ConvStage(nn.Module):
                 g_wk = fused_s2_wk_edef(s, self.wk_kappa)
                 ex_d = F.conv2d(s_nchw, ex_dw_w, padding=dil, dilation=dil, groups=self.d_spin)
                 ex = F.conv2d(ex_d, ex_pw_w).view(B, C, 3, H, W)
+                if self.dm_gain != 0.0:
+                    from holofield.spinor_math import chiral_dm_field_s2
+
+                    ex = ex + chiral_dm_field_s2(s, dm_gain=self.dm_gain)
                 s, v, h_eff, tens_full = fused_s2_baoab_tick(
                     s, v, he_eff, ex, aniso_p, bias_p, g_wk, dt, self.mu, damp
                 )
@@ -567,6 +574,10 @@ class S2ConvStage(nn.Module):
                     if quantize
                     else F.conv2d(ex_d, ex_pw_w).view(B, C, 3, H, W)
                 )
+                if self.dm_gain != 0.0:
+                    from holofield.spinor_math import chiral_dm_field_s2
+
+                    ex = ex + chiral_dm_field_s2(s, dm_gain=self.dm_gain)
 
                 h_raw = he_eff + bias_p + aniso_p * s + g_wk * ex
                 h_eff, tens_full = _glial_bc3hw(h_raw)
@@ -654,6 +665,7 @@ class BinocularS2VisualCortex(nn.Module):
         use_cl30_stereo: bool = False,
         use_boundary_ste: bool = False,
         enable_ipc_jfb: bool = False,
+        multi_peak_collapse: bool = False,
         seed: int = 37,
     ) -> None:
         super().__init__()
@@ -671,6 +683,7 @@ class BinocularS2VisualCortex(nn.Module):
         self.use_cl30_stereo = bool(use_cl30_stereo)
         self.use_boundary_ste = bool(use_boundary_ste)
         self.enable_ipc_jfb = bool(enable_ipc_jfb)
+        self.multi_peak_collapse = bool(multi_peak_collapse)
         d0 = self.c0 * 3
         d1 = self.c1 * 3
 
@@ -925,9 +938,14 @@ class BinocularS2VisualCortex(nn.Module):
         lb = self.loc_head.bias.detach() if quantize else self.loc_head.bias
         loc_logits = F.conv2d(qs2(s2_nchw), lw, lb).view(B, len(VISION_CLASSES), 36)
         loc_probs = torch.softmax(loc_logits, dim=-1)
-        bx = (loc_probs * self.grid_x).sum(dim=-1)
-        by = (loc_probs * self.grid_y).sum(dim=-1)
-        bearing_xy = torch.stack([bx, by], dim=-1)  # strictly in [-1, 1]
+        peak_info: Optional[Dict[str, Tensor]] = None
+        if self.multi_peak_collapse and not self.training:
+            peak_info = collapse_spatial_peaks(loc_probs, self.grid_x, self.grid_y, top_m=3)
+            bearing_xy = peak_info["collapsed_xy"]
+        else:
+            bx = (loc_probs * self.grid_x).sum(dim=-1)
+            by = (loc_probs * self.grid_y).sum(dim=-1)
+            bearing_xy = torch.stack([bx, by], dim=-1)  # strictly in [-1, 1]
 
         rw = qf(self.readout.weight.detach() if quantize else self.readout.weight) if (quantize or use_ste) else self.readout.weight
         rb = self.readout.bias.detach() if quantize else self.readout.bias
@@ -957,7 +975,7 @@ class BinocularS2VisualCortex(nn.Module):
             ).detach().view(2 * B, self.c0, 3, 12, 12).sum(dim=2).mean(dim=(1, 2, 3))
             wk_edef_ps = 0.5 * (s0_diff_sq[:B] + s0_diff_sq[B:])
 
-        return {
+        out_dict: Dict[str, object] = {
             "s0_l": s0_l,
             "s0_r": s0_r,
             "s1_l": s0_l,  # alias for connectome V1-L anchor & compat
@@ -984,6 +1002,11 @@ class BinocularS2VisualCortex(nn.Module):
             "eq_loss": (eq0 + eq1 + eq2) / 3.0,
             "fp_loss": (fp0 + fp1 + fp2) / 3.0,
         }
+        if peak_info is not None:
+            out_dict["top_peaks"] = peak_info["top_peaks"]
+            out_dict["bimodal_entropy"] = peak_info["bimodal_entropy"]
+            out_dict["spatial_p_abstain"] = peak_info["spatial_p_abstain"]
+        return out_dict
 
     def online_visual_update(
         self,
@@ -1453,12 +1476,94 @@ def quantize_visual_cortex_w8a8(
         }
 
 
+def collapse_spatial_peaks(
+    loc_probs: Tensor,
+    grid_x: Tensor,
+    grid_y: Tensor,
+    top_m: int = 3,
+    min_sep: float = 0.35,
+    gamma_0: float = 0.08,
+) -> Dict[str, Tensor]:
+    """Parameter-free 3x3 NMS + Born/hazard spatial peak collapse (0 midpoint wall hits!).
+
+    Args:
+        loc_probs: (B, C, N_cells) spatial softmax map where N_cells = H * H.
+        grid_x, grid_y: (1, 1, N_cells) normalized bearing coordinates in [-1, 1].
+    Returns dict with:
+        - collapsed_xy: (B, C, 2) winning real mode coordinates (never midpoint-averaged).
+        - top_peaks: (B, C, top_m, 3) packed (prob, x, y) for top distinct spatial modes.
+        - bimodal_entropy: (B, C) entropy over top-2 distinct modes in [0, ln(2)].
+        - spatial_p_abstain: (B, C) competing-hazard abstention (>0.45 on symmetric twins).
+    """
+    bsz, n_cls, n_cells = loc_probs.shape
+    side = max(1, int(math.isqrt(n_cells)))
+    if side * side != n_cells:
+        side = n_cells
+        probs_2d = loc_probs.view(bsz * n_cls, 1, 1, n_cells)
+    else:
+        probs_2d = loc_probs.view(bsz * n_cls, 1, side, side)
+
+    local_max = F.max_pool2d(probs_2d, kernel_size=3, stride=1, padding=1)
+    is_peak = (probs_2d >= local_max - 1e-7).to(dtype=loc_probs.dtype)
+    peak_scores = (probs_2d * is_peak).view(bsz, n_cls, n_cells)
+
+    gx = grid_x.reshape(1, 1, n_cells).to(device=loc_probs.device, dtype=loc_probs.dtype)
+    gy = grid_y.reshape(1, 1, n_cells).to(device=loc_probs.device, dtype=loc_probs.dtype)
+
+    # Greedy distinct-mode suppression ensures mode 2 is spatially separated from mode 1
+    rem = peak_scores.clone()
+    # Fallback to raw probabilities if plateau leaves all-zero peak map
+    raw_fallback = loc_probs.clone()
+    empty_mask = rem.sum(dim=-1, keepdim=True) <= 1e-12
+    rem = torch.where(empty_mask, raw_fallback, rem)
+
+    peaks_p: List[Tensor] = []
+    peaks_x: List[Tensor] = []
+    peaks_y: List[Tensor] = []
+    min_sep_sq = float(min_sep) * float(min_sep)
+    for _ in range(max(2, int(top_m))):
+        p_best, idx_best = rem.max(dim=-1, keepdim=True)  # (B, C, 1)
+        x_best = torch.gather(gx.expand(bsz, n_cls, n_cells), dim=-1, index=idx_best)
+        y_best = torch.gather(gy.expand(bsz, n_cls, n_cells), dim=-1, index=idx_best)
+        peaks_p.append(p_best.squeeze(-1))
+        peaks_x.append(x_best.squeeze(-1))
+        peaks_y.append(y_best.squeeze(-1))
+        dx = gx - x_best
+        dy = gy - y_best
+        too_close = (dx * dx + dy * dy) < min_sep_sq
+        rem = rem.masked_fill(too_close, 0.0)
+
+    p_stack = torch.stack(peaks_p[:top_m], dim=-1)
+    x_stack = torch.stack(peaks_x[:top_m], dim=-1)
+    y_stack = torch.stack(peaks_y[:top_m], dim=-1)
+    top_peaks = torch.stack([p_stack, x_stack, y_stack], dim=-1)  # (B, C, top_m, 3)
+
+    p1 = peaks_p[0].clamp(min=0.0)
+    p2 = peaks_p[1].clamp(min=0.0)
+    pair_sum = (p1 + p2).clamp(min=1e-12)
+    q1 = (p1 / pair_sum).clamp(min=1e-9, max=1.0 - 1e-9)
+    q2 = (p2 / pair_sum).clamp(min=1e-9, max=1.0 - 1e-9)
+    bimodal_entropy = -(q1 * torch.log(q1) + q2 * torch.log(q2))
+    # Competing-hazard margin abstention: near 1.0 when p1 ~= p2 (symmetric twin tie),
+    # near gamma_0 / (p1 + gamma_0) when unimodal.
+    margin = (p1 - p2).clamp(min=0.0)
+    spatial_p_abstain = (1.0 - margin / (pair_sum + float(gamma_0))).clamp(0.0, 1.0)
+    collapsed_xy = torch.stack([peaks_x[0], peaks_y[0]], dim=-1)
+    return {
+        "collapsed_xy": collapsed_xy,
+        "top_peaks": top_peaks,
+        "bimodal_entropy": bimodal_entropy,
+        "spatial_p_abstain": spatial_p_abstain,
+    }
+
+
 __all__ = [
     "VISION_CLASSES",
     "encode_rgb_b64",
     "render_binocular_eye_views",
     "generate_gpu_binocular_batch",
     "quantize_visual_cortex_w8a8",
+    "collapse_spatial_peaks",
     "S2ConvStage",
     "KadanoffS2Stage",
     "S2iPCJFBAdapter",

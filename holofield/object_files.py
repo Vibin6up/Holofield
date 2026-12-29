@@ -208,6 +208,75 @@ class ObjectFileBank:
         self.slots[i, SL_VOE] = voe
         return voe
 
+    def upsert_associative(
+        self,
+        sortal_id: int,
+        pos_3d: Tensor | Tuple[float, float, float],
+        *,
+        color_opp: Optional[Tensor | Tuple[float, float, float]] = None,
+        extent_3d: Optional[Tensor | Tuple[float, float, float]] = None,
+        confidence: float = 1.0,
+        regime: float = REGIME_VISIBLE,
+        match_radius: float = 0.35,
+        dt: float = 0.05,
+    ) -> Tuple[int, float]:
+        """Multi-instance associative upsert (same class at distinct bearings -> distinct slots!).
+
+        Keeps self.slots shape (max_slots, 32) FP32 exact (2,048 B @ 16 slots).
+        Returns (slot_idx, voe_surprise).
+        """
+        p_new = torch.as_tensor(pos_3d, device=self.device, dtype=torch.float32)
+        c_new = (
+            torch.as_tensor(color_opp, device=self.device, dtype=torch.float32)
+            if color_opp is not None
+            else None
+        )
+        sid = float(int(sortal_id))
+        best_match = -1
+        best_dist = float(match_radius)
+        empty_idx = -1
+        stalest_idx = 0
+        stalest_score = 1e9
+
+        for i in range(self.max_slots):
+            reg = float(self.slots[i, SL_REGIME].item())
+            if reg == REGIME_EMPTY:
+                if empty_idx < 0:
+                    empty_idx = i
+                continue
+            conf_i = float(self.slots[i, SL_CONF].item())
+            age_i = float(self.slots[i, SL_AGE].item())
+            fresh = conf_i - 0.01 * age_i
+            if fresh < stalest_score:
+                stalest_score = fresh
+                stalest_idx = i
+            if float(self.slots[i, SL_SORTAL].item()) != sid:
+                continue
+            dist = float((self.slots[i, SL_POS] - p_new).norm().item())
+            if dist <= best_dist:
+                if c_new is not None:
+                    c_old = self.slots[i, SL_COL]
+                    c_cos = float(
+                        ((c_old * c_new).sum() / (c_old.norm().clamp_min(1e-6) * c_new.norm().clamp_min(1e-6))).item()
+                    )
+                    if c_cos < 0.35:
+                        continue
+                best_dist = dist
+                best_match = i
+
+        target_slot = best_match if best_match >= 0 else (empty_idx if empty_idx >= 0 else stalest_idx)
+        self.slots[target_slot, SL_SORTAL] = sid
+        voe = self.upsert(
+            target_slot,
+            p_new,
+            color_opp=color_opp,
+            extent_3d=extent_3d,
+            confidence=confidence,
+            regime=regime,
+            dt=dt,
+        )
+        return target_slot, voe
+
     def query_most_likely_slot(self, target_color: Tensor | Tuple[float, float, float]) -> int:
         tc = torch.as_tensor(target_color, device=self.device, dtype=torch.float32)
         best_i = -1

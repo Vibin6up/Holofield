@@ -178,8 +178,10 @@ class InteractiveWorld3D:
         troop_size: int = 2,
         eye_size: int = 32,
         day_length_sec: float = 900.0,
+        bilateral_v4: bool = True,
     ) -> None:
         self.seed = int(seed)
+        self.bilateral_v4 = bool(bilateral_v4)
         if device is None:
             dev = "cuda" if has_warp_cuda() else "cpu"
         else:
@@ -215,6 +217,7 @@ class InteractiveWorld3D:
             enable_rule_flips=enable_rule_flips,
             pragmatic_only=pragmatic_only,
             llm_config=llm_config,  # type: ignore[arg-type]
+            bilateral_v4=self.bilateral_v4,
         )
         # Shared eval BinocularS2VisualCortex3D (keeps VRAM low); independent brains/memory per agent
         self.vision3d_weights_loaded: bool = False
@@ -222,6 +225,7 @@ class InteractiveWorld3D:
             img_size=self.eye_size,
             use_fused_cuda=(dev == "cuda"),
             use_mono_kernel=(dev == "cuda"),
+            bilateral_v4=self.bilateral_v4,
             seed=self.seed,
         ).to(dev)
         if vision3d_weights_path is not None:
@@ -266,6 +270,7 @@ class InteractiveWorld3D:
                 motor_policy=self.motor_policy,
                 seed=self.seed + idx * 17,
                 img_size=self.eye_size,
+                bilateral_v4=self.bilateral_v4,
                 device=dev,
             )
             if self.checkpoint_dir is not None:
@@ -604,6 +609,38 @@ class InteractiveWorld3D:
             self._attention_log = self._attention_log[-80:]
 
     def _emit_grounded_utterance(self, telem: Dict[str, object], word_cache: BitwiseXORInductionCache) -> None:
+        if self.bilateral_v4:
+            from holofield.recursive_language import SequentialResonatorSpeaker
+
+            if not hasattr(self, "_res_speaker_3d"):
+                self._res_speaker_3d = SequentialResonatorSpeaker(codec=self.codec_3d)
+            items: List[Tuple[str, str, float]] = [("WHO", "me", 0.7), ("ACT", "see", 0.9)]
+            top = telem.get("top_classes", [])
+            if isinstance(top, list):
+                for d in top[:3]:
+                    if isinstance(d, dict):
+                        nm = str(d.get("name", ""))
+                        prob = float(d.get("prob", 0.0))
+                        if nm == "food":
+                            items.append(("ATTR", "red", max(0.5, prob)))
+                            items.append(("OBJ", "food", max(0.6, prob)))
+                        elif nm == "drink":
+                            items.append(("ATTR", "blue", max(0.5, prob)))
+                            items.append(("OBJ", "drink", max(0.6, prob)))
+                        elif nm == "door":
+                            items.append(("ATTR", "locked", max(0.5, prob)))
+                            items.append(("OBJ", "door", max(0.6, prob)))
+                        elif nm == "partner":
+                            items.append(("WHO", "you", max(0.6, prob)))
+            res = self._res_speaker_3d.speak(items, max_tokens=5, lambda_cost=0.10)
+            self._record_dialogue_3d(
+                str(telem.get("name", "Marmoset")),
+                str(res["text"]),
+                tick=self._tick,
+                seen=str(telem.get("action", "")),
+            )
+            self._log_attention(telem, event="say")
+            return
         utt = ground_3d_telemetry_to_utterance(
             telem,
             self.codec_3d,

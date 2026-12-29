@@ -30,9 +30,10 @@ Implements:
 
 from __future__ import annotations
 
+import itertools
 import math
 from dataclasses import dataclass
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -70,12 +71,77 @@ class RNSPhaseClock:
         # Slow carrier phase tracking biphasic Encode/Retrieve half-cycle
         self.slow_phase: float = 0.0
         self.slow_period_steps: int = 6
+        # Holofield v4.0 intrinsic causal-diamond proper-time accumulator
+        self._proper_time_accum: float = 0.0
+        self._proper_time_total: float = 0.0
 
     def reset(self) -> None:
         self.step_count = 0
         self.slow_phase = 0.0
+        self._proper_time_accum = 0.0
+        self._proper_time_total = 0.0
         self.re.fill_(1.0)
         self.im.fill_(0.0)
+
+    def advance_proper_time(self, delta_tau_cog: float, tick_quantum: float = 0.15) -> int:
+        """Advance RNS episodic clock strictly by intrinsic causal-diamond proper time.
+
+        During blank-wall idle ticks (V_diamond == 0 -> delta_tau_cog == 0), integer
+        clock ticks do not advance, preserving episodic proper-time ordering.
+        """
+        dt = max(0.0, float(delta_tau_cog))
+        if dt <= 0.0:
+            return 0
+        self._proper_time_total += dt
+        self._proper_time_accum += dt
+        q = max(1e-6, float(tick_quantum))
+        n_ticks = int(self._proper_time_accum // q)
+        if n_ticks > 0:
+            self._proper_time_accum -= n_ticks * q
+            for _ in range(n_ticks):
+                self.tick()
+        return n_ticks
+
+    def rrns_encode(self, t_cog: Optional[int] = None) -> Tuple[int, ...]:
+        """Encode integer clock tick into 8 redundant coprime residues."""
+        val = self.step_count if t_cog is None else int(t_cog)
+        return tuple(val % m for m in self.moduli)
+
+    @staticmethod
+    def _crt_pair(r1: int, m1: int, r2: int, m2: int) -> Tuple[int, int]:
+        a, b, x0, x1 = m1, m2, 1, 0
+        while b:
+            q = a // b
+            a, b = b, a - q * b
+            x0, x1 = x1, x0 - q * x1
+        return (r1 + m1 * ((r2 - r1) * x0 % m2)) % (m1 * m2), m1 * m2
+
+    def rrns_decode(
+        self,
+        residues: Sequence[Optional[int]],
+        max_range: int = 255255,
+    ) -> Tuple[int, int]:
+        """6-of-8 double-erasure recovery & 7-of-8 single-prime error correction (d_min = 3).
+
+        Returns (recovered_t_cog, bad_channel_index_or_minus1).
+        """
+        valid = [(i, int(r) % self.moduli[i], self.moduli[i]) for i, r in enumerate(residues) if r is not None]
+        if len(valid) < 6:
+            raise ValueError(f"RRNS requires at least 6 valid residues, got {len(valid)}")
+        if len(valid) == 6:
+            r, m = valid[0][1], valid[0][2]
+            for _, ri, mi in valid[1:]:
+                r, m = self._crt_pair(r, m, ri, mi)
+            return r, -1
+        for sub in itertools.combinations(valid, 6):
+            r, m = sub[0][1], sub[0][2]
+            for _, ri, mi in sub[1:]:
+                r, m = self._crt_pair(r, m, ri, mi)
+            if r < max_range:
+                bad = [idx for idx, ri, mi in valid if (r % mi) != ri]
+                if len(bad) <= 1:
+                    return r, (bad[0] if bad else -1)
+        raise ValueError("Uncorrectable RRNS syndrome (>1 corrupted channel)")
 
     def tick(self, load_stretch: float = 1.0) -> Tuple[Tensor, Tensor]:
         """Advance one step with zero-drift rotation + periodic exact renormalization."""
@@ -450,6 +516,126 @@ class HolographicWaveBus(nn.Module):
         return out
 
 
+def mobius_strip_harmonics(band_amps: Tensor) -> Tensor:
+    """Exact finite lower-triangular Mobius overtone stripping (I + T_div)^{-1} x.
+
+    Zero truncation error across harmonic WaveBus bands (1-indexed divisibility).
+    """
+    n = int(band_amps.shape[-1])
+    t_div = torch.zeros((n, n), dtype=band_amps.dtype, device=band_amps.device)
+    for a in range(1, n + 1):
+        for b in range(1, a):
+            if a % b == 0:
+                t_div[a - 1, b - 1] = 1.0
+    eye = torch.eye(n, dtype=band_amps.dtype, device=band_amps.device)
+    if band_amps.dim() == 1:
+        return torch.linalg.solve(eye + t_div, band_amps)
+    return torch.linalg.solve(eye + t_div, band_amps.transpose(-1, -2)).transpose(-1, -2)
+
+
+def kalmar_accumulate_harmonics(band_amps: Tensor) -> Tensor:
+    """Dual lower-triangular Kalmar harmonic resolvent (I - T_div)^{-1} x."""
+    n = int(band_amps.shape[-1])
+    t_div = torch.zeros((n, n), dtype=band_amps.dtype, device=band_amps.device)
+    for a in range(1, n + 1):
+        for b in range(1, a):
+            if a % b == 0:
+                t_div[a - 1, b - 1] = 1.0
+    eye = torch.eye(n, dtype=band_amps.dtype, device=band_amps.device)
+    if band_amps.dim() == 1:
+        return torch.linalg.solve(eye - t_div, band_amps)
+    return torch.linalg.solve(eye - t_div, band_amps.transpose(-1, -2)).transpose(-1, -2)
+
+
+def meissner_screen_factor(
+    a_bus_perp_sq: Tensor | float,
+    r_sync: float,
+    phi_bar: float,
+    d_eff: float,
+    g_2: float = 4.0,
+) -> Tensor:
+    """London/Meissner phase-locked distractor screening 1 / (1 + g_2 * n_s * ||A_perp||^2)."""
+    n_s = (max(0.0, float(r_sync)) ** 2) * max(0.0, float(phi_bar)) * (1.0 + 64.0 * max(0.0, float(d_eff)))
+    a2 = torch.as_tensor(a_bus_perp_sq, dtype=torch.float32).clamp(min=0.0)
+    return 1.0 / (1.0 + float(g_2) * n_s * a2)
+
+
+def l5_bac_bilinear_couple(
+    psi_basal: Tensor,
+    psi_apical: Tensor,
+    l6b_orexin: float = 1.0,
+    ping_gamma: float = 1.0,
+    beta_bac: float = 3.5,
+    g_priming: float = 0.25,
+) -> Tensor:
+    """Causal-asymmetric L5 BAC bilinear coupling (EXACT 0.0 output when Psi_basal == 0)."""
+    basal_e = (psi_basal * psi_basal).sum(dim=-1, keepdim=True)
+    apical_e = (psi_apical * psi_apical).sum(dim=-1, keepdim=True)
+    gate = max(0.0, float(l6b_orexin)) * max(0.0, float(ping_gamma))
+    return gate * (
+        psi_basal * (1.0 + float(beta_bac) * apical_e)
+        + float(g_priming) * basal_e * psi_apical
+    )
+
+
+def abrikosov_vortex_core(slow_phase_rad: float, n_blocks: int = 512) -> int:
+    """Spiral vortex core index r_0 shifting smoothly between ENCODE [0,pi) and RETRIEVE [pi,2pi)."""
+    frac = (float(slow_phase_rad) % (2.0 * math.pi)) / (2.0 * math.pi)
+    if frac < 0.5:
+        return int((0.15 + 0.30 * (frac * 2.0)) * n_blocks) % max(1, n_blocks)
+    return int((0.55 + 0.35 * ((frac - 0.5) * 2.0)) * n_blocks) % max(1, n_blocks)
+
+
+def toroidal_rns_wave_key(
+    symbol: str = "",
+    coords: Sequence[float] | None = None,
+    d_k: int = 32,
+    coord_scale: float = 0.55,
+    dtype: torch.dtype = torch.float64,
+) -> Tensor:
+    """Continuous toroidal RNS-FHRR algebraic wave key on S^(d_k-1) (ZERO SHA-256!).
+
+    - For continuous coordinates `(x, y, ...)`: gentle RNS-prime harmonic phases produce
+      smooth overlap cos(k(x), k(x+dx)) > 0.85 for small shifts while dropping off at distance.
+    - For discrete symbols: deterministic polynomial residue encoding modulo the 8 coprime
+      RNS primes (3, 5, 7, 11, 13, 17, 19, 23) + position-dependent non-commutative phase
+      yields near-orthogonal unit keys without cryptographic hashing.
+    """
+    n_pairs = max(1, int(d_k) // 2)
+    mods = RNS_MODULI
+    vals: List[float] = []
+    # Compute smooth continuous coordinate phase offsets
+    c_list = [float(c) for c in coords] if coords else []
+    # Compute deterministic algebraic symbol seed phases (zero hashlib / SHA-256!)
+    s_bytes = symbol.encode("utf-8") if symbol else b""
+    sym_acc = [0.0] * len(mods)
+    if s_bytes:
+        for pos, b in enumerate(s_bytes):
+            for mi, p in enumerate(mods):
+                # Position-weighted coprime polynomial phase modulo prime p
+                sym_acc[mi] += float(((b + 1) * (pos + 1) * (mi + 3)) % (2 * p)) * (math.pi / float(p))
+    for k in range(n_pairs):
+        p = float(mods[k % len(mods)])
+        ang = 0.0
+        if s_bytes:
+            # Mix multiple prime harmonics with character-position dispersion
+            ang += sym_acc[k % len(mods)] * (1.0 + 0.37 * float(k // len(mods)))
+            ang += sym_acc[(k + 3) % len(mods)] * 0.6180339887498949 * float(k + 1)
+            ang += float((k + 1) * len(s_bytes)) * (2.0 * math.pi / p)
+        if c_list:
+            # Gentle toroidal frequency ladder so nearby coords share cos > 0.85
+            freq = coord_scale * (0.35 + 0.85 * (float(k % 8) / 7.0)) * (1.0 / (1.0 + 0.08 * float(k // 8)))
+            for ci, cv in enumerate(c_list):
+                dir_w = math.cos(float(k + 1) * 1.13 + float(ci) * 1.57079632679)
+                ang += freq * cv * dir_w
+        vals.append(math.cos(ang))
+        vals.append(math.sin(ang))
+    while len(vals) < int(d_k):
+        vals.append(1.0)
+    v = torch.tensor(vals[: int(d_k)], dtype=dtype)
+    return v / v.norm().clamp_min(1e-12)
+
+
 @dataclass(frozen=True)
 class EventBoundaryStamp:
     """Wave-phase-stamped event boundary emitted on executive state shifts (Baldassano et al., 2017)."""
@@ -502,6 +688,25 @@ class ExecutiveEventBoundaryDetector:
         if manifold == "h3":
             c_t = poincare_to_su2_cayley(c_t, c=curvature_c)
             p_t = poincare_to_su2_cayley(p_t, c=curvature_c)
+        if manifold == "su2" and c_t.shape[-1] == 4 and p_t.shape[-1] == 4:
+            c_phi = (c_t * c_t).sum(dim=-1)
+            p_phi = (p_t * p_t).sum(dim=-1)
+            re_ip = (
+                c_t[..., 0] * p_t[..., 0]
+                + c_t[..., 3] * p_t[..., 3]
+                + c_t[..., 1] * p_t[..., 1]
+                + c_t[..., 2] * p_t[..., 2]
+            )
+            im_ip = (
+                p_t[..., 0] * c_t[..., 3]
+                - p_t[..., 3] * c_t[..., 0]
+                - p_t[..., 1] * c_t[..., 2]
+                + p_t[..., 2] * c_t[..., 1]
+            )
+            fid = (re_ip * re_ip + im_ip * im_ip) / (c_phi * p_phi).clamp_min(1e-18)
+            amp_match = (2.0 * c_phi * p_phi) / (c_phi * c_phi + p_phi * p_phi).clamp_min(1e-18)
+            sim = float((fid * amp_match).mean().item())
+            return max(0.0, min(1.0, sim))
         c_n = c_t / c_t.norm(dim=-1, keepdim=True).clamp_min(1e-12)
         p_n = p_t / p_t.norm(dim=-1, keepdim=True).clamp_min(1e-12)
         sim = float((c_n * p_n).sum(dim=-1).mean().item())
@@ -555,6 +760,12 @@ __all__ = [
     "sln_weight",
     "haar_route_logits",
     "resonator_factorize",
+    "mobius_strip_harmonics",
+    "kalmar_accumulate_harmonics",
+    "meissner_screen_factor",
+    "l5_bac_bilinear_couple",
+    "abrikosov_vortex_core",
+    "toroidal_rns_wave_key",
     "WaveBusStats",
     "HolographicWaveBus",
     "EventBoundaryStamp",

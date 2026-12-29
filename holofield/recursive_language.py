@@ -718,6 +718,161 @@ def ground_3d_telemetry_to_utterance(
     }
 
 
+class SequentialResonatorSpeaker:
+    """Iterative explaining-away GHRR speaker supporting multi-modifier phrases & silence halting.
+
+    Unlike v3.2.0's `if role not in by_role` single-word-per-role lock (which blocked
+    phrases like "red locked door"), SequentialResonatorSpeaker assigns orthogonal
+    sub-slot harmonic offsets `sub_idx` within each syntactic role, emits tokens via
+    greedy Bragg residual subtraction, and halts naturally into silence when residual
+    wave density Phi_res < lambda_cost.
+    """
+
+    def __init__(
+        self,
+        codec: Optional[RecursiveGHRRCodec] = None,
+        policy: Optional[WaveLanguagePolicy] = None,
+        max_sub_slots: int = 4,
+    ) -> None:
+        self.codec = codec if codec is not None else RecursiveGHRRCodec()
+        self.policy = policy if policy is not None else WaveLanguagePolicy(n_blocks=self.codec.n_blocks)
+        self.max_sub_slots = int(max_sub_slots)
+        self._role_order: Tuple[str, ...] = ("WHO", "ACT", "ATTR", "OBJ", "WHERE", "EPIST", "SRC", "TIME")
+        # Precompute orthogonal sub-slot phase rotors (zero SFU at decode)
+        self._sub_rotors: List[Tensor] = []
+        for s_idx in range(self.max_sub_slots):
+            ang = 0.5 * math.pi * float(s_idx)
+            r = torch.zeros((self.codec.n_blocks, 4), dtype=self.codec.dtype)
+            # Rotate on distinct axis per sub-slot so same-role words remain strictly orthogonal!
+            if s_idx == 0:
+                r[:, 0] = 1.0
+            else:
+                ax = 1 + ((s_idx - 1) % 3)
+                r[:, 0] = math.cos(0.5 * math.pi)
+                r[:, ax] = math.sin(0.5 * math.pi)
+            self._sub_rotors.append(r)
+
+    def _bound_atom(self, role: str, sub_idx: int, word: str) -> Tensor:
+        r_v = self.codec.role_vecs.get(role, self.codec.role_vecs["EPIST"])
+        s_v = self._sub_rotors[int(sub_idx) % self.max_sub_slots]
+        w_v = self.codec.word_vecs[word]
+        return ghrr_bind(r_v, ghrr_bind(s_v, w_v))
+
+    def encode_intent(self, items: Sequence[Tuple[str, str, float]]) -> Tensor:
+        """Encode [(role, word, salience), ...] allowing MULTIPLE words per same role."""
+        role_counts: Dict[str, int] = {}
+        pkts: List[Tensor] = []
+        for role, word, sal in items:
+            if word not in self.codec.word_vecs:
+                continue
+            r_key = role if role in self.codec.role_vecs else "EPIST"
+            sub_idx = role_counts.get(r_key, 0)
+            role_counts[r_key] = sub_idx + 1
+            atom = self._bound_atom(r_key, sub_idx, word)
+            pkts.append(atom * float(sal))
+        if not pkts:
+            return torch.zeros((self.codec.n_blocks, 4), dtype=self.codec.dtype)
+        return ghrr_bundle(pkts, normalize=False)
+
+    def speak(
+        self,
+        items: Sequence[Tuple[str, str, float]] | Tensor,
+        *,
+        max_tokens: int = 5,
+        lambda_cost: float = 0.12,
+        allowed_vocab: Optional[Sequence[str]] = None,
+    ) -> Dict[str, object]:
+        """Collapse intent wave sequentially via Bragg residual subtraction until Phi_res < lambda_cost."""
+        if isinstance(items, Tensor):
+            psi_res = items.detach().clone().to(dtype=self.codec.dtype, device="cpu")
+        else:
+            psi_res = self.encode_intent(items)
+
+        vocab_set = set(allowed_vocab) if allowed_vocab is not None else set(self.codec.vocab)
+        n_blocks = float(self.codec.n_blocks)
+        emitted: List[Tuple[str, int, str, float]] = []
+        used_words: set[str] = set()
+        used_slots: set[Tuple[str, int]] = set()
+        cand_words = [w for w in self.codec.vocab if w in vocab_set]
+        if not cand_words:
+            return {"text": "", "tokens": [], "phi_res": 0.0, "halted_silence": True}
+
+        # Pre-stack candidate word flat vectors for fast inner-product resonance
+        w_mat = torch.stack([self.codec.word_vecs[w].reshape(-1) for w in cand_words], dim=0)  # (V, 4*M)
+
+        for _ in range(max(1, int(max_tokens))):
+            phi_res = float((psi_res * psi_res).sum().item() / n_blocks)
+            if phi_res < float(lambda_cost):
+                break
+            best_score = 0.0
+            best_tuple: Optional[Tuple[str, int, str]] = None
+            best_atom: Optional[Tensor] = None
+            for role in self._role_order:
+                if role not in self.codec.role_vecs:
+                    continue
+                r_conj = self.codec.role_vecs[role].clone()
+                r_conj[..., 1:] = -r_conj[..., 1:]
+                u_role = ghrr_bind(r_conj, psi_res)
+                for sub_idx in range(self.max_sub_slots):
+                    if (role, sub_idx) in used_slots:
+                        continue
+                    s_conj = self._sub_rotors[sub_idx].clone()
+                    s_conj[..., 1:] = -s_conj[..., 1:]
+                    q = ghrr_bind(s_conj, u_role).reshape(-1)
+                    sims = (w_mat @ q) / n_blocks
+                    idx_max = int(torch.argmax(sims).item())
+                    sc = float(sims[idx_max].item())
+                    w_cand = cand_words[idx_max]
+                    if w_cand in used_words:
+                        continue
+                    if sc > best_score:
+                        best_score = sc
+                        best_tuple = (role, sub_idx, w_cand)
+            if best_tuple is None or best_score < max(0.22, float(lambda_cost)):
+                break
+            r_sel, s_sel, w_sel = best_tuple
+            best_atom = self._bound_atom(r_sel, s_sel, w_sel)
+            # Bragg explaining-away residual subtraction (orthogonal projection removal)
+            proj = float((best_atom * psi_res).sum().item() / n_blocks)
+            psi_res = psi_res - proj * best_atom
+            emitted.append((r_sel, s_sel, w_sel, best_score))
+            used_words.add(w_sel)
+            used_slots.add((r_sel, s_sel))
+
+        role_rank = {r: i for i, r in enumerate(self._role_order)}
+        emitted.sort(key=lambda t: (role_rank.get(t[0], 99), t[1]))
+        tokens = [t[2] for t in emitted]
+        phi_final = float((psi_res * psi_res).sum().item() / n_blocks)
+        return {
+            "text": " ".join(tokens),
+            "tokens": tokens,
+            "phi_res": round(phi_final, 5),
+            "halted_silence": len(tokens) == 0,
+            "policy_conf": round(float(self.policy.forward(psi_res)[1]), 4),
+        }
+
+    @staticmethod
+    def align_social_dialect(
+        speaker_proj: Tensor,
+        listener_proj: Tensor,
+        shared_percept: Tensor,
+        word_idx: int,
+        lr: float = 0.14,
+    ) -> float:
+        """Geodesic sphere alignment step synchronizing two brains' grounded word projections."""
+        p = shared_percept.detach().to(dtype=torch.float32)
+        p_u = p / p.norm().clamp_min(1e-8)
+        wi = int(word_idx)
+        w_s = speaker_proj[wi]
+        w_l = listener_proj[wi]
+        # Mutual social alignment toward shared percept + partner echo (zero base anchor mutation)
+        target_s = 0.5 * w_s + 0.35 * p_u + 0.15 * w_l
+        target_l = 0.5 * w_l + 0.35 * p_u + 0.15 * w_s
+        speaker_proj[wi] = geodesic_sphere_step(w_s, -(target_s - w_s), lr=float(lr))
+        listener_proj[wi] = geodesic_sphere_step(w_l, -(target_l - w_l), lr=float(lr))
+        return float((speaker_proj[wi] * listener_proj[wi]).sum().item())
+
+
 __all__ = [
     "LEXICON_3D_EXTRA",
     "RECURSIVE_ROLES",
@@ -726,6 +881,7 @@ __all__ = [
     "RecursiveGHRRCodec",
     "WaveLanguagePolicy",
     "ResonatorListener",
+    "SequentialResonatorSpeaker",
     "qud_co_rsa_select",
     "ground_3d_telemetry_to_utterance",
 ]

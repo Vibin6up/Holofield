@@ -282,7 +282,7 @@ class TestPhase3CFourRoomAndHemispheres(unittest.TestCase):
         self.assertLess(abs(r_base["callosal_coherence"] - r_rot["callosal_coherence"]), 1e-4)
 
         # 2. Bidirectional synchronization in calm LOGIC mode with misaligned starting hemispheres
-        br = MarmosetBrain(name="SyncCheck", layer=2, seed=3310)
+        br = MarmosetBrain(name="SyncCheck", layer=2, seed=3310, bilateral_v4=False)
         pfc_g = br.ganglia["granular_pfc_planner"]
         soc_g = br.ganglia["social_other_tracker"]
         with torch.no_grad():

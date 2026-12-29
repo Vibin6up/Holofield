@@ -37,6 +37,7 @@ from holofield.spinor_math import (
     baoab_step_su2,
     cayley_fiber_rotor,
     cayley_su2,
+    diwd_quadrature_step_su2,
     glial_unit_ball_project,
     quat_conj,
     quat_im,
@@ -81,7 +82,7 @@ def _load_cuda_ext(device: torch.device | str | int | None = None):
     try:
         build_dir = REPO_ROOT / ".holofield_state" / "cuda_build"
         build_dir.mkdir(parents=True, exist_ok=True)
-        so_path = build_dir / f"libholofield_v24_{arch}.so"
+        so_path = build_dir / f"libholofield_v40_q7_{arch}.so"
         src_mtime = CUDA_SRC.stat().st_mtime
         if not so_path.exists() or so_path.stat().st_mtime < src_mtime:
             cmd = [
@@ -206,6 +207,41 @@ def _load_cuda_ext(device: torch.device | str | int | None = None):
             ctypes.c_void_p,
         ]
         lib.launch_su2_adaptive_fused.restype = ctypes.c_int
+
+        lib.launch_su2_diwd_quadrature.argtypes = [
+            ctypes.c_void_p,  # state_in
+            ctypes.c_void_p,  # anchor_in
+            ctypes.c_void_p,  # bus_apical_in
+            ctypes.c_void_p,  # src_idx
+            ctypes.c_void_p,  # j_sparse
+            ctypes.c_void_p,  # active_mask
+            ctypes.c_void_p,  # omega_z
+            ctypes.c_void_p,  # eta_bus
+            ctypes.c_void_p,  # state_out
+            ctypes.c_int,     # B
+            ctypes.c_int,     # n_max
+            ctypes.c_int,     # fan_in
+            ctypes.c_int,     # steps
+            ctypes.c_float,   # dt
+            ctypes.c_float,   # gamma
+            ctypes.c_float,   # lambda_anc
+            ctypes.c_float,   # j_scale
+            ctypes.c_float,   # g_winfree
+            ctypes.c_float,   # g_bac
+            ctypes.c_float,   # d_base
+            ctypes.c_float,   # wk_kappa
+            ctypes.c_float,   # gaba_b_shunt
+            ctypes.c_float,   # omega_bar
+            ctypes.c_float,   # prime_arch_gain
+            ctypes.c_float,   # dm_gain
+            ctypes.c_float,   # phi4_kappa
+            ctypes.c_float,   # phi4_alpha
+            ctypes.c_int,     # include_fiber
+            ctypes.c_int,     # sc_popout
+            ctypes.c_void_p,  # stream
+        ]
+        lib.launch_su2_diwd_quadrature.restype = ctypes.c_int
+
         _EXT_CACHE["ext"] = lib
         _EXT_CACHE[cache_key] = lib
         return lib
@@ -278,6 +314,29 @@ def compile_and_audit_sm86_kernels(arch: str = "sm_86") -> Dict[str, object]:
             k["spill_stores_bytes"] == 0 and k["spill_loads_bytes"] == 0 for k in kernels.values()
         )
         zero_stack = bool(kernels) and all(k["stack_bytes"] == 0 for k in kernels.values())
+
+        diwd_zero_sfu = True
+        diwd_banned_sfu: List[str] = []
+        cuobjdump = shutil.which("cuobjdump")
+        if cuobjdump is None:
+            for cand in ("/usr/local/cuda/bin/cuobjdump", "/usr/local/cuda-13/bin/cuobjdump"):
+                if os.path.exists(cand):
+                    cuobjdump = cand
+                    break
+        if cuobjdump is not None:
+            s_proc = subprocess.run([cuobjdump, "-sass", str(cubin)], capture_output=True, text=True, check=False)
+            if s_proc.returncode == 0:
+                in_diwd = False
+                for sline in (s_proc.stdout or "").splitlines():
+                    if "Function :" in sline:
+                        in_diwd = "su2_diwd_quadrature_kernel" in sline
+                        continue
+                    if in_diwd:
+                        for op in ("MUFU.SIN", "MUFU.COS", "MUFU.EX2", "MUFU.LG2", "MUFU.SQRT", "MUFU.RSQ"):
+                            if op in sline:
+                                diwd_banned_sfu.append(op)
+                diwd_zero_sfu = len(diwd_banned_sfu) == 0
+
         return {
             "available": True,
             "compiled": True,
@@ -285,6 +344,8 @@ def compile_and_audit_sm86_kernels(arch: str = "sm_86") -> Dict[str, object]:
             "cubin_bytes": cubin.stat().st_size,
             "zero_spill": zero_spill,
             "zero_stack": zero_stack,
+            "diwd_zero_sfu": diwd_zero_sfu,
+            "diwd_banned_sfu": diwd_banned_sfu,
             "kernels": kernels,
         }
 
@@ -746,11 +807,144 @@ def cuda_ext_status() -> Dict[str, object]:
     }
 
 
+def su2_diwd_quadrature_loops(
+    state: Tensor,
+    anchor: Tensor,
+    src_idx: Tensor,
+    j_sparse: Tensor,
+    active_mask: Tensor,
+    omega_z: Tensor,
+    *,
+    bus_apical: Tensor | None = None,
+    eta_bus: Tensor | None = None,
+    steps: int = 1,
+    dt: float = 0.1,
+    gamma: float = 0.25,
+    lambda_anc: float = 0.65,
+    j_scale: float = 1.0,
+    g_winfree: float = 0.0,
+    g_bac: float = 0.0,
+    d_base: float = 0.05,
+    wk_kappa: float = 0.12,
+    gaba_b_shunt: float = 0.0,
+    omega_bar: float = 0.0,
+    prime_arch_gain: float = 0.0,
+    dm_gain: float = 0.0,
+    phi4_kappa: float = 0.0,
+    phi4_alpha: float = 1.0,
+    include_fiber: bool = True,
+    sc_popout: bool = False,
+    force_ref: bool = False,
+) -> Tensor:
+    """Run fused zero-SFU two-stage DIWD sub-unit SU(2) quadrature loops (CUDA or CPU ref)."""
+    squeeze = False
+    s_in = state
+    a_in = anchor
+    ap_in = bus_apical
+    eta_in = eta_bus
+    if s_in.dim() == 2:
+        s_in = s_in.unsqueeze(0)
+        a_in = a_in.unsqueeze(0)
+        if ap_in is not None:
+            ap_in = ap_in.unsqueeze(0)
+        if eta_in is not None and eta_in.dim() == 1:
+            eta_in = eta_in.unsqueeze(0)
+        squeeze = True
+
+    if (
+        not force_ref
+        and s_in.is_cuda
+        and s_in.dtype == torch.float32
+        and s_in.dim() == 3
+        and s_in.shape[2] == 4
+        and s_in.shape[1] <= 64
+    ):
+        ext = _load_cuda_ext(s_in.device)
+        if ext is not None:
+            s_c = s_in.contiguous()
+            a_c = a_in.to(device=s_c.device, dtype=torch.float32).contiguous()
+            ap_c = ap_in.to(device=s_c.device, dtype=torch.float32).contiguous() if ap_in is not None else None
+            eta_c = eta_in.to(device=s_c.device, dtype=torch.float32).contiguous() if eta_in is not None else None
+            src_c = src_idx.to(device=s_c.device, dtype=torch.int64).contiguous()
+            j_c = j_sparse.to(device=s_c.device, dtype=torch.float32).contiguous()
+            act_c = active_mask.to(device=s_c.device, dtype=torch.float32).contiguous()
+            om_c = omega_z.to(device=s_c.device, dtype=torch.float32).contiguous()
+            out = torch.empty_like(s_c)
+            with torch.cuda.device_of(s_c):
+                stream = torch.cuda.current_stream(s_c.device).cuda_stream
+                rc = ext.launch_su2_diwd_quadrature(
+                    s_c.data_ptr(),
+                    a_c.data_ptr(),
+                    ap_c.data_ptr() if ap_c is not None else None,
+                    src_c.data_ptr(),
+                    j_c.data_ptr(),
+                    act_c.data_ptr(),
+                    om_c.data_ptr(),
+                    eta_c.data_ptr() if eta_c is not None else None,
+                    out.data_ptr(),
+                    int(s_c.shape[0]),
+                    int(s_c.shape[1]),
+                    int(src_c.shape[1]),
+                    int(steps),
+                    float(dt),
+                    float(gamma),
+                    float(lambda_anc),
+                    float(j_scale),
+                    float(g_winfree),
+                    float(g_bac),
+                    float(d_base),
+                    float(wk_kappa),
+                    float(gaba_b_shunt),
+                    float(omega_bar),
+                    float(prime_arch_gain),
+                    float(dm_gain),
+                    float(phi4_kappa),
+                    float(phi4_alpha),
+                    1 if include_fiber else 0,
+                    1 if sc_popout else 0,
+                    ctypes.c_void_p(stream),
+                )
+            if rc != 0:
+                raise RuntimeError(f"launch_su2_diwd_quadrature failed with CUDA error {rc}")
+            return out.squeeze(0) if squeeze else out
+
+    psi = s_in
+    for _ in range(int(steps)):
+        psi = diwd_quadrature_step_su2(
+            psi,
+            a_in,
+            src_idx,
+            j_sparse,
+            active_mask,
+            omega_z,
+            bus_apical=ap_in,
+            eta_bus=eta_in,
+            dt=dt,
+            gamma=gamma,
+            lambda_anc=lambda_anc,
+            j_scale=j_scale,
+            g_winfree=g_winfree,
+            g_bac=g_bac,
+            d_base=d_base,
+            wk_kappa=wk_kappa,
+            gaba_b_shunt=gaba_b_shunt,
+            omega_bar=omega_bar,
+            prime_arch_gain=prime_arch_gain,
+            dm_gain=dm_gain,
+            phi4_kappa=phi4_kappa,
+            phi4_alpha=phi4_alpha,
+            include_fiber=include_fiber,
+            sc_popout=sc_popout,
+        )
+    return psi.squeeze(0) if squeeze else psi
+
+
 __all__ = [
     "compile_and_audit_sm86_kernels",
     "su2_cayley_fused_loops",
     "su2_ghrr_bind_decay",
     "su2_adaptive_fused_loops",
+    "su2_diwd_quadrature_loops",
     "StaticCUDAGraphPhysicsRunner",
     "cuda_ext_status",
 ]

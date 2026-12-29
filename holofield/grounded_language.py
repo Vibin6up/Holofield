@@ -364,13 +364,10 @@ class LexicalAnchorMemory:
         return max_d
 
     def _word_id_vec(self, word: str) -> Tensor:
-        """Deterministic unit identity vector preventing synonym alias key collisions."""
-        import hashlib
+        """Deterministic algebraic RNS-FHRR unit identity vector (ZERO SHA-256!)."""
+        from holofield.wave_bus import toroidal_rns_wave_key
 
-        digest = hashlib.sha256(f"holofield_lex_id:{word}".encode("utf-8")).digest()
-        vals = [((digest[i % len(digest)] / 127.5) - 1.0) for i in range(self.d_k)]
-        v = torch.tensor(vals, dtype=torch.float64)
-        return v / v.norm().clamp_min(1e-12)
+        return toroidal_rns_wave_key(symbol=f"lex_id:{word}", d_k=self.d_k, dtype=torch.float64)
 
     def teach_alias(self, word: str, parts: Sequence[str], source_tag: str = "HUMAN_TEACHER") -> Dict[str, object]:
         """Teach a 1..6-word compositional alias via AutoMitosis with 0.0 base anchor drift."""
