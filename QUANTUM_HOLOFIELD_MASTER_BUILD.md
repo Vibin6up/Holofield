@@ -18,11 +18,11 @@ limitations under the License.
 
 **Author:** Michael Rainwater  
 **Target Repository:** `Vibin6up/Holofield` (`~/Holofield`)  
-**Baseline Version:** `v3.2.0` (Phase 4 Stage S1 Sanctuary Bridge & `64×64` Stereo `S²`)  
+**Baseline Version:** `v3.2.0` + `v4.0` Formal Math Lock (`200/200` `unittest` gates passing; `9` Lean `v4.14.0` modules / `43` theorems locked in [`SPEC_LOCK.json`](lean/HolofieldInvariants/SPEC_LOCK.json))  
 **Mathematical Companion Paper:** [`docs/QUANTUM_CLASSICAL_POSSIBILITY_FIELD_PAPER.md`](docs/QUANTUM_CLASSICAL_POSSIBILITY_FIELD_PAPER.md) (Standalone Repository: [`Vibin6up/QCPF`](https://github.com/Vibin6up/QCPF))  
 **Date:** December 29, 2026  
-**Hardware Envelope:** RTX 3090 (`SM_86`, `24 GiB`, `6 MiB` shared L2 cache) · Replication Target: `6–8 GiB` consumer GPUs & CPUs · **Strict L2 Budget:** `<= 4.25 MiB` active working set · **Zero `LayerNorm` / `BatchNorm` / `GroupNorm` / buried MLPs**  
-**Non-Negotiable Boundaries:** Never modify `~/Solis`, `~/Helion`, live `novus.service`, or `Seppia`/`Strata`/`Hermes`. Zero unapproved daemons or timers. Clean-room original Python/NumPy/PyTorch/CUDA/Lean 4 (`Apache-2.0`). Zero consciousness claims ([`MISSION.md`](MISSION.md)).
+**Hardware Envelope:** RTX 3090 (`SM_86`, `24 GiB`, `6 MiB` shared L2 cache; `CUDA_HOME=/usr/local/cuda`, `nvcc V13.5.79`, PyTorch `cuda:0` active — ignore any `nvidia-smi` NVML CLI library-mismatch warning) · Replication Target: `6–8 GiB` consumer GPUs & CPUs · **Strict L2 Budget:** `<= 4.25 MiB` active working set · **Zero `LayerNorm` / `BatchNorm` / `GroupNorm` / buried MLPs**  
+**Non-Negotiable Boundaries:** Never modify `~/Solis`, `~/Helion`, standalone `QCPF`, live `novus.service`, or `Seppia`/`Strata`/`Hermes`. Zero unapproved daemons or timers. Clean-room original Python/NumPy/PyTorch/CUDA/Lean 4 (`Apache-2.0`). Zero consciousness claims ([`MISSION.md`](MISSION.md)).
 
 ---
 
@@ -50,7 +50,7 @@ In `Holofield v3.2.0`, every `Holosphere` slot enforces strict unit length (`||q
 ### 2.1 Assets to Assimilate & Keep Intact (Zero Rewrite)
 
 These components already meet `v4.0` mathematical, formal, or systems-frugality invariants and are **retained verbatim** (with clean wiring into the new propagation loop):
-- **Formal Lean 4.14.0 Core (`lean/HolofieldInvariants/`):** [`SU2CayleyNorm.lean`](lean/HolofieldInvariants/SU2CayleyNorm.lean), [`GudermannianBridge.lean`](lean/HolofieldInvariants/GudermannianBridge.lean), [`RNSClockPeriod.lean`](lean/HolofieldInvariants/RNSClockPeriod.lean), [`JointNullspace.lean`](lean/HolofieldInvariants/JointNullspace.lean) (all SHA-256 verified against `SPEC_LOCK.json`, zero `sorry`, zero Mathlib).
+- **Formal Lean 4.14.0 Core (`lean/HolofieldInvariants/`, `9` Modules / `43` Theorems):** [`SU2CayleyNorm.lean`](lean/HolofieldInvariants/SU2CayleyNorm.lean), [`GudermannianBridge.lean`](lean/HolofieldInvariants/GudermannianBridge.lean), [`RNSClockPeriod.lean`](lean/HolofieldInvariants/RNSClockPeriod.lean), [`JointNullspace.lean`](lean/HolofieldInvariants/JointNullspace.lean), [`CnoidalQuadrature.lean`](lean/HolofieldInvariants/CnoidalQuadrature.lean), [`DarkSectorAndHolonomy.lean`](lean/HolofieldInvariants/DarkSectorAndHolonomy.lean), [`CompetingHazardAndQQ.lean`](lean/HolofieldInvariants/CompetingHazardAndQQ.lean), [`BilateralSheafAndBAC.lean`](lean/HolofieldInvariants/BilateralSheafAndBAC.lean), and [`FLINTAndIkedaStencils.lean`](lean/HolofieldInvariants/FLINTAndIkedaStencils.lean) — all SHA-256 verified against [`SPEC_LOCK.json`](lean/HolofieldInvariants/SPEC_LOCK.json) via `holofield.verify.verify_spec_lock` and [`tests/test_holofield_lean_v4_invariants.py`](tests/test_holofield_lean_v4_invariants.py) (`0` `sorry`, `0` Mathlib).
 - **Zero-Forgetting Associative Memory:** [`holofield/holon.py`](holofield/holon.py) (`AlphaEdit` joint-intersection nullspace, `AutoMitosis`, `0.85`-guarded oblique `forget_episode()`, `SourceTag` quarantine, `revise_belief()`), [`holofield/moram.py`](holofield/moram.py) (`ProductKeyMoRAM`, `64 KiB` `CuckooTombstoneFilter`, `MmapPBKCCartridge` `<= 4.06 MiB`).
 - **Neuromodulation & Epistemic Safety:** [`holofield/neuromodulation.py`](holofield/neuromodulation.py) (`YagishitaEligibilityTrace`, `HomeostaticDrives`, `OpALStarGate`, `closed_form_efe`, `NeuromodulatorQuadrant` `32 B`, `BeliefSuccessorFeatures` `4 KiB`, `OptionEligibilityRing`), [`holofield/verify.py`](holofield/verify.py) (`SheafEpistemicArbitrator`, `ParietalReachabilityVerifier`, `MDLBitBudgetGate`, `StrictPixelProxy`, `CleverHansAuditor`), [`holofield/evidence_ledger.py`](holofield/evidence_ledger.py).
 - **Retina, Oculomotor, Quantization & Sanctuary IPC:** [`holofield/vision3d.py`](holofield/vision3d.py) (`BiologicalRetinaFrontEnd`, `ActiveOculomotorController`), [`holofield/quantization.py`](holofield/quantization.py) (symmetric `W8A8 INT8` parity—preserved automatically since `||Psi_i||_2 <= 1.0`), [`holofield/sanctuary_transport.py`](holofield/sanctuary_transport.py) (`SHM`/`TCP` lossless RGB + `CircadianWeatherSim`).
@@ -202,11 +202,11 @@ Five self-contained, zero-Mathlib, zero-`sorry`/zero-`axiom` modules (`9` module
 Every new mechanism ships behind an explicit backward-compatible flag (defaulting to `v3.2.0` until `Gate Q-08` clears), guaranteeing zero regression across all existing Phase 0–5 tests.
 
 ### `Sprint Q0` — Lean 4 Invariants, Host/CUDA `B2`-Fiber Parity Fix & `DIWD` Sub-Unit Spinor Kernel
-- **Files:** `lean/HolofieldInvariants/{CnoidalQuadrature,CompetingHazardSimplex,BilateralSheafNorm,FLINTHouseholderOrth}.lean` + `SPEC_LOCK.json`; [`holofield/spinor_math.py`](holofield/spinor_math.py); [`holofield/cuda/su2_cayley_kernel.cu`](holofield/cuda/su2_cayley_kernel.cu); [`holofield/cuda_kernels.py`](holofield/cuda_kernels.py).
+- **Files:** `lean/HolofieldInvariants/{CnoidalQuadrature,DarkSectorAndHolonomy,CompetingHazardAndQQ,BilateralSheafAndBAC,FLINTAndIkedaStencils}.lean` + [`lean/HolofieldInvariants/SPEC_LOCK.json`](lean/HolofieldInvariants/SPEC_LOCK.json) + [`holofield/verify.py`](holofield/verify.py) + [`tests/test_holofield_lean_v4_invariants.py`](tests/test_holofield_lean_v4_invariants.py) (`[COMPLETE]`); [`holofield/spinor_math.py`](holofield/spinor_math.py); [`holofield/cuda/su2_cayley_kernel.cu`](holofield/cuda/su2_cayley_kernel.cu); [`holofield/cuda_kernels.py`](holofield/cuda_kernels.py).
 - **Tasks:**
-  1. **`[COMPLETE & LOCKED]`** All 5 new Lean `4.14.0` modules (`CnoidalQuadrature`, `DarkSectorAndHolonomy`, `CompetingHazardAndQQ`, `BilateralSheafAndBAC`, `FLINTAndIkedaStencils`) built cleanly and SHA-256 locked in `SPEC_LOCK.json` (`9` modules total).
+  1. **`[COMPLETE & LOCKED]`** All 5 new Lean `4.14.0` modules (`CnoidalQuadrature`, `DarkSectorAndHolonomy`, `CompetingHazardAndQQ`, `BilateralSheafAndBAC`, `FLINTAndIkedaStencils`) built cleanly (`43` theorems total across `9` modules) and SHA-256 locked in `SPEC_LOCK.json`, with GPU stress checks in `tests/test_holofield_lean_v4_invariants.py` (`4/4` PASS).
   2. Fix `su2_update_single` in `su2_cayley_kernel.cu` so `B2` torque kick executes *before* `include_fiber` right-precession (matching `spinor_math.py:415-420`). Add parity unit test with `use_baoab=True, include_fiber=True` (`max_err <= 1e-5`).
-  3. Implement `diwd_quadrature_step_su2(...)` in Python + fused `su2_diwd_quadrature_kernel` in CUDA (`float4` sub-unit `Psi`, `Phi_min=0.04`, Padé(1,1) radial scale, Jia step-angle clamp `w2 <= 1.0`, demodulated `delta_omega_i`).
+  3. Implement `diwd_quadrature_step_su2(...)` in Python + fused `su2_diwd_quadrature_kernel` in CUDA (`float4` sub-unit `Psi`, `Phi_min=0.04`, single-division `(phi + 3*phi_new)/(3*phi + phi_new)` radial scale with direct snap or 3 scalar sub-steps on 1-tick exogenous SC reflex pop-out, Jia step-angle clamp `w2 <= 1.0`, demodulated `delta_omega_i`).
   4. Verify zero `sqrtf`/`sinf`/`cosf`/`expf` inside inner CUDA loop via `cuobjdump -sass` / `-res-usage` (`0 B` register spills).
 
 ### `Sprint Q1` — `2QCFA` Golden-Ratio Resonator Spinor, `Loop-PNN` Halting & 3-Channel Competing-Hazard Collapse
@@ -260,15 +260,18 @@ Every new mechanism ships behind an explicit backward-compatible flag (defaultin
 
 **Canonical Verification Commands (Per Sprint & Final Sign-Off):**
 ```bash
-# Lean 4.14.0 offline proof check (after Q0)
-cd lean/HolofieldInvariants && lake build && sha256sum *.lean
+export CUDA_HOME=/usr/local/cuda
+export PATH="$HOME/.elan/bin:/usr/local/cuda/bin:$PATH"
 
-# Existing Phase 0-5 non-regression suite
-pytest tests/test_holofield_phase*.py tests/test_holofield_sprint_*.py -q
+# 1. Lean 4.14.0 offline proof, SPEC_LOCK & RTX 3090 invariant stress check (4/4)
+PYTHONPATH=. python3 -m unittest tests/test_holofield_lean_v4_invariants.py -v
 
-# New Phase 6 possibility-field proof suite & 3-control de-quantization benchmark
-pytest tests/test_holofield_phase6_possibility.py -v
-python3 benchmarks/bench_phase6_quantum_possibility.py --seeds 10 --dequant-audit
+# 2. Existing 200-test Phase 0-5 non-regression suite (unittest; pytest is not installed)
+PYTHONPATH=. python3 -m unittest discover -s tests -v
+
+# 3. New Phase 6 possibility-field proof suite & 3-control de-quantization benchmark
+PYTHONPATH=. python3 -m unittest tests/test_holofield_phase6_possibility.py -v
+PYTHONPATH=. python3 benchmarks/bench_phase6_quantum_possibility.py --seeds 10 --dequant-audit
 ```
 
 ---
