@@ -2,7 +2,7 @@
 
 **Status:** Engineering Design Specification (`v1.4.1`, December 27, 2026)  
 **Target Module:** `holofield/growth.py` (integrating with `holosphere.py`, `wave_bus.py`, `holon.py`, `sleep_controller.py`, and `connectome.py`)  
-**Parent Spec:** [`../BLUEPRINT.md`](../BLUEPRINT.md) §3.6 · **License:** Apache License, Version 2.0 (`Copyright 2026 Vibin6up`)
+**Parent Spec:** [`../BLUEPRINT.md`](../BLUEPRINT.md) §3.6 · **License:** Apache License, Version 2.0 (`Copyright 2026 Michael Rainwater`)
 
 All four mechanisms below simulate biological brain maturation and structural growth over time while strictly respecting `Holofield`'s non-negotiable invariants: **fixed `32–48 KiB` `Holosphere` cores**, **`~8.1 KiB` `HolographicWaveBus`**, **`<= 4.25 MiB` active GPU L2 working set (`test_11`)**, **`0.0` Step-0 morphogenesis shock**, and **`<= 1e-12` joint-nullspace anchor drift (`test_04`)**.
 

@@ -2,7 +2,7 @@
 
 **Status:** Engineering Design Specification (`v1.2`, December 27, 2026)  
 **Target Modules:** `holofield/grounded_language.py` & `holofield/marmoset_world.py`  
-**Parent Spec:** [`../BLUEPRINT.md`](../BLUEPRINT.md) §3.5 · **License:** Apache License, Version 2.0 (`Copyright 2026 Vibin6up`)
+**Parent Spec:** [`../BLUEPRINT.md`](../BLUEPRINT.md) §3.5 · **License:** Apache License, Version 2.0 (`Copyright 2026 Michael Rainwater`)
 
 ---
 

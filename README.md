@@ -3,15 +3,15 @@
 **Brain-inspired modular neural architecture uniting specialized [Helion](https://github.com/Vibin6up/Helion) S² / `SU(2)` / `S^(D-1)` spinor `Holospheres` with orthogonal [Solis](https://github.com/Vibin6up/Solis) memory `Holons` through a shared holographic wave field—enabling natural temporal ordering, zero-forgetting cross-modal binding, and self-paced Wake/NREM/REM consolidation on consumer GPUs.**
 
 > [!TIP]
-> **Project Status: `v3.2.0` — `196/196` TESTS PASSING (`Phase 0–5A + Sprints A–H + Phase 2C/2D/2E/3A/3B + Phase 4 S1`): `0 B` STACK / `0 B` SPILLS ON ALL `21` `SM_86` KERNELS, `S²-V2.3` MEGAKERNEL BEATS `CNN (Graph)` (`47.4 µs` `B=1` / `2.34M/s` `B=256`), `64×64` `sinh`-FOVEATED 3D STEREO VISION (`94.38%`, `r=-0.979`), `4`-MARMOSET TROOP (`Momo, Pip, Kiki, Luna`), `MoRAM` & `SanctuaryTransport`.**
-> All clean-room modules in `holofield/` (`spinor_math`, `spinor_muon`, `frame_readout`, `holosphere`, `wave_bus`, `holon`, `moram`, `schema_compiler`, `recursive_language`, `evidence_ledger`, `checkpoint`, `cuda_kernels`, `s2_cuda`, `quantization`, `gpu_batched_world`, `hemispheres`, `growth`, `neuromodulation`, `verify`, `sleep_controller`, `connectome`, `grounded_language`, `developmental_agent`, `llm_bridge`, `marmoset_world`, `vision`, `vision3d`, `warp_world3d`, `avatars3d`, `locomotion3d`, `prelinguistic_3d`, `object_files`, `induction_cache`, `brain3d`, `continual3d`, `sanctuary_transport`, `portal3d`, and `observatory`) pass **`196/196` deterministic proof, falsification & regression tests** on both CPU-only and RTX 3090 CUDA, backed by **4 self-contained Lean `v4.14.0` formal proof modules** (`lean/HolofieldInvariants/`, zero Mathlib, zero `sorry`), plus interactive desktop & mobile 2D/3D Observatories with **optional MDL-gated Qwen / frozen-LLM advisor**, **4-room cooperative puzzles**, **fiber-invariant bidirectional `Logic`/`Creative` callosal coupling**, **live `WaveBus` `ENCODE`/`RETRIEVE` read-back & `Glial Tension` / `RSS` monitoring**, **persistent `PBKC0001` `MoRAM` cartridges**, **visual attention board + 3D gaze rays**, and **`SanctuaryTransport` (`/dev/shm` + `TCP_NODELAY`)**.
+> **Project Status: `v3.2.0` + `v4.0` Formal Math Lock — `200/200` TESTS PASSING (`Phase 0–5A + Sprints A–H + Phase 2C–4 S1 + Lean v4`), `9` ZERO-MATHLIB LEAN `v4.14.0` MODULES (`43` THEOREMS), `0 B` STACK / `0 B` SPILLS ON ALL `21` `SM_86` KERNELS, `S²-V2.3` MEGAKERNEL BEATS `CNN (Graph)` (`47.4 µs` `B=1` / `2.34M/s` `B=256`), `64×64` `sinh`-FOVEATED 3D STEREO VISION (`94.38%`, `r=-0.979`), `4`-MARMOSET TROOP (`Momo, Pip, Kiki, Luna`), `MoRAM` & `SanctuaryTransport`.**
+> All clean-room modules in `holofield/` (`spinor_math`, `spinor_muon`, `frame_readout`, `holosphere`, `wave_bus`, `holon`, `moram`, `schema_compiler`, `recursive_language`, `evidence_ledger`, `checkpoint`, `cuda_kernels`, `s2_cuda`, `quantization`, `gpu_batched_world`, `hemispheres`, `growth`, `neuromodulation`, `verify`, `sleep_controller`, `connectome`, `grounded_language`, `developmental_agent`, `llm_bridge`, `marmoset_world`, `vision`, `vision3d`, `warp_world3d`, `avatars3d`, `locomotion3d`, `prelinguistic_3d`, `object_files`, `induction_cache`, `brain3d`, `continual3d`, `sanctuary_transport`, `portal3d`, and `observatory`) pass **`200/200` deterministic proof, falsification & regression tests** on both CPU-only and RTX 3090 CUDA, backed by **9 self-contained Lean `v4.14.0` formal proof modules (`43` theorems, zero Mathlib, zero `sorry`)** (`lean/HolofieldInvariants/`), plus interactive desktop & mobile 2D/3D Observatories with **optional MDL-gated Qwen / frozen-LLM advisor**, **4-room cooperative puzzles**, **fiber-invariant bidirectional `Logic`/`Creative` callosal coupling**, **live `WaveBus` `ENCODE`/`RETRIEVE` read-back & `Glial Tension` / `RSS` monitoring**, **persistent `PBKC0001` `MoRAM` cartridges**, **visual attention board + 3D gaze rays**, and **`SanctuaryTransport` (`/dev/shm` + `TCP_NODELAY`)**.
 
 ---
 
 ## Watch Both Marmoset Brains Live (Observatory Quickstart)
 
 ```bash
-# 1. Run all 196 proof, falsification & regression gates (Phase 0–5A + Sprints A–H + Phase 2C–4 S1)
+# 1. Run all 200 proof, falsification & regression gates (Phase 0–5A + Sprints A–H + Phase 2C–4 S1 + Lean v4)
 python3 -m unittest discover -s tests -v
 
 # 2. Live multi-pane Terminal TUI (Rich): firing ganglia, myelin bars, 2D room & dialogue
@@ -33,9 +33,10 @@ PYTHONPATH=. python3 benchmarks/bench_mammalian_layers_and_nnt.py --quick
 # 6. Matched-budget Phase 1C Temporal Seating & Belief-Revision benchmark
 PYTHONPATH=. python3 benchmarks/bench_temporal_seating.py --quick
 
-# 7. Phase 2B RTX 3090 CUDA SM_86 kernel audit, B=4,096 GPU world & Lean SPEC_LOCK
+# 7. Phase 2B RTX 3090 CUDA SM_86 kernel audit, B=4,096 GPU world & 9-module Lean 4.14.0 SPEC_LOCK
 PYTHONPATH=. python3 benchmarks/bench_phase2b_gpu_and_lean.py
 (cd lean/HolofieldInvariants && lake build)
+PYTHONPATH=. python3 -m unittest tests/test_holofield_lean_v4_invariants.py -v
 
 # 8. Phase 3D SpinorFlow physics, SM_86 Adaptive-K CUDA Graph, W8A8 & Trap-5 benchmark
 python3 benchmarks/bench_phase3d_spinorflow_physics.py
@@ -69,7 +70,7 @@ PYTHONPATH=. python3 benchmarks/bench_phase5a_s2v2_math_freeze.py --steps 2500
   - `SM_86` `5/5` kernels compiled with **`0 B` spill stores / `0 B` spill loads**; Static CUDA Graph branchless `Adaptive-K` (`int32 d_halt_flags`, `B=1,024`): `32.0 -> 24.32` mean ticks (`0.266 -> 0.244 ms`, **`1.09×` speedup**, `0` host syncs, `< 1e-4` parity vs ref)
   - Symmetric per-tensor **`W8A8 INT8`** quantization: `3.98×` compression, `0.999962` cosine similarity, `0.009108` max readout error, `0.0 pp` Top-1 vocal drift on grounded Marmoset contexts
   - **Trap-5** fresh peak plasticity boost (`2.50×` on newly graduated spinors) & parallel-vs.-sequential **`O(1)` equivalence** (`0.0` state/readout diff)
-- **Lean `v4.14.0` (`lean/HolofieldInvariants/`):** `4/4` modules compiled offline (zero Mathlib, zero `sorry`, `SPEC_LOCK.json` verified)
+- **Lean `v4.14.0` (`lean/HolofieldInvariants/`):** **`9/9` modules / `43` theorems** compiled offline (zero Mathlib, zero `sorry`/`admit`/`axiom`, `SPEC_LOCK.json` verified via `holofield.verify.verify_spec_lock()`); RTX 3090 stress & planted-mutation anti-vacuity suite `4/4` PASS in `1.161 s` (`4.19M` Stage-II radial updates, `2.63e-4` 8-fold zero-SFU survival err, `65,536`-spinor sub-unit `max |q_QQ| < 1e-13`, L5 BAC `0.0` hallucination, `FLINT` Householder `< 1e-13`).
 - **Phase 4C 60s RTX 3090 Hard-Curriculum A/B (`44.85M` room-steps, live frozen Qwen sidecar over LAN):** **`744,259` room-steps/s**, **`25.3 MiB`** peak VRAM, `51.7 °C` GPU temp, **`16`** LLM calls (`14` certified, `2` rejected) → **`43.77M`** local `Holon` GPU recalls; held-out `2,048`-room OOD eval (`0` LLM calls): **`+28.3%`** doors (`2.172 -> 2.786`, `d=+0.231`), **`+20.0%`** switches (`2.936 -> 3.522`, `d=+0.244`), **`+42.6%`** barters (`1.241 -> 1.770`, `d=+0.174`), **`-3.9%`** hazards (`7.956 -> 7.648`).
 - **Phase 5A-2 Binocular `S²` Visual Cortex & Honest CNN A/B (RTX 3090, zero LayerNorm/BatchNorm/GroupNorm/buried MLPs; full record in [`docs/PHASE5A_S2_VS_CNN_ABLATION.md`](docs/PHASE5A_S2_VS_CNN_ABLATION.md)):**
   - *Round 1 `S²-V1` (`5,877`p, strided `S²` block-spin pooling, unshared L/R V1, hardcoded `alpha=0.25` bug) vs. `BoringBinocularCNN` (`5,855`p, `Conv+BN+ReLU`):* On `1.28M` identical pairs, CNN won **`97.51%` vs `88.82%`** (`6.6×` faster) and `W8A8` (`93.90%` vs `76.73%`), exposing unused `alpha` damping, readout-only `W8A8` audit, unshared eyes, and coarse `4×4` resolution. `S²-V1` `K=2×` collapsed `-17.85 pp`.
@@ -196,6 +197,26 @@ Before writing code, the original Phase 0 draft and Open-Spinor Addendum underwe
 
 ---
 
+## Machine-Checked Formal Proofs (`Lean v4.14.0`, `9` Modules / `43` Theorems)
+
+All core algebraic invariants across `v3.2.0` and the `Holofield v4.0` possibility-field unification are formally proved in self-contained **Lean `v4.14.0`** under [`lean/HolofieldInvariants/`](lean/HolofieldInvariants/README.md) (**zero `Mathlib`**, **zero `sorry` / `admit` / `axiom`**), locked via SHA-256 digests and theorem inventories in [`lean/HolofieldInvariants/SPEC_LOCK.json`](lean/HolofieldInvariants/SPEC_LOCK.json), and audited programmatically by `holofield.verify.verify_spec_lock()` and `run_lean_lake_build()`:
+
+| Module | Thms | Key Verified Invariants |
+| :--- | :---: | :--- |
+| `SU2CayleyNorm.lean` | `4` | Euler 4-square norm conservation, zero-SFU Cayley rotor & right `U(1)` Hopf fiber invariance |
+| `JointNullspace.lean` | `5` | `AlphaEdit` rank-1 nullspace zero-interference & Dual `GradMax` exact Step-0 zero-shock birth |
+| `RNSClockPeriod.lean` | `3` | Odd-prime clock product/LCM (`111,546,435`) & CRT collision-freedom |
+| `GudermannianBridge.lean` | `2` | Zero-SFU Gudermannian–Cayley `H^3 -> SU(2)` norm law & positive tree-depth clamp |
+| `CnoidalQuadrature.lean` | `8` | Stereographic & particle–wave quadrature circle, `(3,4,5)/64` fork rail, single-division radial trapping (`[0.04, 1.0]`) |
+| `DarkSectorAndHolonomy.lean` | `6` | Hopf `S^2` dark-sector erasure (`Z_2` sign & `U(1)` fiber), non-Abelian Cayley holonomy, Jia `|θ| ≤ π/2 < π` cone |
+| `CompetingHazardAndQQ.lean` | `5` | 3-channel GKSL simplex, schedule-invariant Born odds, zero-SFU cubic survival, universal sub-unit Lüders `QQ == 0` |
+| `BilateralSheafAndBAC.lean` | `7` | Two-sided `SU(2)` callosal sheaf, `Z_2`-invariant boundary overlap, `4g_2 = g_1^2` (+ `g_2 = 0` counterexample), Meissner `4×`, L5 BAC zero-hallucination, `GABA_B` shunt |
+| `FLINTAndIkedaStencils.lean` | `3` | `FLINT` event Householder norm preservation/involution & Ikeda odd-stencil drift cancellation |
+
+See [`docs/QUANTUM_CLASSICAL_POSSIBILITY_FIELD_PAPER.md`](docs/QUANTUM_CLASSICAL_POSSIBILITY_FIELD_PAPER.md) §8 for the full formal proof ledger, the 4 pre-build algebraic refinements caught during formalization, and RTX 3090 numerical stress receipts (`tests/test_holofield_lean_v4_invariants.py`).
+
+---
+
 ## Scientific Framing, Citations & Non-Claims
 
 All future `Holofield` code is committed to be **100% clean-room original Python/NumPy/PyTorch/CUDA** under the Apache License, Version 2.0, with zero external source code, kernels, or weights copied. Key conceptual inspirations include:
@@ -224,18 +245,42 @@ See [`NOTICE`](NOTICE) and [`BLUEPRINT.md`](BLUEPRINT.md) Part II for complete c
 | [`docs/FRONTIER_BRIDGES_AND_SAFEGUARDS.md`](docs/FRONTIER_BRIDGES_AND_SAFEGUARDS.md) | Zero-SFU Gudermannian–Cayley `h3 <-> SU(2)` bridge, Doya–Caligiore + closed-form `EFE`, 1-step corollary `RSA` + epistemic vigilance, and `96 B` astrocytic `A1R` homeostasis. |
 | [`docs/MARMOSET_LIVE_ANALYSIS_STEP14K.md`](docs/MARMOSET_LIVE_ANALYSIS_STEP14K.md) | Step-14K empirical analysis of the live evolved pair: head-to-head intelligence, emergent dialect split, grammar audit, recurring proto-phrases, and Phase 4 readiness. |
 | [`docs/PHASE5A_S2_VS_CNN_ABLATION.md`](docs/PHASE5A_S2_VS_CNN_ABLATION.md) | Honest matched-parameter A/B ablation: Round 1 `S²-V1` loss, bug fixes, Round 2 `S²-V2` vs. `BoringBinocularCNN`, full PTQ `W8A8`, `K=2×`, and 3-min RTX 3090 burn. |
+| [`docs/QUANTUM_CLASSICAL_POSSIBILITY_FIELD_PAPER.md`](docs/QUANTUM_CLASSICAL_POSSIBILITY_FIELD_PAPER.md) | Formal unifying paper: biphasic spinor–soliton possibility fields, modular cnoidal gauge forks, open-quantum Lindblad collapse, and bilateral neurodynamics (`Michael Rainwater`, Dec 2026). |
+| [`QUANTUM_HOLOFIELD_MASTER_BUILD.md`](QUANTUM_HOLOFIELD_MASTER_BUILD.md) | `Holofield v4.0` master redesign & build plan: bilateral twin-chassis `SL(2,C)` architecture, sprints `Q0–Q5`, and 8 preregistered de-quantization gates. |
 | [`docs/RESEARCH_LEDGER.md`](docs/RESEARCH_LEDGER.md) | Permanent 9-table Git research ledger archiving every verified citation, upstream baseline, bibliographic correction, and `ADOPT`/`SAFEGUARD`/`REJECT` decision. |
+| [`lean/HolofieldInvariants/`](lean/HolofieldInvariants/README.md) | Self-contained zero-Mathlib Lean `v4.14.0` proof suite (`9` modules, `43` theorems, SHA-256 `SPEC_LOCK.json`). |
+| [`tests/test_holofield_lean_v4_invariants.py`](tests/test_holofield_lean_v4_invariants.py) | `SPEC_LOCK` + planted-mutation anti-vacuity + RTX 3090 stress verification for `v4.0` algebraic invariants. |
 | [`NOTICE`](NOTICE) | Apache-2.0 attribution and clean-room conceptual citations. |
-| [`LICENSE`](LICENSE) | Apache License, Version 2.0 (`Copyright 2026 Vibin6up`). |
+| [`LICENSE`](LICENSE) | Apache License, Version 2.0 (`Copyright 2026 Michael Rainwater`). |
 
 ---
 
 ## Special Thanks
 
-Special thanks to [@cirnosad](https://x.com/cirnosad) on X for SpinorFlow and for dropping a few breadcrumbs along the way, and to James Jackson ([`SymbioteOS`](https://github.com/jacksonjp0311-gif/symbioteos), MIT) for clean-room conceptual inspiration on drift coherence, cellular sheaf arbitration, stateless spike bypass, micro-verifiers, and idle-tab pacing.
+Special thanks to the researchers and open-source authors cited across `Holofield`, [`Helion`](https://github.com/Vibin6up/Helion), and [`Solis`](https://github.com/Vibin6up/Solis):
+
+- **[@cirnosad](https://x.com/cirnosad)** (*Korobochka*) — for *SpinorFlow*, *Relativistic Soliton Mechanics* (2025), *Quantum Mechanics from the Schwinger Limit* (2025), and for dropping a few breadcrumbs along the way across `Solis`, `Helion`, and `Holofield`.
+- **Vivien Cheng, Jerry Liu, Stuart H. Sul, Yasa Baig, Morris Yau, and Christopher Ré** (Stanford Hazy Research — [*Plato's Key: The Shared Geometry of Language Models*](https://arxiv.org/abs/2612.33762), [`HazyResearch/platos-key`](https://github.com/HazyResearch/platos-key)) and **Leo Kozachkov, Ksenia V. Kastanenka, and Dmitry Krotov** (*PNAS* 2023, *Building transformers from neurons and astrocytes*) — acknowledged in `Solis` for cross-model Procrustes geometry and the neuron–astrocyte two-timescale framing.
+- **[@tomdcore](https://x.com/tomdcore) (Tomás Correia)** ([`Toolbloxindex/OpenStriker`](https://github.com/Toolbloxindex/OpenStriker), MIT) — for pioneering negative mutation self-testing, dual-mode `-O` replay & process-group isolation, and bounded trust-boundary supervisor patterns acknowledged in `Helion`.
+- **Isaac Gibbs & Emmanuel J. Candès** (NeurIPS 2021, *Adaptive Conformal Inference Under Distribution Shift*), **JetBrains Research** ([`jet-complexity/ai-complexity-notes`](https://github.com/jet-complexity/ai-complexity-notes), CC-BY-4.0), **[`evaccorp/MarsMV4`](https://github.com/evaccorp/MarsMV4)**, **[`mbzuai-oryx/LoopedWSP`](https://github.com/mbzuai-oryx/LoopedWSP)** ([`arXiv:2612.41432`](https://arxiv.org/abs/2612.41432), MIT), and **Denis Sachek** ([`SachekDenis/SpinorMind`](https://github.com/SachekDenis/SpinorMind), MIT) — acknowledged in `Helion` for clean-room conceptual inspiration on online conformal calibration, independent adversarial auditing, metric-polar/zero-SFU dyadic spinor geometry, looped weight-space snapping, and Critically Damped GENERIC Lyapunov stopping energy.
+- **James Jackson** ([`SymbioteOS`](https://github.com/jacksonjp0311-gif/symbioteos), MIT) — for clean-room conceptual inspiration on drift coherence, cellular sheaf arbitration, stateless spike bypass, micro-verifiers, and idle-tab pacing.
+- **M. T. Flatt** ([`arXiv:2612.41419`](https://arxiv.org/abs/2612.41419)) and **A. C. Cem Say** ([`arXiv:2612.42871`](https://arxiv.org/abs/2612.42871)) — for modular cnoidal gauge-fork and sublogarithmic-space `2QCFA` theorems informing `Holofield v4.0`.
+
+---
+
+## Citation
+
+```bibtex
+@software{rainwater2026holofield,
+  author = {Rainwater, Michael},
+  title  = {Holofield: Modular Spinor Holospheres, Orthogonal Memory Holons, and Biphasic Possibility Fields},
+  year   = {2026},
+  url    = {https://github.com/Vibin6up/Holofield}
+}
+```
 
 ---
 
 ## License
 
-Licensed under the **Apache License, Version 2.0** (`Copyright 2026 Vibin6up`). See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) for full terms and attribution.
+Licensed under the **Apache License, Version 2.0** (`Copyright 2026 Michael Rainwater`). See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) for full terms and attribution.

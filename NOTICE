@@ -1,5 +1,5 @@
 Holofield
-Copyright 2026 Vibin6up
+Copyright 2026 Michael Rainwater
 
 This product is developed as part of the LocalRSI ecosystem
 (https://github.com/Vibin6up/LocalRSI; see MISSION.md for founding principles
@@ -220,3 +220,33 @@ Conceptual & Scientific Attribution:
     multi-cycle Pythagorean drift coherence gating, cellular sheaf disagreement
     energy and temperature cooling, stateless calm-EMA emergency override,
     deterministic micro-verifiers, and hidden-tab UI idle-burn pacing.
+  - Gibbs, I., & Candes, E. J. (2021, NeurIPS 2021, "Adaptive Conformal
+    Inference Under Distribution Shift") — conceptual inspiration (via Helion)
+    for sparse spot-audited online threshold calibration.
+  - jet-complexity/ai-complexity-notes (CC-BY-4.0, JetBrains Research
+    HOW_WE_WORK.md) — conceptual inspiration (via Helion) for fresh-context
+    independent adversarial auditing, SHA-256 content-hash integrity locking,
+    and rolling loop-breaker workflow patterns.
+  - evaccorp/MarsMV4 — conceptual inspiration (via Helion) for metric-polar
+    (p=1/4) preconditioning with RMS norm grafting, WSD cooldown scheduling,
+    12-FLOP zero-SFU dyadic S^2 unitarity, symmetric INT8/Q1.15 spinor
+    quantization, Kadanoff Micro->Macro domain spinor V-Cycle routing, and
+    unified single-tree search coherence.
+  - mbzuai-oryx/LoopedWSP (arXiv:2612.41432, MIT License) — conceptual
+    inspiration (via Helion) for looped weight-space discrete skill compilation
+    and per-loop state snapping.
+  - Sachek, D., SachekDenis/SpinorMind (MIT License) — conceptual inspiration
+    (via Helion) for Critically Damped GENERIC Lyapunov stopping energy for
+    test-time relaxation halting.
+  - Korobochka (@cirnosad) (2025, "Relativistic Soliton Mechanics" and
+    "Quantum Mechanics from the Schwinger Limit: A Wave-Based Construction") —
+    conceptual foundations for classical soliton worldtubes, carrier
+    demodulation, and bilinear coupling in Holofield v4.0.
+  - Flatt, M. T. (2026, arXiv:2612.41419, "Quantum Yang-Mills Existence,
+    Non-Classical Duality, and the 1/64 Spectral Mass Gap") — conceptual
+    foundations for modular cnoidal gauge forks and the SU(2) dark-sector
+    theorem in Holofield v4.0.
+  - Say, A. C. C. (2026, arXiv:2612.42871, two-way quantum finite automata
+    with sublogarithmic space) — conceptual foundations for O(1)-memory
+    golden-ratio resonator tracking and competing-hazard halting in
+    Holofield v4.0.

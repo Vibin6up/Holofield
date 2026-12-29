@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Vibin6up | Licensed under the Apache License, Version 2.0 -->
+<!-- Copyright 2026 Michael Rainwater | Licensed under the Apache License, Version 2.0 -->
 
 # Phase 5A Ablation: Binocular `S²` Visual Cortex vs. Boring `Conv+BN+ReLU` CNN
 

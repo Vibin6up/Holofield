@@ -2,7 +2,7 @@
 
 **Status:** Phase 0 Implemented & Verified (`21/21` Tests) + Phase 1 Dual-Marmoset Starter & Observatory (`v1.4.1`, December 27, 2026)  
 **Ecosystem:** [`Vibin6up/LocalRSI`](https://github.com/Vibin6up/LocalRSI) · Upstream Foundations: [`Vibin6up/Solis`](https://github.com/Vibin6up/Solis) (`v1.0.1`, Apache-2.0) & [`Vibin6up/Helion`](https://github.com/Vibin6up/Helion) (`SM_86`, Apache-2.0)  
-**License:** Apache License, Version 2.0 (`Copyright 2026 Vibin6up`)
+**License:** Apache License, Version 2.0 (`Copyright 2026 Michael Rainwater`)
 
 > **Arithmetic Verification Note (Phase 0):** The product of the 8 odd co-prime moduli `{3, 5, 7, 11, 13, 17, 19, 23}` is exactly **`111,546,435`** (`> 1.11e8`), correcting an earlier factor-of-2 draft typo (`223,092,870`, which would include modulus `2`). `holofield/wave_bus.py` and `test_03` enforce the exact verified product `111,546,435`.
 

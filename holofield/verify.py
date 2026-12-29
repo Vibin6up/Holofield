@@ -1,4 +1,4 @@
-# Copyright 2026 Vibin6up
+# Copyright 2026 Michael Rainwater
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -19,6 +19,9 @@ import hashlib
 import json
 import math
 import os
+import re
+import shutil
+import subprocess
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -861,8 +864,89 @@ class CleverHansAuditor:
         }
 
 
+DEFAULT_LEAN_DIR: Path = Path(__file__).resolve().parent.parent / "lean" / "HolofieldInvariants"
+
+
+def verify_spec_lock(
+    lean_dir: str | Path | None = None,
+    require_theorems: bool = True,
+    require_olean: bool = False,
+) -> Dict[str, object]:
+    """Verify Lean 4.14.0 SPEC_LOCK.json SHA-256 digests, banned tokens, theorems & .olean builds."""
+    target_dir = DEFAULT_LEAN_DIR if lean_dir is None else Path(lean_dir)
+    lock_path = target_dir / "SPEC_LOCK.json"
+    if not lock_path.exists():
+        return {"ok": False, "reason": "SPEC_LOCK.json missing"}
+    lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    files_map = lock.get("files", {})
+    theorems_map = lock.get("theorems", {})
+    total_theorems = 0
+    for fname, expected_sha in files_map.items():
+        fp = target_dir / fname
+        if not fp.exists():
+            return {"ok": False, "reason": f"missing {fname}"}
+        actual = hashlib.sha256(fp.read_bytes()).hexdigest()
+        if actual != expected_sha:
+            return {"ok": False, "reason": f"SHA-256 mismatch on {fname}"}
+        txt = fp.read_text(encoding="utf-8")
+        # Strip both block comments and line comments before checking banned tokens & theorems
+        no_block = re.sub(r"/-.*?-/", "", txt, flags=re.DOTALL)
+        code_only = re.sub(r"--.*", "", no_block)
+        for banned in ("sorry", "admit", "axiom"):
+            if re.search(rf"\b{banned}\b", code_only):
+                return {"ok": False, "reason": f"banned token '{banned}' in {fname}"}
+        if require_theorems:
+            for tname in theorems_map.get(fname, []):
+                if not re.search(rf"\btheorem\s+{re.escape(str(tname))}\b", code_only):
+                    return {"ok": False, "reason": f"missing theorem '{tname}' in {fname}"}
+                total_theorems += 1
+        if require_olean:
+            olean = target_dir / ".lake" / "build" / "lib" / fname.replace(".lean", ".olean")
+            if not olean.exists():
+                return {"ok": False, "reason": f"missing compiled artifact {olean.name}"}
+    return {
+        "ok": True,
+        "files": len(files_map),
+        "theorems": total_theorems,
+        "lean_version": lock.get("lean_version"),
+        "mathlib": bool(lock.get("mathlib", False)),
+    }
+
+
+def run_lean_lake_build(lean_dir: str | Path | None = None) -> Dict[str, object]:
+    """Run offline Lean `lake build` and validate SPEC_LOCK.json + compiled .olean artifacts."""
+    target_dir = DEFAULT_LEAN_DIR if lean_dir is None else Path(lean_dir)
+    lake = shutil.which("lake")
+    if lake is None:
+        elan_lake = Path.home() / ".elan" / "bin" / "lake"
+        lake = str(elan_lake) if elan_lake.exists() else None
+    if lake is None:
+        return {"ok": False, "reason": "lake not installed"}
+    env = {**os.environ, "PATH": f"{Path(lake).parent}:{os.environ.get('PATH', '')}"}
+    proc = subprocess.run(
+        [lake, "build"],
+        cwd=str(target_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return {
+            "ok": False,
+            "reason": "lake build failed",
+            "returncode": proc.returncode,
+            "stdout": proc.stdout,
+            "stderr": proc.stderr,
+        }
+    return verify_spec_lock(lean_dir=target_dir, require_theorems=True, require_olean=True)
+
+
 __all__ = [
     "LOCKED_EVAL_SEEDS_10",
+    "DEFAULT_LEAN_DIR",
+    "verify_spec_lock",
+    "run_lean_lake_build",
     "assert_disjoint_splits",
     "assert_arm_symmetry",
     "holm_bonferroni",

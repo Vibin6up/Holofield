@@ -1,4 +1,4 @@
--- Copyright 2026 Vibin6up
+-- Copyright 2026 Michael Rainwater
 -- Licensed under the Apache License, Version 2.0
 -- Self-contained Lean 4.14.0 proofs (zero Mathlib, zero sorry, zero axiom).
 -- Formalizes zero-SFU SU(2) Cayley-Kuramoto-Lohe and Hopf fiber norm preservation.

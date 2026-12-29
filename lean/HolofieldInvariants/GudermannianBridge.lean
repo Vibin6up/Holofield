@@ -1,4 +1,4 @@
--- Copyright 2026 Vibin6up
+-- Copyright 2026 Michael Rainwater
 -- Licensed under the Apache License, Version 2.0
 -- Self-contained Lean 4.14.0 proofs (zero Mathlib, zero sorry, zero axiom).
 -- Formalizes the zero-SFU Gudermannian-Cayley Poincare H^3 <-> SU(2) bridge.

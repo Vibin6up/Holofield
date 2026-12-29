@@ -1,4 +1,4 @@
-# Copyright 2026 Vibin6up
+# Copyright 2026 Michael Rainwater
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -16,10 +16,8 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
-import re
 import time
 from pathlib import Path
 from typing import Dict
@@ -30,30 +28,15 @@ from holofield.cuda_kernels import compile_and_audit_sm86_kernels, cuda_ext_stat
 from holofield.gpu_batched_world import BatchedGPUMarmosetWorld
 from holofield.holosphere import build_directed_simplex_edges
 from holofield.spinor_math import random_unit_su2
+from holofield.verify import DEFAULT_LEAN_DIR, verify_spec_lock as _core_verify_spec_lock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-LEAN_DIR = REPO_ROOT / "lean" / "HolofieldInvariants"
+LEAN_DIR = DEFAULT_LEAN_DIR
 
 
 def verify_spec_lock() -> Dict[str, object]:
-    lock_path = LEAN_DIR / "SPEC_LOCK.json"
-    if not lock_path.exists():
-        return {"ok": False, "reason": "SPEC_LOCK.json missing"}
-    lock = json.loads(lock_path.read_text(encoding="utf-8"))
-    for fname, expected_sha in lock.get("files", {}).items():
-        fp = LEAN_DIR / fname
-        if not fp.exists():
-            return {"ok": False, "reason": f"missing {fname}"}
-        actual = hashlib.sha256(fp.read_bytes()).hexdigest()
-        if actual != expected_sha:
-            return {"ok": False, "reason": f"SHA-256 mismatch on {fname}"}
-        txt = fp.read_text(encoding="utf-8")
-        # Strip Lean line comments before checking for banned proof placeholders
-        code_only = re.sub(r"--.*", "", txt)
-        for banned in ("sorry", "admit", "axiom"):
-            if re.search(rf"\b{banned}\b", code_only):
-                return {"ok": False, "reason": f"banned token '{banned}' in {fname}"}
-    return {"ok": True, "files": len(lock.get("files", {})), "lean_version": lock.get("lean_version")}
+    """Delegate Lean 4.14.0 SPEC_LOCK verification to core `holofield.verify.verify_spec_lock`."""
+    return _core_verify_spec_lock(lean_dir=LEAN_DIR, require_theorems=True, require_olean=False)
 
 
 def bench_su2_kernel(batch_size: int = 4096, n_spins: int = 32, loops: int = 32) -> Dict[str, object]:

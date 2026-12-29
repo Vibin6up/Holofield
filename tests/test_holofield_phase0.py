@@ -1,4 +1,4 @@
-# Copyright 2026 Vibin6up
+# Copyright 2026 Michael Rainwater
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -445,7 +445,6 @@ class TestHolofieldPhase0(unittest.TestCase):
             "super" + "man66c",
             "/ho" + "me/",
             "mik" + "er@",
-            "rain" + "water",
         ]
         files = [
             REPO_ROOT / ".gitignore",
@@ -454,6 +453,7 @@ class TestHolofieldPhase0(unittest.TestCase):
             REPO_ROOT / "MISSION.md",
             REPO_ROOT / "README.md",
             REPO_ROOT / "BLUEPRINT.md",
+            REPO_ROOT / "QUANTUM_HOLOFIELD_MASTER_BUILD.md",
             REPO_ROOT / "pyproject.toml",
         ] + sorted((REPO_ROOT / "docs").glob("*.md")) + sorted((REPO_ROOT / "holofield").glob("*.py"))
         for f in files:
@@ -464,7 +464,9 @@ class TestHolofieldPhase0(unittest.TestCase):
             if f.suffix == ".md":
                 self.assertNotIn("operatorname", txt, f"GitHub-disallowed \\operatorname in {f}")
         self.assertIn("@cirnosad", (REPO_ROOT / "README.md").read_text(encoding="utf-8"))
-        self.assertIn("Apache License", (REPO_ROOT / "LICENSE").read_text(encoding="utf-8"))
+        license_txt = (REPO_ROOT / "LICENSE").read_text(encoding="utf-8")
+        self.assertIn("Apache License", license_txt)
+        self.assertIn("Copyright 2026 Michael Rainwater", license_txt)
 
     def test_13_grounded_micro_english_corollary_and_zero_cipher_drift(self) -> None:
         codec = GroundedGHRRCodec(n_blocks=512, seed=77)

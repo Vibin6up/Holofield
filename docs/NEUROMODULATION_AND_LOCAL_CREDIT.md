@@ -2,7 +2,7 @@
 
 **Status:** Engineering Design Specification (`v1.3`, December 27, 2026)  
 **Target Module:** `holofield/neuromodulation.py` (integrating with `holosphere.py`, `wave_bus.py`, `growth.py`, `holon.py`, and `connectome.py`)  
-**Parent Spec:** [`../BLUEPRINT.md`](../BLUEPRINT.md) §3.7 · **License:** Apache License, Version 2.0 (`Copyright 2026 Vibin6up`)
+**Parent Spec:** [`../BLUEPRINT.md`](../BLUEPRINT.md) §3.7 · **License:** Apache License, Version 2.0 (`Copyright 2026 Michael Rainwater`)
 
 > **Epistemic Framing:** Dopamine, norepinephrine, acetylcholine, oxytocin, and striatal D1/D2 pathways below are modeled strictly as **testable computational priors** for local, zero-BPTT credit assignment inside consumer cache budgets (`< 2.5 KiB` total neuromodulatory state)—not claims of subjective emotion or literal biochemistry.
 

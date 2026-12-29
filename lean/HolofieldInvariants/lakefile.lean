@@ -6,4 +6,14 @@ package HolofieldInvariants where
 
 @[default_target]
 lean_lib HolofieldInvariants where
-  roots := #[`SU2CayleyNorm, `JointNullspace, `RNSClockPeriod, `GudermannianBridge]
+  roots := #[
+    `SU2CayleyNorm,
+    `JointNullspace,
+    `RNSClockPeriod,
+    `GudermannianBridge,
+    `CnoidalQuadrature,
+    `DarkSectorAndHolonomy,
+    `CompetingHazardAndQQ,
+    `BilateralSheafAndBAC,
+    `FLINTAndIkedaStencils
+  ]

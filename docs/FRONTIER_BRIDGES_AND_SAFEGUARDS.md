@@ -2,7 +2,7 @@
 
 **Status:** Locked Pre-Implementation Specification (`v1.4`, December 27, 2026)  
 **Target Modules:** `holofield/spinor_math.py`, `holofield/frame_readout.py`, `holofield/basal_action_gate` (`connectome.py` / `neuromodulation.py`), `holofield/grounded_language.py`, `holofield/holon.py`, `holofield/verify.py`, `holofield/wave_bus.py`, and `holofield/sleep_controller.py`  
-**Parent Spec:** [`../BLUEPRINT.md`](../BLUEPRINT.md) §3.8 · **License:** Apache License, Version 2.0 (`Copyright 2026 Vibin6up`)
+**Parent Spec:** [`../BLUEPRINT.md`](../BLUEPRINT.md) §3.8 · **License:** Apache License, Version 2.0 (`Copyright 2026 Michael Rainwater`)
 
 > **Epistemic Framing:** These four mechanisms close the remaining geometric, decision-theoretic, multi-agent epistemic, and glial-homeostatic seams across `Holofield` `v1.4`. Every equation below is a **testable computational prior** mapped into strict `SM_86` / CPU low-RAM budgets (`96 B` glial state, `0` Monte Carlo rollouts, `0` shared post-tap `Holon` norms, `0` BPTT)—not a claim of consciousness or literal biological biochemistry.
 

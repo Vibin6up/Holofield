@@ -2,7 +2,7 @@
 
 **Status:** Engineering Design Specification (`v1.4.1`, December 27, 2026)  
 **Target Module:** `holofield/connectome.py` (coupled with `holofield/holosphere.py`, `holofield/wave_bus.py`, and `holofield/grounded_language.py`)  
-**Parent Spec:** [`../BLUEPRINT.md`](../BLUEPRINT.md) §3.5 · **License:** Apache License, Version 2.0 (`Copyright 2026 Vibin6up`)
+**Parent Spec:** [`../BLUEPRINT.md`](../BLUEPRINT.md) §3.5 · **License:** Apache License, Version 2.0 (`Copyright 2026 Michael Rainwater`)
 
 > **Epistemic Framing:** Biological citations below establish verified *Callithrix jacchus* anatomy and functional principles. Mapping those principles onto `Holosphere` manifolds, `HolographicWaveBus` bands, and `Holon` nullspaces represents a set of **testable computational priors**—not claims of literal biological simulation or consciousness.
 
