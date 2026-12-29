@@ -95,10 +95,11 @@ PYTHONPATH=. python3 benchmarks/bench_phase5a_s2v2_math_freeze.py --steps 2500
 
 ---
 
-## Companion World Repository
+## Companion Repositories
 
-To keep `Holofield` lean (`< 10 MiB`, pure Apache-2.0 neural architecture + CUDA kernels + Lean 4 proofs) without mixing multi-GB 3D textures, OpenUSD scenes, or Isaac Sim / Blender dependencies, the hyperrealistic 3D habitat and articulated bodies live in a dedicated companion repository:
+To keep `Holofield` lean (`< 10 MiB`, pure Apache-2.0 neural architecture + CUDA kernels + Lean 4 proofs) without mixing multi-GB 3D textures, OpenUSD scenes, or Isaac Sim / Blender dependencies, the standalone math paper/proofs and the hyperrealistic 3D habitat live in dedicated companion repositories:
 
+- **[`Vibin6up/QCPF`](https://github.com/Vibin6up/QCPF)** — Standalone **Quantum–Classical Possibility Fields** paper, provenance/citations, and zero-`Mathlib` Lean `v4.14.0` formal proof suite (`9` modules, `43` theorems, `SPEC_LOCK.json`, RTX 3090 verification tests).
 - **[`Vibin6up/Holofield-Sanctuary`](https://github.com/Vibin6up/Holofield-Sanctuary)** — OpenUSD / NVIDIA Isaac Sim 5.1 indoor/outdoor habitat (cabin, hinged pet door, permanent warm hearth, climbable mossy trees, regrowing fruit bushes, water stream, 15-min circadian weather), canonical **40-bone marmoset rig** (`Momo, Pip, Kiki, Luna` coat variants) + **CC0 caregiver rig**, and `100%` CC0/MIT-0/Public Domain 4K PBR asset fetcher, streaming lossless RGB stereo frames and physics state to `Holofield` brains over **`SanctuaryTransport`**.
 
 ---

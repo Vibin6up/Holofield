@@ -17,11 +17,12 @@ limitations under the License.
 # Biphasic Spinor–Soliton Possibility Fields: Unifying Classical Soliton Mechanics, Modular Cnoidal Gauge Forks, Open-Quantum Lindblad Collapse, and Bilateral Ephaptic Neurodynamics in Bounded-Memory Neural Networks
 
 **Author:** Michael Rainwater  
-**Authoring Workspace:** `Vibin6up/Holofield` Theoretical & Mathematical Foundations  
+**Authoring Workspace:** [`Vibin6up/QCPF`](https://github.com/Vibin6up/QCPF) — Quantum–Classical Possibility Fields (Applied Implementation Workspace: `Vibin6up/Holofield`)  
 **Document Type:** Formal Unifying Theoretical Paper (Pre-Implementation Lock for `Holofield v4.0`)  
 **Date:** December 29, 2026  
 **Parent Specifications:** [`../MISSION.md`](../MISSION.md) · [`../BLUEPRINT.md`](../BLUEPRINT.md) · [`../QUANTUM_HOLOFIELD_MASTER_BUILD.md`](../QUANTUM_HOLOFIELD_MASTER_BUILD.md)  
-**Epistemic Status:** Strictly functional mathematical unification and testable computational priors. Makes **zero** claims of machine consciousness and **zero** claims of unshielded macroscopic ionic qubits in wet biological cortex.
+**Epistemic Status:** Strictly functional mathematical unification and testable computational priors. Makes **zero** claims of machine consciousness and **zero** claims of unshielded macroscopic ionic qubits in wet biological cortex.  
+**Provenance & Scientific Humility:** Every foundational theorem and biophysical mechanism synthesized in this paper—across classical soliton mechanics, modular Jacobi-cnoidal gauge theory, open-quantum GKSL dynamics, sublogarithmic quantum automata, Spacetime Algebra, causal-diamond Lorentzian geometry, and systems neuroscience—was discovered independently in its respective field. This document claims zero ownership over those foundational discoveries; its sole purpose is to assemble them into one mathematically consistent computational loop, verify their algebraic joints in Lean 4, and expose concrete predictions for empirical falsification on classical hardware.
 
 ---
 
@@ -71,7 +72,7 @@ To preserve strict scientific integrity under physics, neuroscience, and machine
 | **Radical-Pair Spin Chemistry & Living-Cell Control** — Hore & Mouritsen (2016); Zadeh-Haghighi et al. (*Sci. Adv.*, Feb 2026); Lew et al. (`arXiv:2612.25583`, Dec 15, 2026); Rishabh et al. (`arXiv:2611.17497`) | Competing spin-selective singlet/triplet jump channels ($k_S, k_T$) operate at $300\text{ K}$. **Zadeh-Haghighi et al. (Feb 2026)** showed $\mathrm{Mg}$ nuclear-spin isotope effects alter tubulin polymerization; **Lew et al. (Dec 2026)** achieved room-temperature microwave Rabi control inside **living human cells** via `MagLOV2` radical-pair spin-to-chemical amplification (QSCA). | Demonstrates warm biological tissue exploits **competing spin-selective open-system jump amplification**, *not* fault-tolerant multi-qubit consciousness gates. |
 | **Cytoskeletal UV Tryptophan Superradiance** — Babcock et al. (*J. Phys. Chem. B* 2024); Kurian (*Sci. Adv.* 2025); Gassab, Pusuluk & Craddock (*Entropy* Feb 2026) | Collective room-temperature UV superradiance observed across $>10^5$ microtubule tryptophan chromophores. **Gassab et al. (Feb 2026)** model tubulin lattices via Lindblad equations showing superradiant export vs. subradiant retention. | Operates on **ultrafast picosecond UV excitonic timescales**; energetic/structural disorder suppresses long-range macroscopic neural transport. |
 | **Myelin C–H Vibrational Cavity cQED** — Liu, Chen & Ao (*Phys. Rev. E* 110:024402, 2024) | Theoretical cavity-QED model showing cylindrical lipid myelin sheaths could enhance IR entangled biphoton cascade emission along C–H Morse oscillators. | Purely theoretical; lacks in vivo coincidence-counting biphoton verification or a proven transduction gate at nodes of Ranvier. |
-| **Institutional Synthesis** — Awad, Bowen, Plenio, Wong et al. (`arXiv:2612.07508`, Dec 4, 2026) | 24-author roadmap delineating 32 open problems, strictly separating *"quantum for biology"* (models/sensing) from falsifiable *"quantum in biology"*. | Anchors our strict demarcation: `Holofield` implements **quantum-like mathematical computation** inspired by both physics and neurobiology—never metaphysical claims. |
+| **Institutional Synthesis** — Awad, Bowen, Plenio, Wong et al. (`arXiv:2612.07508`, Dec 4, 2026) | 24-author roadmap delineating 32 open problems, strictly separating *"quantum for biology"* (models/sensing) from falsifiable *"quantum in biology"*. | Anchors our strict demarcation: `QCPF` formalizes **quantum-like mathematical computation** inspired by both physics and neurobiology—never metaphysical claims. |
 
 ---
 
@@ -111,6 +112,15 @@ $$\Psi_i = \sqrt{\Phi_i}\,q_i \in \mathbb{H} \cong \mathbb{C}^2, \qquad \Phi_i =
 This exact factorization directly bridges Katsnelson & Vanchurin's (*Found. Phys.* 2021, `arXiv:2012.05082`) neural Madelung hydrodynamics:
 $$\partial_t p + \nabla\!\cdot\!\left(p\,\frac{\nabla S}{m}\right) = 0, \qquad \partial_t S + \frac{\|\nabla S\|^2}{2m} + V(\mathbf{x}) - \frac{\hbar_{\mathrm{eff}}^2}{2m}\frac{\Delta\sqrt{p}}{\sqrt{p}} = 0, \tag{2.7}$$
 where the Bohm quantum pressure $-\frac{\hbar_{\mathrm{eff}}^2}{2m}\frac{\Delta\sqrt{p}}{\sqrt{p}}$ prevents density collapse into Dirac spikes, and grand-canonical neuron exchange (e.g., `SLOT_DORMANT <-> SLOT_IMMATURE <-> SLOT_MATURE` neurogenesis) enforces multivalued free energy $S$ with $\hbar_{\mathrm{eff}} \propto \mu$. Note that in Wasserstein Hamiltonian flow formulations (Wu, Liu, Ye & Zhou, `arXiv:2505.11762`), the singular ratio $\Delta\sqrt{p}/\sqrt{p}$ destabilizes as $p \to 0$; by contrast, clamping $\Phi_i \ge \Phi_{\min} > 0$ and formulating dispersive dynamics in the **regular quaternion envelope** $\Psi_i \in \mathbb{H}$ eliminates division by $\sqrt{\Phi_i}$ entirely!
+
+**Real Spacetime Algebra Saturation ($\mathcal{Cl}^+_{1,3}(\mathbb{R})$, Zero Ad-Hoc $\sqrt{-1}$):**  
+In Hestenes–Doran–Lasenby **Spacetime Algebra** $\mathrm{STA} = \mathcal{Cl}_{1,3}(\mathbb{R})$ (Doran & Lasenby, *Geometric Algebra for Physicists*, 2003, Chs. 5 & 8; Lasenby, Doran & Gull, 1998), the unit `3+1D` pseudoscalar $I = \gamma_0\gamma_1\gamma_2\gamma_3$ satisfies $I^2 = -1$ purely from real spacetime geometry—fulfilling Korobochka's realist program without postulating an abstract complex scalar $\sqrt{-1}$. Every Dirac spinor lives in the **8-dimensional real even subalgebra $\mathcal{Cl}^+_{1,3}(\mathbb{R}) \cong \mathcal{Cl}_{3,0}(\mathbb{R})$** with exact canonical polar decomposition:
+$$\psi = \sqrt{\rho}\,e^{I\beta/2}\,R, \qquad R \in \mathrm{Spin}^+(1,3) \cong \mathrm{SL}(2,\mathbb{C}), \tag{2.7b}$$
+which saturates all **`8` real coordinates** (`32 B` = two `float4` registers) of the `QCPF` bilateral cortical fiber $(y_i, \Psi_i, d_i)$ **one-to-one**:
+- **`1` calibrated volume density ($\rho \leftrightarrow \Phi_i = \|\Psi_i\|_2^2$):** Conformal volume / Madelung occupancy density.
+- **`3` spatial $\mathrm{SU}(2)$ rotor coordinates ($q_i \in \mathrm{Spin}(3) \cong \mathrm{SU}(2)$):** Packed with $\sqrt{\Phi_i}$ into the sub-unit `float4` quaternion $\Psi_i = \sqrt{\Phi_i}\,q_i$.
+- **`3` hyperbolic boost rapidities ($\mathbf{y}_i \in \mathbb{B}^3_c \cong \mathbb{H}^3$):** Poincaré-ball tree-depth coordinates bridged via [`GudermannianBridge.lean`](../lean/HolofieldInvariants/GudermannianBridge.lean), combining with $q_i$ into the full 6-parameter Lorentz rotor $R \in \mathrm{SL}(2,\mathbb{C})$.
+- **`1` Yvon–Takabayasi pseudoscalar duality angle ($\beta \leftrightarrow \arcsin(2d) = \mathrm{gd}(\mathrm{artanh}(2d))$):** Directly matching Flatt's cnoidal fork rail $d$ ([`CnoidalQuadrature.lean`](../lean/HolofieldInvariants/CnoidalQuadrature.lean)), interpolating between the unforked right-hemisphere dispersive wave rail ($\beta_R \to 0$) and the forked left-hemisphere collapsed soliton rail ($\beta_L > 0$).
 
 ### 2.4 Bilinear Field–Soliton Coupling, Carrier Demodulation & Meissner Screening
 
@@ -163,7 +173,7 @@ Define the *held soliton occupancy* $\Phi(x) \equiv \mathrm{cn}^2(kx \mid m) \in
 
 *Proof.* (1) By the fundamental Jacobi identity $\mathrm{sn}^2 + \mathrm{cn}^2 = 1$, $\Psi_{\mathrm{wave}}^2 = \mathrm{sn}^2\mathrm{cn}^2 = (1 - \mathrm{cn}^2)\mathrm{cn}^2 = \Phi(1 - \Phi)$; multiplying by $4$ and rearranging gives $(2\Phi - 1)^2 + 4\Psi_{\mathrm{wave}}^2 = 4\Phi^2 - 4\Phi + 1 + 4\Phi - 4\Phi^2 = 1$. (2) Set $\eta = \mathrm{artanh}(2d)$ so $\tanh\eta = 2d$; by definition of $\mathrm{gd}(\eta)$, $\sin(\mathrm{gd}(\eta)) = \tanh\eta = 2d \implies \mathrm{gd}(\eta) = \arcsin(2d)$. (3) Direct expansion gives $(2u)^2 + (1 - u^2)^2 = 4u^2 + 1 - 2u^2 + u^4 = (1 + u^2)^2$. $\square$
 
-*Physical & Architectural Meaning:* At $\Phi = \frac{1}{2}$ (uncollapsed equilibrium), wave-interference amplitude $|\Psi_{\mathrm{wave}}| = \frac{1}{2}$ is **maximal**. Collapsing onto either discrete particle endpoint ($\Phi \to 1$ committed, or $\Phi \to 0$ rejected) forces $\Psi_{\mathrm{wave}} \to 0$ **identically**. Moreover, Eq. (3.5) directly links Flatt's fork parameter $d$ to `Holofield`'s machine-checked hyperbolic-to-spinor bridge [`GudermannianBridge.lean`](../lean/HolofieldInvariants/GudermannianBridge.lean) ($q_0 = \mathrm{sech}(\sqrt{c}\,d_H)$)!
+*Physical & Architectural Meaning:* At $\Phi = \frac{1}{2}$ (uncollapsed equilibrium), wave-interference amplitude $|\Psi_{\mathrm{wave}}| = \frac{1}{2}$ is **maximal**. Collapsing onto either discrete particle endpoint ($\Phi \to 1$ committed, or $\Phi \to 0$ rejected) forces $\Psi_{\mathrm{wave}} \to 0$ **identically**. Moreover, Eq. (3.5) directly links Flatt's fork parameter $d$ to `QCPF`'s machine-checked hyperbolic-to-spinor bridge [`GudermannianBridge.lean`](../lean/HolofieldInvariants/GudermannianBridge.lean) ($q_0 = \mathrm{sech}(\sqrt{c}\,d_H)$)!
 
 ### 3.3 Theorem 2 — $\mathrm{SU}(2) \to \mathrm{SO}(3)$ Dark-Sector Erasure & Non-Erasable Holonomy
 
@@ -306,6 +316,12 @@ On **December 23, 2026**, Yaeger, Mojica Soto-Albors, Liu, Beltramini & Harnett 
 3. **Hippocampal $8\text{ Hz}$ Future Cycling as a Schrödinger-Bridge Sampler:** Approaching bifurcations, hippocampal CA1/CA3 alternates at $8\text{ Hz}$ between mutually exclusive possible futures (Kay, Chung, Sosa, Schor & Frank, *Cell* 2020) via hardwired left–right-alternating $\sim 10\text{ Hz}$ theta sonar sweeps (Vollan, Gardner, Moser & Moser, *Nature* 2025), which narrow smoothly into a forward spotlight during voluntary pursuit (Vollan et al., Jan 2026). **He, Wu, Cai, Fang & Wu (`arXiv:2612.02373`, Dec 2026)** prove this computes an endpoint-constrained **Schrödinger Bridge** $\min_{\mathbb{P}} D_{\mathrm{KL}}(\mathbb{P}\|\mathbb{P}_0)$, where backward wave relaxation computes a goal-reachability potential $\hat{\varphi}_{\mathrm{goal}}(x)$ twisting forward sweep probabilities:
    $$P^{\mathrm{SB}}(x' \mid x) \propto P_0(x' \mid x)\,\hat{\varphi}_{\mathrm{goal}}(x'), \tag{6.3}$$
    with theta-gamma PAC tracking goal distance (Huang et al., Oct 8, 2026) and unchosen sweeps leaking sub-threshold into **Superior Colliculus** turn neurons for micro-deliberative gaze pre-tensioning (Wilhite, Frank & Scanziani, June 2026).
+4. **Coordinate-Free Causal-Diamond Metric Reconstruction, Event-Driven Proper Time ($\Delta\tau_{\mathrm{cog}}$) & Gibbons–Solodukhin Curvature Sensing:**
+   Foundational Lorentzian geometry—summarized by Sorkin's dictum ***"Order + Number = Geometry"***—proves that observers need neither coordinates, rulers, nor external clocks to reconstruct spacetime. First, **Zeeman (1964)**, **Hawking, King & McCarthy (*J. Math. Phys.* 1976)**, and **Malament (*J. Math. Phys.* 1977)** proved that knowing *only* causal partial order $p \prec q$ fixes `9/10` of a `3+1D` metric up to a local conformal scale $g'_{\mu\nu} = \Omega^2(x)\,g_{\mu\nu}$. Second, **Myrheim (1978)** and **Bombelli, Lee, Meyer & Sorkin (*Phys. Rev. Lett.* 1987)** proved that calibrated event volume in an Alexandrov causal diamond $I(p,q) = J^+(p) \cap J^-(q)$ transforms as $dV' = \Omega^n\,dV$, fixing $\Omega(x)$ and recovering proper time directly ($V_{1+1} = \tau^2/2 \implies \tau = \sqrt{2V}$; $V_{3+1} = \pi\tau^4/24 \implies \tau = (24V/\pi)^{1/4}$). Third, **Gibbons & Solodukhin (*Phys. Lett. B* 2007)** and **Roy, Sinha & Surya (*Phys. Rev. D* 2013)** proved that volume deviations from flat space measure local Ricci curvature at $O(\tau^6)$ and vacuum gravitational-wave Weyl tidal curvature at $O(\tau^8)$.
+
+   This exposes why pure unit-norm networks ($\|q_i\|_2 \equiv 1$, conformal Möbius group $\mathrm{Conf}(S^2) \cong \mathrm{SO}^+(1,3)$) capture *conformal causal cones* while discarding $\Omega$: pairing causal-asymmetric L5 BAC lightcone gating ($\Psi_{\mathrm{basal}} = 0 \implies \Psi_{\mathrm{out}} = 0$) with calibrated Pauli–Madelung density $\Phi_i$ restores both halves. On the hippocampal Schrödinger Bridge (Eq. 6.3), the overlap of the forward cone $\Phi_{\mathrm{fwd}}(x \mid e_p)$ ($J^+(e_p)$) and backward goal cone $\Phi_{\mathrm{bwd}}(e_q \mid x)$ ($J^-(e_q)$) *is* the cognitive causal diamond $I(e_p, e_q)$, yielding:
+   $$V_\diamond(e_p, e_q) = \frac{1}{N_{\mathrm{grid}}}\sum_{x=1}^{N_{\mathrm{grid}}} \Phi_{\mathrm{fwd}}(x \mid e_p)\,\Phi_{\mathrm{bwd}}(e_q \mid x), \qquad \Delta\tau_{\mathrm{cog}} = \big(c_d\,V_\diamond\big)^{1/d}, \qquad \kappa_\diamond = 1 - \frac{V_\diamond}{V_{\mathrm{flat}}(\tau) + \epsilon}. \tag{6.3b}$$
+   Two immediate zero-VRAM architectural gains follow: **(i)** pacing the `RNS-FHRR` episodic phase clock (`RNSClockPeriod.lean`) and L5 BTSP eligibility decay by $\Delta\tau_{\mathrm{cog}}$ rather than wall-clock frame count prevents idle blank-wall ticks ($V_\diamond \approx 0$) from washing out working memory while sharpening resolution during dense causal bursts (matching human subjective time perception; Sherman, Fountas, Seth & Roseboom, *Nat. Hum. Behav.* 2022); and **(ii)** under pixel-only `StrictPixelProxy` (`0` oracle `(x, y, z)` coordinates), $\kappa_\diamond > 0$ detects walls, slatted fences, and social bottlenecks pinching causal paths while $\kappa_\diamond < 0$ flags open multi-path arenas.
 
 ### 6.4 True Bilateral Dual-Hemisphere $\mathrm{SL}(2, \mathbb{C})$ Gauge Partnership
 
@@ -453,9 +469,9 @@ PYTHONPATH=. python3 -m unittest tests/test_holofield_lean_v4_invariants.py -v
 
 ## Acknowledgments & Special Thanks
 
-This work builds directly on open research and clean-room conceptual foundations credited across the `Solis`, `Helion`, and `Holofield` repositories. Special thanks to:
+This work builds directly on open research and clean-room conceptual foundations credited across the `QCPF`, `Solis`, `Helion`, and `Holofield` repositories. Special thanks to:
 
-- **[@cirnosad](https://x.com/cirnosad)** (*Korobochka*) — for *SpinorFlow*, *Relativistic Soliton Mechanics* (2025), *Quantum Mechanics from the Schwinger Limit* (2025), and dropping breadcrumbs along the way across `Solis`, `Helion`, and `Holofield`.
+- **[@cirnosad](https://x.com/cirnosad)** (*Korobochka*) — for *SpinorFlow*, *Relativistic Soliton Mechanics* (2025), *Quantum Mechanics from the Schwinger Limit* (2025), and dropping breadcrumbs along the way across `QCPF`, `Solis`, `Helion`, and `Holofield`.
 - **Vivien Cheng, Jerry Liu, Stuart H. Sul, Yasa Baig, Morris Yau, and Christopher Ré** (Stanford Hazy Research — [*Plato's Key: The Shared Geometry of Language Models*](https://arxiv.org/abs/2612.33762), [`HazyResearch/platos-key`](https://github.com/HazyResearch/platos-key)) and **Leo Kozachkov, Ksenia V. Kastanenka, and Dmitry Krotov** (*PNAS* 2023) — cited in `Solis` for cross-model orthogonal Procrustes geometry and the neuron–astrocyte two-timescale framing.
 - **[@tomdcore](https://x.com/tomdcore) (Tomás Correia)** ([`Toolbloxindex/OpenStriker`](https://github.com/Toolbloxindex/OpenStriker), `MIT`), **Denis Sachek** ([`SachekDenis/SpinorMind`](https://github.com/SachekDenis/SpinorMind), `MIT`), **[`evaccorp/MarsMV4`](https://github.com/evaccorp/MarsMV4)**, **[`mbzuai-oryx/LoopedWSP`](https://github.com/mbzuai-oryx/LoopedWSP)** ([`arXiv:2612.41432`](https://arxiv.org/abs/2612.41432), `MIT`), **JetBrains Research** ([`jet-complexity/ai-complexity-notes`](https://github.com/jet-complexity/ai-complexity-notes), `CC-BY-4.0`), and **Isaac Gibbs & Emmanuel J. Candès** (NeurIPS 2021, *Adaptive Conformal Inference Under Distribution Shift*) — cited in `Helion` for clean-room conceptual inspiration on negative oracle mutation self-testing, dual-mode sandbox isolation, Critically Damped GENERIC Lyapunov stopping energy, metric-polar and zero-SFU dyadic spinor geometry, looped weight-space snapping, fresh-context adversarial auditing, and online conformal calibration.
 - **James Jackson** ([`SymbioteOS`](https://github.com/jacksonjp0311-gif/symbioteos), `MIT`) — for clean-room conceptual inspiration on drift coherence, cellular sheaf arbitration, stateless spike bypass, micro-verifiers, and idle-tab pacing.
@@ -469,7 +485,7 @@ This work builds directly on open research and clean-room conceptual foundations
   title   = {Biphasic Spinor--Soliton Possibility Fields: Unifying Classical Soliton Mechanics, Modular Cnoidal Gauge Forks, Open-Quantum Lindblad Collapse, and Bilateral Ephaptic Neurodynamics in Bounded-Memory Neural Networks},
   year    = {2026},
   month   = dec,
-  url     = {https://github.com/Vibin6up/Holofield}
+  url     = {https://github.com/Vibin6up/QCPF}
 }
 ```
 
@@ -485,6 +501,15 @@ This work builds directly on open research and clean-room conceptual foundations
 - **Woinowsky-Krieger, S. (1950).** The Effect of an Axial Force on the Vibration of Hinged Bars. *Journal of Applied Mechanics*, 17(1), 35–36.
 - **Heimburg, T., & Jackson, A. D. (2005, July).** On soliton propagation in biomembranes and nerves. *PNAS*, 102(28), 9790–9795. DOI: `10.1073/pnas.0503823102`.
 - **González-Pérez, A., Budvytyte, R., Mosgaard, L. D., Nissen, S., & Heimburg, T. (2014, Sept).** Penetration of action potentials during collision in the median and lateral giant axons of invertebrates. *Physical Review X*, 4(3), 031047. DOI: `10.1103/PhysRevX.4.031047`.
+- **Zeeman, E. C. (1964).** Causality implies the Lorentz group. *Journal of Mathematical Physics*, 5(4), 490–493.
+- **Hawking, S. W., King, A. R., & McCarthy, P. J. (1976).** A new topology for curved space–time which incorporates the causal, differential, and conformal structures. *Journal of Mathematical Physics*, 17(2), 174–181.
+- **Malament, D. B. (1977).** The class of continuous timelike curves determines the topology of spacetime. *Journal of Mathematical Physics*, 18(7), 1399–1404.
+- **Myrheim, J. (1978).** *Statistical Geometry.* CERN Preprint `TH-2538`.
+- **Bombelli, L., Lee, J., Meyer, D., & Sorkin, R. D. (1987).** Space-time as a causal set. *Physical Review Letters*, 59(5), 521–524.
+- **Lasenby, A., Doran, C., & Gull, S. (1998).** Gravity, gauge theories and geometric algebra. *Phil. Trans. R. Soc. Lond. A*, 356(1737), 487–582 (`arXiv:gr-qc/0405033`).
+- **Doran, C., & Lasenby, A. (2003).** *Geometric Algebra for Physicists.* Cambridge University Press.
+- **Gibbons, G. W., & Solodukhin, S. N. (2007).** The Geometry of Small Causal Diamonds. *Physics Letters B*, 649(4), 317–324 (`arXiv:hep-th/0703098`).
+- **Roy, M., Sinha, D., & Surya, S. (2013).** Discrete geometry of a small causal diamond. *Physical Review D*, 87(4), 044046 (`arXiv:1212.0631`).
 
 ### B. Quantum-Like Cognition, Contextuality, GKSL/Lindblad Dynamics & Quantum Automata
 - **Ambainis, A., & Watrous, J. (2002).** Two-way finite automata with quantum and classical states. *Theoretical Computer Science*, 287(1), 299–311 (`arXiv:cs/9901016`). DOI: `10.1016/S0304-3975(02)00138-X`.
@@ -670,3 +695,4 @@ This work builds directly on open research and clean-room conceptual foundations
 - **Kang, J. U., Snyder, L. H., & Mooshagian, E. (2026).** A causal role for the posterior corpus callosum in bimanual coordination. *PNAS*, 123, e2516541123.
 - **Shi, L., & Xue, G. (2026, Dec).** Engagement-Dependent Neural Entrainment Underlies Dissociable tACS Effects on Item and Sequence Working Memory. *eLife*, `10.7554/eLife.111966.1`.
 - **Bonnasse-Gahot, L., & Pallier, C. (2026).** Left-right asymmetry in predicting brain activity from LLMs' representations emerges with their formal linguistic competence. *Neurobiology of Language* (`arXiv:2602.12811`).
+- **Sherman, M. T., Fountas, Z., Seth, A. K., & Roseboom, W. (2022).** Trial-by-trial predictions of subjective time from human brain activity. *Nature Human Behaviour*, 6, 1551–1562.
