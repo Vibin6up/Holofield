@@ -32,8 +32,9 @@ from __future__ import annotations
 
 import itertools
 import math
+from collections import deque
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Literal, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -360,6 +361,7 @@ class HolographicWaveBus(nn.Module):
         self.register_buffer("tract_lengths", torch.linspace(0.4, 1.4, n_ganglia, dtype=dtype))
         # Slow astrocytic Ca2+ softmax denominator z_astro (prevents broadcast capture)
         self.register_buffer("z_astro", torch.full((n_ganglia,), 1.0, dtype=dtype))
+        self.clifford_tracker = CliffordTorusOrthantTracker(window=128)
         self.sleep_pressure_accum: float = 0.0
         self.last_echo_gain: float = 0.0
 
@@ -1122,6 +1124,152 @@ def promote_cycle_nucleus(prev_nucleus: Tensor, cycle_rotor: Tensor) -> Tuple[Te
     return n_t, quat_conj(c_u)
 
 
+def su2_orthant_codes(q: Tensor) -> Tensor:
+    """Map (..., 4) SU(2) spinors onto {+1, -1}^4 tesseract orthant indices 0..15."""
+    b0 = (q[..., 0] >= 0.0).to(dtype=torch.int64)
+    b1 = (q[..., 1] >= 0.0).to(dtype=torch.int64)
+    b2 = (q[..., 2] >= 0.0).to(dtype=torch.int64)
+    b3 = (q[..., 3] >= 0.0).to(dtype=torch.int64)
+    return (b0 << 3) | (b1 << 2) | (b2 << 1) | b3
+
+
+def su2_orthant_bitmask(q: Tensor) -> int:
+    """Return 16-bit occupancy mask of visited {+1, -1}^4 orthants for spinor batch q."""
+    codes = su2_orthant_codes(q).detach().reshape(-1).cpu().tolist()
+    mask = 0
+    for c in codes:
+        mask |= 1 << (int(c) & 15)
+    return mask
+
+
+class CliffordTorusOrthantTracker:
+    """Live {+1, -1}^4 (16-orthant) SU(2) Clifford-torus occupancy & AHP detuning tracker.
+
+    - CREATIVE mode: coprime Bohr-lift windings (1, sqrt(5)) stepped with zero-SFU
+      2D rational Cayley rotors sweep >= 14/16 (typ. 16/16) orthants over 64-128 ticks.
+    - LOGIC mode: rational chord knot lock (e.g. 1:1) stays confined to <= 6/16 (typ. 4/16).
+    - trigger_ahp_detune(): releases rational lock back to coprime windings without
+      resetting torus phase, recovering >= 14/16 orthants within 64 ticks.
+    """
+
+    def __init__(
+        self,
+        window: int = 128,
+        dt_phase: float = 0.73,
+        mode: Literal["CREATIVE", "LOGIC"] = "CREATIVE",
+    ) -> None:
+        self.window = max(16, int(window))
+        self.dt_phase = float(dt_phase)
+        self.mode: Literal["CREATIVE", "LOGIC"] = mode
+        inv_s2 = 1.0 / math.sqrt(2.0)
+        self._z1_re = inv_s2
+        self._z1_im = 0.0
+        self._z2_re = inv_s2
+        self._z2_im = 0.0
+        self._masks: deque[int] = deque(maxlen=self.window)
+        self._w1 = 1.0
+        self._w2 = math.sqrt(5.0) if mode == "CREATIVE" else 1.0
+        self._r1_c, self._r1_s = self._make_rotor_2d(self._w1 * self.dt_phase)
+        self._r2_c, self._r2_s = self._make_rotor_2d(self._w2 * self.dt_phase)
+        self.last_norm_err: float = 0.0
+        self.ahp_detune_count: int = 0
+
+    @staticmethod
+    def _make_rotor_2d(angle: float) -> Tuple[float, float]:
+        t = math.tan(0.5 * float(angle))
+        t2 = t * t
+        inv = 1.0 / (1.0 + t2)
+        return (1.0 - t2) * inv, (2.0 * t) * inv
+
+    def set_mode(
+        self,
+        mode: Literal["CREATIVE", "LOGIC"],
+        harmonic_ratio: Tuple[float, float] | None = None,
+        clear_window: bool = False,
+    ) -> None:
+        self.mode = mode
+        if harmonic_ratio is not None:
+            self._w1, self._w2 = float(harmonic_ratio[0]), float(harmonic_ratio[1])
+        elif mode == "CREATIVE":
+            self._w1, self._w2 = 1.0, math.sqrt(5.0)
+        else:
+            # Rational 1:1 chord knot lock: align z2 phase with z1 so trajectory stays on <=4 orthants
+            self._w1, self._w2 = 1.0, 1.0
+            self._z2_re, self._z2_im = self._z1_re, self._z1_im
+        self._r1_c, self._r1_s = self._make_rotor_2d(self._w1 * self.dt_phase)
+        self._r2_c, self._r2_s = self._make_rotor_2d(self._w2 * self.dt_phase)
+        if clear_window:
+            self._masks.clear()
+
+    def trigger_ahp_detune(self) -> None:
+        """Post-burst AHP ratio detuning back to coprime CREATIVE Bohr-lift exploration."""
+        self.set_mode("CREATIVE", harmonic_ratio=(1.0, math.sqrt(5.0)), clear_window=True)
+        self.ahp_detune_count += 1
+
+    @property
+    def occupancy_mask(self) -> int:
+        mask = 0
+        for m in self._masks:
+            mask |= m
+        return mask
+
+    @property
+    def visited_orthants(self) -> int:
+        return self.occupancy_mask.bit_count()
+
+    def observe_spinors(self, q: Tensor) -> Dict[str, int]:
+        m = su2_orthant_bitmask(q)
+        self._masks.append(m)
+        um = self.occupancy_mask
+        return {"tick_mask": m, "mask_u16": um, "visited_orthants": um.bit_count()}
+
+    def step_torus(
+        self,
+        steps: int = 1,
+        mode: Literal["CREATIVE", "LOGIC"] | None = None,
+        dtype: torch.dtype = torch.float64,
+    ) -> Dict[str, object]:
+        if mode is not None and mode != self.mode:
+            self.set_mode(mode, clear_window=True)
+        max_err = 0.0
+        inv_s2 = 1.0 / math.sqrt(2.0)
+        for _ in range(max(1, int(steps))):
+            nz1r = self._r1_c * self._z1_re - self._r1_s * self._z1_im
+            nz1i = self._r1_s * self._z1_re + self._r1_c * self._z1_im
+            nz2r = self._r2_c * self._z2_re - self._r2_s * self._z2_im
+            nz2i = self._r2_s * self._z2_re + self._r2_c * self._z2_im
+            self._z1_re, self._z1_im = nz1r, nz1i
+            self._z2_re, self._z2_im = nz2r, nz2i
+            q_sq = nz1r * nz1r + nz1i * nz1i + nz2r * nz2r + nz2i * nz2i
+            err = abs(math.sqrt(q_sq) - 1.0)
+            if err > max_err:
+                max_err = err
+            # Keep exact Clifford-torus balance |z1|=|z2|=1/sqrt(2) with zero long-run drift
+            n1 = math.sqrt(max(1e-24, nz1r * nz1r + nz1i * nz1i))
+            n2 = math.sqrt(max(1e-24, nz2r * nz2r + nz2i * nz2i))
+            self._z1_re, self._z1_im = (nz1r / n1) * inv_s2, (nz1i / n1) * inv_s2
+            self._z2_re, self._z2_im = (nz2r / n2) * inv_s2, (nz2i / n2) * inv_s2
+            code = (
+                ((1 if self._z1_re >= 0.0 else 0) << 3)
+                | ((1 if self._z1_im >= 0.0 else 0) << 2)
+                | ((1 if self._z2_re >= 0.0 else 0) << 1)
+                | (1 if self._z2_im >= 0.0 else 0)
+            )
+            self._masks.append(1 << code)
+        self.last_norm_err = max_err
+        q_cur = torch.tensor(
+            [self._z1_re, self._z1_im, self._z2_re, self._z2_im], dtype=dtype
+        )
+        um = self.occupancy_mask
+        return {
+            "q": q_cur,
+            "mask_u16": um,
+            "visited_orthants": um.bit_count(),
+            "mode": self.mode,
+            "norm_err": max_err,
+        }
+
+
 __all__ = [
     "RNS_MODULI",
     "RNSPhaseClock",
@@ -1146,6 +1294,9 @@ __all__ = [
     "DefaultModeCavity",
     "AdaptiveVernierPLL",
     "promote_cycle_nucleus",
+    "su2_orthant_codes",
+    "su2_orthant_bitmask",
+    "CliffordTorusOrthantTracker",
     "WaveBusStats",
     "HolographicWaveBus",
     "EventBoundaryStamp",

@@ -228,6 +228,8 @@ class AutonomousMarmosetAgent:
         self.locked_vocab_words: set[str] = set()
         self.vocal_attempts: int = 0
         self.vocal_hits: int = 0
+        self.pending_heading_probe: Dict[str, object] | None = None
+        self.last_unconfounded: Dict[str, float] | None = None
 
     def _tile_holon_key(self, gx: float, gy: float) -> Tensor:
         """Continuous toroidal RNS-FHRR wave key for (gx, gy) (ZERO SHA-256!)."""
@@ -1548,6 +1550,14 @@ class AutonomousMarmosetAgent:
         # 1. Sleep automatically when adenosine saturates near NREM threshold
         if ad >= 0.65:
             return self._finalize_action(7)
+        # 1b. Active +v / -v heading-reversal micro-probe to unconfound drift vs. gradient
+        if self.pending_heading_probe is not None:
+            q_acts = self.pending_heading_probe.get("actions")
+            if isinstance(q_acts, list) and q_acts:
+                act_probe = int(q_acts.pop(0))
+                if not q_acts:
+                    self.pending_heading_probe["dispatched"] = True
+                return self._finalize_action(act_probe)
         # 2. Brief bounded wait when partner just signaled tired
         if self.belief.partner_tired:
             return self._finalize_action(6)
@@ -1761,6 +1771,46 @@ class AutonomousMarmosetAgent:
 
         return self._finalize_action(best_a)
 
+    def trigger_heading_reversal_probe(
+        self,
+        question: object | None = None,
+        *,
+        forward_action: int = 3,
+        v_speed: float = 1.0,
+    ) -> Tuple[int, int]:
+        """Queue symmetric +v / -v motor reversal micro-probe on DRIFT_VS_GRADIENT ambiguity."""
+        opp_map = {0: 1, 1: 0, 2: 3, 3: 2}
+        a_pos = int(forward_action) if int(forward_action) in opp_map else 3
+        a_neg = opp_map[a_pos]
+        self.pending_heading_probe = {
+            "actions": [a_pos, a_neg],
+            "pair": (a_pos, a_neg),
+            "v_speed": float(v_speed),
+            "question": question,
+            "dispatched": False,
+        }
+        return a_pos, a_neg
+
+    def resolve_heading_reversal_probe(
+        self,
+        d_pos: float,
+        d_neg: float,
+        v_speed: float = 1.0,
+    ) -> Dict[str, float]:
+        """Separate world drift (d_+ + d_-)/2 from spatial gradient (d_+ - d_-)/(2v)."""
+        from holofield.locomotion3d import unconfound_drift_vs_gradient
+
+        raw = unconfound_drift_vs_gradient(float(d_pos), float(d_neg), v_speed=float(v_speed))
+        res = {
+            "dt_c": float(raw["dt_c"]),
+            "v_dot_grad_c": float(raw["v_dot_grad_c"]),
+            "grad_c": float(raw["grad_c"]),
+            "unconfounded": 1.0,
+        }
+        self.last_unconfounded = res
+        self.pending_heading_probe = None
+        return res
+
     def verify_world_echo(
         self,
         proposal_id: int,
@@ -1769,16 +1819,41 @@ class AutonomousMarmosetAgent:
         *,
         holon_name: str = "HippocampalHolon",
         theta_echo: float = 0.55,
+        epistemic_question: object | None = None,
+        d_pos: float | None = None,
+        d_neg: float | None = None,
+        v_speed: float = 1.0,
     ) -> Dict[str, object]:
-        """Promote a pending HYPOTHESIS -> VERIFIED via L5 BTSP after consonant sensory echo."""
+        """Promote a pending HYPOTHESIS -> VERIFIED via L5 BTSP after consonant sensory echo.
+
+        When an EpistemicQuestion flags DRIFT_VS_GRADIENT ambiguity, blocks VERIFIED
+        promotion until symmetric +v / -v measurements unconfound world drift vs. gradient.
+        """
+        q_kind = str(getattr(epistemic_question, "ambiguity_kind", "")) if epistemic_question is not None else ""
+        needs_probe = (q_kind == "DRIFT_VS_GRADIENT") or (self.pending_heading_probe is not None)
+        probe_res: Dict[str, float] | None = None
+        if needs_probe:
+            if d_pos is None or d_neg is None:
+                pair = self.trigger_heading_reversal_probe(epistemic_question, v_speed=v_speed)
+                return {
+                    "promoted": False,
+                    "reason": "AWAITING_HEADING_REVERSAL_PROBE",
+                    "probe_actions": pair,
+                    "g_real": 0.0,
+                }
+            probe_res = self.resolve_heading_reversal_probe(d_pos, d_neg, v_speed=v_speed)
+
         hol = self.brain.holons.get(holon_name) or next(iter(self.brain.holons.values()))
-        return hol.verify_hypothesis_with_world_echo(
+        out = hol.verify_hypothesis_with_world_echo(
             proposal_id=proposal_id,
             psi_pred=psi_pred,
             psi_echo=psi_echo,
             theta_echo=theta_echo,
             btsp_trace=self.brain.btsp_trace,
         )
+        if probe_res is not None:
+            out["unconfounded"] = probe_res
+        return out
 
 
 __all__ = [

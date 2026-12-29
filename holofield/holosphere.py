@@ -105,6 +105,8 @@ class HolosphereConfig:
     # Sprint Q8 opt-in open toroidal throat [0.04, 0.96] & post-collapse AHP recirculation
     open_throat_v41: bool = False
     gamma_ahp: float = 1.5
+    # Sprint Q9 opt-in live {+1,-1}^4 Clifford-torus 16-orthant tracking
+    track_clifford_orthants: bool = False
     dtype: torch.dtype = torch.float32
 
     @property
@@ -584,6 +586,11 @@ class Holosphere(nn.Module):
         self.gaba_b_shunt: float = 0.0
         self.post_burst_ahp: bool = False
         self.hazard_halter = CompetingHazardHalter()
+        from holofield.wave_bus import CliffordTorusOrthantTracker
+
+        self.clifford_tracker: CliffordTorusOrthantTracker | None = (
+            CliffordTorusOrthantTracker(window=64) if self.cfg.manifold == "su2" else None
+        )
         self.last_collapse: Dict[str, float] = {
             "q_acc": 0.0,
             "q_rej": 0.0,
@@ -668,9 +675,21 @@ class Holosphere(nn.Module):
             max=self.cfg.gamma_max,
         )
 
-    def trigger_ahp_recirculation(self, active: bool = True) -> None:
+    def trigger_ahp_recirculation(self, active: bool = True, detune_clifford: bool = True) -> None:
         """Toggle post-burst refractory AHP recirculation back toward Phi = 0.5 equator."""
         self.post_burst_ahp = bool(active)
+        if active and detune_clifford and self.clifford_tracker is not None:
+            self.clifford_tracker.trigger_ahp_detune()
+
+    def step_clifford_ergodicity(
+        self,
+        steps: int = 1,
+        mode: Literal["CREATIVE", "LOGIC"] | None = None,
+    ) -> Dict[str, object]:
+        """Advance live SU(2) Clifford-torus {+1,-1}^4 orthant tracking."""
+        if self.clifford_tracker is None:
+            return {"visited_orthants": 0, "mask_u16": 0, "mode": "NONE", "norm_err": 0.0}
+        return self.clifford_tracker.step_torus(steps=steps, mode=mode, dtype=torch.float64)
 
     def step(
         self,
@@ -737,6 +756,8 @@ class Holosphere(nn.Module):
                 include_fiber=include_fiber,
                 sc_popout=sc_popout,
             )
+            if self.cfg.track_clifford_orthants and self.clifford_tracker is not None:
+                self.clifford_tracker.observe_spinors(next_psi)
             self.last_fp_loss = float(((next_psi - state) ** 2).sum(dim=-1).detach().mean().item())
             h_rec = self._gather_field(state, j_scale=j_scale)
             energy = (

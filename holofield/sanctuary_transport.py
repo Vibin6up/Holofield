@@ -148,6 +148,7 @@ class SanctuaryObservation:
     eyes_rgb: np.ndarray  # uint8 shape (n_agents, 2, H, W, 3)
     sensors: List[Dict[str, object]] = field(default_factory=list)
     weather: Dict[str, object] = field(default_factory=dict)
+    callosum_watch: Dict[str, object] = field(default_factory=dict)
     flags: int = 0
 
 
@@ -167,7 +168,10 @@ def pack_observation(obs: SanctuaryObservation) -> bytes:
         raise ValueError(f"Expected eyes_rgb shape (N, 2, H, W, 3), got {eyes.shape}")
     n_agents, _, eye_h, eye_w, _ = eyes.shape
     eye_bytes = eyes.tobytes()
-    meta_bytes = json.dumps({"sensors": obs.sensors, "weather": obs.weather}, separators=(",", ":")).encode("utf-8")
+    meta_dict: Dict[str, object] = {"sensors": obs.sensors, "weather": obs.weather}
+    if obs.callosum_watch:
+        meta_dict["callosum_watch"] = obs.callosum_watch
+    meta_bytes = json.dumps(meta_dict, separators=(",", ":")).encode("utf-8")
     hdr = struct.pack(
         HEADER_FMT,
         SANCTUARY_MAGIC,
@@ -205,6 +209,7 @@ def unpack_observation(payload: bytes | memoryview) -> SanctuaryObservation:
         eyes_rgb=eyes,
         sensors=list(meta.get("sensors", [])),
         weather=dict(meta.get("weather", {})),
+        callosum_watch=dict(meta.get("callosum_watch", {})),
         flags=int(flags),
     )
 
@@ -222,10 +227,32 @@ class ShmRingTransport:
             self.slot_size = (self._shm.size - SHM_HDR_SIZE) // 2
             self._total_size = self._shm.size
         self._seq: int = 0
+        self._callosum_daemon: Optional[object] = None
         if self._owner:
             struct.pack_into(SHM_HDR_FMT, self._shm.buf, 0, 0, 0, 0, 0)
 
+    def attach_callosum_daemon(self, daemon: Optional[object]) -> None:
+        """Attach an optional AsyncCallosumWaveDaemon for lock-free read_watch() tagging."""
+        self._callosum_daemon = daemon
+
+    def poll_callosum_watch(self) -> Optional[Dict[str, object]]:
+        if self._callosum_daemon is None or not hasattr(self._callosum_daemon, "read_watch"):
+            return None
+        snap = self._callosum_daemon.read_watch()  # type: ignore[attr-defined]
+        return snap.to_dict() if snap is not None else None
+
     def write(self, obs: SanctuaryObservation) -> int:
+        if (not obs.callosum_watch) and self._callosum_daemon is not None:
+            cw = self.poll_callosum_watch()
+            if cw is not None:
+                obs = SanctuaryObservation(
+                    tick_id=obs.tick_id,
+                    eyes_rgb=obs.eyes_rgb,
+                    sensors=obs.sensors,
+                    weather=obs.weather,
+                    callosum_watch=cw,
+                    flags=obs.flags,
+                )
         raw = pack_observation(obs)
         if len(raw) > self.slot_size:
             raise ValueError(f"Observation ({len(raw)} B) exceeds SHM slot size ({self.slot_size} B)")

@@ -504,9 +504,87 @@ def train_locomotion3d_on_warp(
     }
 
 
+def unconfound_drift_vs_gradient(
+    rate_pos: Tensor | float,
+    rate_neg: Tensor | float,
+    v_speed: Tensor | float = 1.0,
+    eps: float = 1e-8,
+) -> Dict[str, Tensor | float]:
+    """Separate temporal world drift from spatial slope via symmetric +v / -v probing.
+
+    Given forward rate d_+ = d_t c + v * grad c and reversed rate d_- = d_t c - v * grad c:
+      d_t c      = 0.5 * (d_+ + d_-)
+      v * grad c = 0.5 * (d_+ - d_-)
+      grad c     = 0.5 * (d_+ - d_-) / v
+    """
+    if isinstance(rate_pos, Tensor) or isinstance(rate_neg, Tensor) or isinstance(v_speed, Tensor):
+        rp = torch.as_tensor(rate_pos, dtype=torch.float64)
+        rn = torch.as_tensor(rate_neg, dtype=torch.float64)
+        vs = torch.as_tensor(v_speed, dtype=rp.dtype, device=rp.device)
+        v_safe = torch.where(vs.abs() < eps, torch.full_like(vs, eps), vs)
+        dt_c = 0.5 * (rp + rn)
+        v_dot_grad = 0.5 * (rp - rn)
+        return {"dt_c": dt_c, "v_dot_grad_c": v_dot_grad, "grad_c": v_dot_grad / v_safe}
+    rp_f, rn_f, v_f = float(rate_pos), float(rate_neg), float(v_speed)
+    v_safe_f = eps if abs(v_f) < eps else v_f
+    dt_c_f = 0.5 * (rp_f + rn_f)
+    vg_f = 0.5 * (rp_f - rn_f)
+    return {"dt_c": dt_c_f, "v_dot_grad_c": vg_f, "grad_c": vg_f / v_safe_f}
+
+
+class HeadingReversalMicroProbe3D:
+    """Stateful +v / -v 3D motor micro-probe triggered by DRIFT_VS_GRADIENT ambiguity."""
+
+    def __init__(self) -> None:
+        self.active: bool = False
+        self.phase: int = 0
+        self.probe_speed: float = 0.30
+        self._c0: float = 0.0
+        self._c1: float = 0.0
+        self._d_pos: float = 0.0
+        self.last_result: Optional[Dict[str, float]] = None
+
+    def start(self, c0: float, probe_speed: float = 0.30) -> None:
+        self.active = True
+        self.phase = 0
+        self.probe_speed = max(1e-4, float(probe_speed))
+        self._c0 = float(c0)
+        self._c1 = float(c0)
+        self._d_pos = 0.0
+
+    def step_motor(self, c_now: float, dt: float = 0.12) -> Tuple[Optional[Tensor], Optional[Dict[str, float]]]:
+        """Emit +v then -v motor command, returning unconfounded (dt_c, grad_c) on completion."""
+        if not self.active:
+            return None, None
+        dt_s = max(1e-6, float(dt))
+        if self.phase == 0:
+            self.phase = 1
+            return torch.tensor([self.probe_speed, 0.0, 0.0, 0.0], dtype=torch.float32), None
+        if self.phase == 1:
+            self._c1 = float(c_now)
+            self._d_pos = (self._c1 - self._c0) / dt_s
+            self.phase = 2
+            return torch.tensor([-self.probe_speed, 0.0, 0.0, 0.0], dtype=torch.float32), None
+        d_neg = (float(c_now) - self._c1) / dt_s
+        raw = unconfound_drift_vs_gradient(self._d_pos, d_neg, v_speed=self.probe_speed)
+        res = {
+            "dt_c": float(raw["dt_c"]),
+            "v_dot_grad_c": float(raw["v_dot_grad_c"]),
+            "grad_c": float(raw["grad_c"]),
+            "d_pos": float(self._d_pos),
+            "d_neg": float(d_neg),
+        }
+        self.last_result = res
+        self.active = False
+        self.phase = 0
+        return None, res
+
+
 __all__ = [
     "build_ego_feature_vec",
     "MarmosetMotorPolicy3D",
+    "unconfound_drift_vs_gradient",
+    "HeadingReversalMicroProbe3D",
     "eval_locomotion3d_policy",
     "train_locomotion3d_on_warp",
 ]

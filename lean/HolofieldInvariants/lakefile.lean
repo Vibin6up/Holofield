@@ -21,5 +21,6 @@ lean_lib HolofieldInvariants where
     `GenesisPrimeTensionAndCayleyPassivity,
     `ChiralDMAndVariationalPhi4,
     `HarmonicChordAndNestedCavity,
-    `VernierPLLAndTelescopingNucleus
+    `VernierPLLAndTelescopingNucleus,
+    `BilateralZeroDivisorAndCliffordErgodicity
   ]

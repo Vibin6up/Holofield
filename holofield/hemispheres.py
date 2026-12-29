@@ -25,18 +25,20 @@ our zero-SFU Gudermannian-Cayley bridge (poincare_to_su2_cayley):
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, Literal
+from typing import TYPE_CHECKING, Dict, Literal, Optional, Tuple
 
 import torch
 import torch.nn as nn
 from torch import Tensor
 
+from holofield.evidence_ledger import EpistemicQuestion, EvidenceLedger
 from holofield.spinor_math import (
     cayley_fiber_rotor,
     cayley_su2,
     clamp_poincare_rational,
     hopf_project_s2,
     poincare_to_su2_cayley,
+    quat_conj,
     quat_mul,
     su2_to_poincare_cayley,
 )
@@ -45,6 +47,122 @@ if TYPE_CHECKING:
     from holofield.holosphere import Holosphere
 
 HemisphereMode = Literal["LOGIC", "CREATIVE", "BALANCED"]
+
+
+def octonion_conj(u: Tensor) -> Tensor:
+    """Cayley-Dickson conjugate on 8D octonion fibers (..., 8)."""
+    return torch.cat([quat_conj(u[..., :4]), -u[..., 4:]], dim=-1)
+
+
+def octonion_mul(u: Tensor, v: Tensor) -> Tensor:
+    """Hurwitz 8D octonion product via Cayley-Dickson doubling of quaternions."""
+    p, q = u[..., :4], u[..., 4:]
+    r, s = v[..., :4], v[..., 4:]
+    lo = quat_mul(p, r) - quat_mul(quat_conj(s), q)
+    hi = quat_mul(s, p) + quat_mul(q, quat_conj(r))
+    return torch.cat([lo, hi], dim=-1)
+
+
+def sedenion_partner(a: Tensor) -> Tensor:
+    """Complementary balanced-sign observer partner (a_L, -a_R) on 16D fibers."""
+    return torch.cat([a[..., :8], -a[..., 8:]], dim=-1)
+
+
+def sedenion_mul(a: Tensor, x: Tensor) -> Tensor:
+    """16D Cayley-Dickson sedenion product combining left/right 8D hemisphere fibers."""
+    al, ar = a[..., :8], a[..., 8:]
+    xl, xr = x[..., :8], x[..., 8:]
+    left = octonion_mul(al, xl) - octonion_mul(octonion_conj(xr), ar)
+    right = octonion_mul(xr, al) + octonion_mul(ar, octonion_conj(xl))
+    return torch.cat([left, right], dim=-1)
+
+
+def bilateral_16d_fold_observe(a: Tensor, x: Tensor) -> Tuple[Tensor, Tensor]:
+    """Observe a 16D state through orthogonal sign views (a_L, +a_R) and (a_L, -a_R)."""
+    return sedenion_mul(a, x), sedenion_mul(sedenion_partner(a), x)
+
+
+def decode_bilateral_left(a: Tensor, y_pos: Tensor, y_neg: Tensor, eps: float = 1e-12) -> Tensor:
+    """Exact two-view fold-back recovery through the left 8D octonion block."""
+    al = a[..., :8]
+    s_l = y_pos[..., :8] + y_neg[..., :8]
+    s_r = y_pos[..., 8:] + y_neg[..., 8:]
+    denom = (2.0 * (al * al).sum(dim=-1, keepdim=True)).clamp_min(float(eps))
+    return torch.cat([octonion_mul(octonion_conj(al), s_l), octonion_mul(s_r, octonion_conj(al))], dim=-1) / denom
+
+
+def decode_bilateral_right(a: Tensor, y_pos: Tensor, y_neg: Tensor, eps: float = 1e-12) -> Tensor:
+    """Exact two-view fold-back recovery through the right 8D octonion block."""
+    ar = a[..., 8:]
+    d_r = y_pos[..., 8:] - y_neg[..., 8:]
+    d_l = y_neg[..., :8] - y_pos[..., :8]
+    denom = (2.0 * (ar * ar).sum(dim=-1, keepdim=True)).clamp_min(float(eps))
+    return (
+        torch.cat(
+            [
+                octonion_conj(octonion_mul(octonion_conj(ar), d_r)),
+                octonion_conj(octonion_mul(d_l, octonion_conj(ar))),
+            ],
+            dim=-1,
+        )
+        / denom
+    )
+
+
+def evaluate_bilateral_16d_syndrome(
+    a: Tensor,
+    y_pos: Tensor,
+    y_neg: Tensor,
+    *,
+    theta_syn: float = 0.20,
+    p_l: float | None = None,
+    p_r: float | None = None,
+    what_anchor: str = "callosal_16d",
+    step: int = 0,
+    ambiguity_kind: str = "BILATERAL_SYNDROME",
+    ledger: EvidenceLedger | None = None,
+) -> Dict[str, object]:
+    """Compute ground-truth-free Sigma_bilat = ||X_hat_L - X_hat_R||_2 and abstain on contradiction."""
+    x_hat_l = decode_bilateral_left(a, y_pos, y_neg)
+    x_hat_r = decode_bilateral_right(a, y_pos, y_neg)
+    sigma_vec = (x_hat_l - x_hat_r).norm(dim=-1)
+    sigma_bilat = float(sigma_vec.max().item()) if sigma_vec.numel() > 0 else 0.0
+    where_slot = int(sigma_vec.reshape(-1).argmax().item()) if sigma_vec.numel() > 0 else 0
+    has_probs = (p_l is not None) and (p_r is not None)
+    p_abstain = max(0.0, 1.0 - float(p_l) - float(p_r)) if has_probs else 0.0  # type: ignore[arg-type]
+    abstain_dom = has_probs and (p_abstain > max(float(p_l), float(p_r)))  # type: ignore[arg-type]
+
+    if sigma_bilat > float(theta_syn) or abstain_dom:
+        q = EpistemicQuestion(
+            why_syndrome=sigma_bilat,
+            what_anchor=what_anchor,
+            where_slot=where_slot,
+            ambiguity_kind=ambiguity_kind,
+            p_abstain=p_abstain,
+            step=int(step),
+        )
+        if ledger is not None:
+            ledger.append_epistemic_question(step=int(step), question=q)
+        return {
+            "x_hat_l": x_hat_l,
+            "x_hat_r": x_hat_r,
+            "sigma_vec": sigma_vec,
+            "sigma_bilat": sigma_bilat,
+            "p_abstain": p_abstain,
+            "committed": False,
+            "committed_state": None,
+            "question": q,
+        }
+    return {
+        "x_hat_l": x_hat_l,
+        "x_hat_r": x_hat_r,
+        "sigma_vec": sigma_vec,
+        "sigma_bilat": sigma_bilat,
+        "p_abstain": p_abstain,
+        "committed": True,
+        "committed_state": 0.5 * (x_hat_l + x_hat_r),
+        "question": None,
+    }
 
 
 def _strip_hopf_fiber(q: Tensor) -> Tensor:
@@ -256,6 +374,8 @@ class BilateralCallosalBridge(nn.Module):
         gaba_b_max: float = 2.0,
         use_harmonic_chords: bool = False,
         chord_weights: Tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0),
+        use_16d_syndrome: bool = False,
+        theta_syn: float = 0.20,
         seed: int = 2026,
         dtype: torch.dtype = torch.float32,
     ) -> None:
@@ -267,6 +387,8 @@ class BilateralCallosalBridge(nn.Module):
         self.gaba_b_max = float(gaba_b_max)
         self.use_harmonic_chords = bool(use_harmonic_chords)
         self.chord_weights: Tuple[float, float, float, float] = tuple(float(w) for w in chord_weights)  # type: ignore[assignment]
+        self.use_16d_syndrome = bool(use_16d_syndrome)
+        self.theta_syn = float(theta_syn)
         self.dtype = dtype
 
         gen = torch.Generator(device="cpu").manual_seed(seed)
@@ -294,6 +416,59 @@ class BilateralCallosalBridge(nn.Module):
         self.last_e_consonance: float = 0.0
         self.last_e_dissonance: float = 0.0
         self.last_best_harmonic: int = 1
+        self.last_sigma_bilat: float = 0.0
+        self.last_epistemic_question: Optional[EpistemicQuestion] = None
+
+    def check_ganglia_16d_syndrome(
+        self,
+        psi_l: Tensor,
+        psi_r: Tensor,
+        *,
+        anc_l: Tensor | None = None,
+        anc_r: Tensor | None = None,
+        corrupt_pos: Tensor | None = None,
+        what_anchor: str = "callosal_pair",
+        step: int = 0,
+        ledger: EvidenceLedger | None = None,
+    ) -> Dict[str, object]:
+        """Group paired 4D spinors into balanced 16D sedenions and evaluate Sigma_bilat."""
+        n_pairs = min(psi_l.shape[0], psi_r.shape[0]) // 2
+        if n_pairs <= 0:
+            return {"sigma_bilat": 0.0, "committed": True, "question": None}
+        n_use = n_pairs * 2
+        xl = psi_l[:n_use].reshape(n_pairs, 8).to(dtype=torch.float64)
+        xr = psi_r[:n_use].reshape(n_pairs, 8).to(dtype=torch.float64)
+        x_state = torch.cat([xl, xr], dim=-1)
+
+        if anc_l is None:
+            al_raw = xl
+        else:
+            al_raw = anc_l[:n_use].reshape(n_pairs, 8).to(dtype=torch.float64)
+        if anc_r is None:
+            ar_raw = xr
+        else:
+            ar_raw = anc_r[:n_use].reshape(n_pairs, 8).to(dtype=torch.float64)
+        # 1/2-balance orthogonality: ||a_L||^2 == ||a_R||^2 == 0.5
+        inv_s2 = 1.0 / (2.0 ** 0.5)
+        al_n = al_raw / al_raw.norm(dim=-1, keepdim=True).clamp_min(1e-12) * inv_s2
+        ar_n = ar_raw / ar_raw.norm(dim=-1, keepdim=True).clamp_min(1e-12) * inv_s2
+        a_obs = torch.cat([al_n, ar_n], dim=-1)
+
+        y_pos, y_neg = bilateral_16d_fold_observe(a_obs, x_state)
+        if corrupt_pos is not None:
+            y_pos = y_pos + corrupt_pos.to(device=y_pos.device, dtype=y_pos.dtype)
+        res = evaluate_bilateral_16d_syndrome(
+            a_obs,
+            y_pos,
+            y_neg,
+            theta_syn=self.theta_syn,
+            what_anchor=what_anchor,
+            step=step,
+            ledger=ledger,
+        )
+        self.last_sigma_bilat = float(res["sigma_bilat"])  # type: ignore[arg-type]
+        self.last_epistemic_question = res["question"]  # type: ignore[assignment]
+        return res
 
     @property
     def nbytes(self) -> int:
@@ -375,7 +550,18 @@ class BilateralCallosalBridge(nn.Module):
             g_pv_r2l = torch.relu(rho_r2l - self.theta_pv)
             g_pv_l2r = torch.relu(rho_l2r - self.theta_pv)
 
-            if ganglion_l.cp_state != "PNN_LOCKED":
+            abstain_commit = False
+            if self.use_16d_syndrome:
+                syn_res = self.check_ganglia_16d_syndrome(
+                    pl,
+                    pr,
+                    anc_l=ganglion_l.last_anchor[:n],
+                    anc_r=ganglion_r.last_anchor[:n],
+                    what_anchor=f"{getattr(ganglion_l.cfg, 'name', 'H_L')}<->{getattr(ganglion_r.cfg, 'name', 'H_R')}",
+                )
+                abstain_commit = not bool(syn_res["committed"])
+
+            if (not abstain_commit) and ganglion_l.cp_state != "PNN_LOCKED":
                 step_l = (strength * g_pv_r2l * act_l).unsqueeze(-1) * (tgt_l - pl)
                 anc_l = ganglion_l.last_anchor[:n].to(dtype=torch.float32) + 0.35 * step_l
                 phi_al = (anc_l * anc_l).sum(dim=-1, keepdim=True).clamp(min=0.04, max=1.0)
@@ -383,7 +569,7 @@ class BilateralCallosalBridge(nn.Module):
                     anc_l = anc_l / phi_al.sqrt()
                 ganglion_l.last_anchor[:n].copy_(anc_l.to(dtype=ganglion_l.last_anchor.dtype))
 
-            if ganglion_r.cp_state != "PNN_LOCKED":
+            if (not abstain_commit) and ganglion_r.cp_state != "PNN_LOCKED":
                 step_r = (strength * g_pv_l2r * act_r).unsqueeze(-1) * (tgt_r - pr)
                 anc_r = ganglion_r.last_anchor[:n].to(dtype=torch.float32) + 0.35 * step_r
                 phi_ar = (anc_r * anc_r).sum(dim=-1, keepdim=True).clamp(min=0.04, max=1.0)
@@ -425,6 +611,7 @@ class BilateralCallosalBridge(nn.Module):
                 "e_consonance": self.last_e_consonance,
                 "e_dissonance": self.last_e_dissonance,
                 "best_harmonic": float(self.last_best_harmonic),
+                "sigma_bilat": self.last_sigma_bilat,
             }
 
     def _update_mode(self) -> None:
@@ -503,6 +690,10 @@ class BilateralCallosalBridge(nn.Module):
             "e_consonance": round(self.last_e_consonance, 4),
             "e_dissonance": round(self.last_e_dissonance, 4),
             "best_harmonic": int(self.last_best_harmonic),
+            "sigma_bilat": round(self.last_sigma_bilat, 6),
+            "epistemic_question": (
+                self.last_epistemic_question.to_dict() if self.last_epistemic_question is not None else None
+            ),
             "bridge_bytes": self.nbytes,
             "creative_breakthroughs": int(self.creative_breakthroughs),
             "logic_verifications": int(self.logic_verifications),
@@ -650,4 +841,17 @@ class CoupledExactXAXBPool:
         return kl + kr
 
 
-__all__ = ["HemisphereMode", "DualHemisphereController", "BilateralCallosalBridge", "CoupledExactXAXBPool"]
+__all__ = [
+    "HemisphereMode",
+    "octonion_conj",
+    "octonion_mul",
+    "sedenion_partner",
+    "sedenion_mul",
+    "bilateral_16d_fold_observe",
+    "decode_bilateral_left",
+    "decode_bilateral_right",
+    "evaluate_bilateral_16d_syndrome",
+    "DualHemisphereController",
+    "BilateralCallosalBridge",
+    "CoupledExactXAXBPool",
+]

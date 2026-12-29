@@ -394,9 +394,164 @@ class TestHolofieldPhase6Possibility(unittest.TestCase):
             tmem.promote_cycle(ck / ck.norm())
         self.assertLess(float((tmem.unbind_to_origin() - n0).norm().item()), 1e-12)
 
+    def test_q9_gate_q11_16d_syndrome_clifford_unconfounding_and_async_callosum(self) -> None:
+        import time
+        import numpy as np
+        from holofield.async_callosum import AsyncCallosumWaveDaemon, CallosumSeqLock, seq_lock_accept
+        from holofield.developmental_agent import AutonomousMarmosetAgent
+        from holofield.evidence_ledger import EpistemicQuestion, EvidenceLedger
+        from holofield.hemispheres import (
+            BilateralCallosalBridge,
+            bilateral_16d_fold_observe,
+            evaluate_bilateral_16d_syndrome,
+            sedenion_mul,
+            sedenion_partner,
+        )
+        from holofield.holon import SourceTag
+        from holofield.holosphere import Holosphere, HolosphereConfig
+        from holofield.locomotion3d import HeadingReversalMicroProbe3D, unconfound_drift_vs_gradient
+        from holofield.sanctuary_transport import SanctuaryObservation, ShmRingTransport
+        from holofield.wave_bus import CliffordTorusOrthantTracker
+
+        # 1. 16D bilateral fold-back, syndrome & EpistemicQuestion in EvidenceLedger
+        inv_s2 = 1.0 / (2.0 ** 0.5)
+        a_zd = torch.zeros((16,), dtype=torch.float64)
+        x_zd = torch.zeros((16,), dtype=torch.float64)
+        a_zd[1], a_zd[14] = inv_s2, inv_s2
+        x_zd[5], x_zd[10] = inv_s2, -inv_s2
+        self.assertLess(float(sedenion_mul(a_zd, x_zd).norm().item()), 1e-14)
+        self.assertGreater(float(sedenion_mul(sedenion_partner(a_zd), x_zd).norm().item()), 1.4)
+
+        yp, yn = bilateral_16d_fold_observe(a_zd.unsqueeze(0), x_zd.unsqueeze(0))
+        ledger = EvidenceLedger()
+        ev_ok = evaluate_bilateral_16d_syndrome(a_zd.unsqueeze(0), yp, yn, theta_syn=0.20, ledger=ledger)
+        self.assertTrue(ev_ok["committed"])
+        self.assertIsNone(ev_ok["question"])
+
+        corr = torch.zeros_like(yp)
+        corr[:, :8] = a_zd[:8]
+        ev_bad = evaluate_bilateral_16d_syndrome(
+            a_zd.unsqueeze(0), yp + corr, yn, theta_syn=0.20, what_anchor="pair_0", step=3, ledger=ledger
+        )
+        self.assertFalse(ev_bad["committed"])
+        self.assertIsInstance(ev_bad["question"], EpistemicQuestion)
+        self.assertEqual(len(ledger), 1)
+        self.assertTrue(ledger.verify_chain()[0])
+
+        # Bridge & MarmosetBrain opt-in wiring inside 4.25 MiB L2 ceiling
+        br = BilateralCallosalBridge(n_slots=16, use_16d_syndrome=True, theta_syn=0.20)
+        hl = Holosphere(HolosphereConfig(manifold="su2", n_content=12, n_status=4, n_dormant=0, subunit_diwd=True, open_throat_v41=True, track_clifford_orthants=True), seed=1)
+        hr = Holosphere(HolosphereConfig(manifold="su2", n_content=12, n_status=4, n_dormant=0, subunit_diwd=True, open_throat_v41=True, track_clifford_orthants=True), seed=2)
+        c_res = br.couple_pair(hl, hr, dt=0.1)
+        self.assertLess(c_res["sigma_bilat"], 1e-5)
+
+        b42 = MarmosetBrain(name="Q9-v42", layer=3, seed=101, bilateral_v4=True, harmonic_cognition_v41=True, v42_callosum_syndrome=True)
+        for _ in range(3):
+            b42.step_brain(saliences={s.name: 0.55 for s in b42.specs})
+        self.assertLessEqual(b42.active_core_bytes, 4_456_448)
+
+        # 2. Clifford-torus {+1, -1}^4 16-orthant tracking & AHP detuning on Holosphere
+        trk = CliffordTorusOrthantTracker(window=128)
+        self.assertGreaterEqual(int(trk.step_torus(steps=128, mode="CREATIVE")["visited_orthants"]), 14)
+        self.assertLessEqual(int(trk.step_torus(steps=128, mode="LOGIC")["visited_orthants"]), 6)
+        trk.trigger_ahp_detune()
+        self.assertGreaterEqual(int(trk.step_torus(steps=64)["visited_orthants"]), 14)
+
+        hl.step_clifford_ergodicity(steps=128, mode="LOGIC")
+        self.assertLessEqual(hl.clifford_tracker.visited_orthants, 6)
+        hl.trigger_ahp_recirculation(active=True, detune_clifford=True)
+        self.assertGreaterEqual(int(hl.step_clifford_ergodicity(steps=64)["visited_orthants"]), 14)
+
+        # 3. Active +v / -v unconfounding micro-probe (2D agent + 3D locomotion)
+        probe3 = HeadingReversalMicroProbe3D()
+        probe3.start(c0=1.0, probe_speed=0.5)
+        m_pos, r1 = probe3.step_motor(1.0, dt=0.2)
+        self.assertIsNotNone(m_pos)
+        self.assertIsNone(r1)
+        m_neg, r2 = probe3.step_motor(1.32, dt=0.2)  # d_pos = +1.6
+        self.assertIsNotNone(m_neg)
+        self.assertIsNone(r2)
+        m_end, r3 = probe3.step_motor(1.16, dt=0.2)  # d_neg = -0.8 -> dt_c=0.4, grad_c=2.4
+        self.assertIsNone(m_end)
+        self.assertIsNotNone(r3)
+        self.assertAlmostEqual(r3["dt_c"], 0.4, places=5)
+        self.assertAlmostEqual(r3["grad_c"], 2.4, places=5)
+        u_sc = unconfound_drift_vs_gradient(1.6, -0.8, 0.5)
+        self.assertAlmostEqual(float(u_sc["dt_c"]), 0.4, places=6)
+
+        from holofield.grounded_language import GroundedGHRRCodec, LexicalAnchorMemory
+
+        ag = AutonomousMarmosetAgent(b42, GroundedGHRRCodec(seed=9), LexicalAnchorMemory(), seed=9)
+        hol_h = b42.holons["HippocampalHolon"]
+        wp = hol_h.write_episode(
+            "dorsal_where",
+            torch.eye(hol_h.d_k, dtype=torch.float64)[1],
+            torch.eye(hol_h.d_out, dtype=torch.float64)[1],
+            source_tag=SourceTag.HYPOTHESIS,
+            gloss="q9_probe",
+        )
+        q_dg = EpistemicQuestion(why_syndrome=0.5, what_anchor="q9_probe", where_slot=0, ambiguity_kind="DRIFT_VS_GRADIENT")
+        p4 = torch.tensor([0.8, 0.6, 0.0, 0.0], dtype=torch.float64)
+        self.assertFalse(ag.verify_world_echo(int(wp["proposal_id"]), p4, p4, epistemic_question=q_dg)["promoted"])
+        self.assertTrue(ag.verify_world_echo(int(wp["proposal_id"]), p4, p4, epistemic_question=q_dg, d_pos=1.6, d_neg=-0.8, v_speed=0.5)["promoted"])
+
+        # 4. Async GPU wave daemon + CallosumSeqLock + ShmRingTransport attachment
+        self.assertFalse(seq_lock_accept(1, 1))
+        self.assertFalse(seq_lock_accept(2, 3))
+        self.assertFalse(seq_lock_accept(2, 4))
+        self.assertTrue(seq_lock_accept(2, 2))
+        sl = CallosumSeqLock(pin_memory=False)
+        self.assertEqual(sl.nbytes, 48)
+
+        with AsyncCallosumWaveDaemon(micro_steps_per_publish=8, seed=2029) as daemon:
+            first = None
+            while first is None:
+                first = daemon.read_watch()
+            time.sleep(0.025)
+            accepted = 0
+            torn = 0
+            for _ in range(10500):
+                sn = daemon.read_watch()
+                if sn is not None:
+                    accepted += 1
+                    if not sn.is_valid():
+                        torn += 1
+            last = None
+            while last is None:
+                last = daemon.read_watch()
+            self.assertEqual(torn, 0)
+            self.assertEqual(daemon.seqlock.torn_checksum_failures, 0)
+            self.assertGreater(accepted, 0)
+            self.assertGreater(last.wave_ticks, first.wave_ticks)
+
+            # Corrupt one publish cycle and confirm live syndrome > 0.5 catches it
+            daemon.inject_unshared_corruption(1.0)
+            daemon.step_publish_once()
+            seen_dirty = False
+            for _ in range(32):
+                sn_d = daemon.read_watch()
+                if sn_d is not None and sn_d.sigma_bilat > 0.5:
+                    seen_dirty = True
+                    break
+                daemon.inject_unshared_corruption(1.0)
+                daemon.step_publish_once()
+            self.assertTrue(seen_dirty)
+
+            # ShmRingTransport attaches watch dict cleanly
+            eyes = np.zeros((1, 2, 16, 16, 3), dtype=np.uint8)
+            obs = SanctuaryObservation(tick_id=9, eyes_rgb=eyes)
+            with ShmRingTransport(max_payload_bytes=64 * 1024, create=True) as shm_w:
+                with ShmRingTransport(name=shm_w.name, create=False) as shm_r:
+                    shm_w.attach_callosum_daemon(daemon)
+                    shm_w.write(obs)
+                    got = shm_r.read_latest()
+                    self.assertIsNotNone(got)
+                    assert got is not None
+                    self.assertIn("orthant_coverage", got.callosum_watch)
+
     def test_q6_all_8_falsification_gates_pass(self) -> None:
         res = run_benchmark(n_seeds=10, dequant_audit=True)
-        self.assertEqual(len(res["gates"]), 10)
+        self.assertEqual(len(res["gates"]), 11)
         self.assertTrue(res["all_pass"], f"Failed gates: {[k for k, (ok, _) in res['gates'].items() if not ok]}")
 
 

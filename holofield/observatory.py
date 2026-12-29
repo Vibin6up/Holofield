@@ -1075,6 +1075,7 @@ def create_web_server(
     layout: str | None = None,
     llm_config: object | None = None,
     pixel_only: bool = False,
+    async_callosum: bool = False,
 ):
     """Create a zero-dependency web Observatory HTTP server with private-LAN guard."""
     world = DualMarmosetWorld(
@@ -1091,8 +1092,23 @@ def create_web_server(
     csrf_token = secrets.token_hex(16)
     html_bytes = _WEB_HTML.replace("__HOLOFIELD_CSRF__", csrf_token).encode("utf-8")
     state_flag = {"paused": False, "interval": float(step_interval)}
+    callosum_daemon = None
+    if async_callosum:
+        from holofield.async_callosum import AsyncCallosumWaveDaemon
+
+        callosum_daemon = AsyncCallosumWaveDaemon(seed=seed)
+        callosum_daemon.start()
+
+    def _enrich_callosum(frame: Dict[str, object]) -> Dict[str, object]:
+        if callosum_daemon is not None:
+            snap = callosum_daemon.read_watch()
+            if snap is not None:
+                frame = dict(frame)
+                frame["async_callosum"] = snap.to_dict()
+        return frame
+
     with world_lock:
-        bus.publish(world.step())
+        bus.publish(_enrich_callosum(world.step()))
 
     stop_event = threading.Event()
 
@@ -1100,8 +1116,10 @@ def create_web_server(
         while not stop_event.is_set():
             if auto_step and not state_flag["paused"]:
                 with world_lock:
-                    bus.publish(world.step())
+                    bus.publish(_enrich_callosum(world.step()))
             time.sleep(max(0.15, float(state_flag["interval"])))
+        if callosum_daemon is not None:
+            callosum_daemon.stop()
 
     worker = threading.Thread(target=_loop, daemon=True)
     worker.start()
@@ -1151,7 +1169,12 @@ def create_web_server(
             if not self._check_private():
                 return
             if self.path.startswith("/api/state"):
-                data = json.dumps(bus.latest()).encode("utf-8")
+                payload = bus.latest()
+                if callosum_daemon is not None:
+                    snap = callosum_daemon.read_watch()
+                    if snap is not None:
+                        payload["async_callosum"] = snap.to_dict()
+                data = json.dumps(payload).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Cache-Control", "no-store")
@@ -1289,6 +1312,7 @@ def create_web_server(
     server.bus = bus  # type: ignore[attr-defined]
     server.world_lock = world_lock  # type: ignore[attr-defined]
     server.csrf_token = csrf_token  # type: ignore[attr-defined]
+    server.callosum_daemon = callosum_daemon  # type: ignore[attr-defined]
     return server
 
 
@@ -1473,6 +1497,7 @@ def main(argv: List[str] | None = None) -> None:
     parser.add_argument("--rule-flips", action="store_true", help="Enable periodic MATCH_COLOR <-> INVERT_COLOR rule reversals")
     parser.add_argument("--pragmatic-only", action="store_true", help="Pure pragmatic language rewards (zero perceptual-target grading)")
     parser.add_argument("--pixel-only", action="store_true", help="Drive perception strictly from binocular 24x24 RGB eyes (zero symbolic coordinates)")
+    parser.add_argument("--async-callosum", action="store_true", help="Enable non-blocking async GPU Callosum Wave Daemon + SeqLock telemetry")
     parser.add_argument("--world", type=str, choices=("2room", "4room", "3d"), default="", help="Optional room layout override (2room, 4room, or 3d portal)")
     parser.add_argument("--troop", type=int, default=4, help="Number of marmosets in --world 3d (2..6, default 4: Momo, Pip, Kiki, Luna)")
     parser.add_argument("--eye-size", type=int, default=64, help="Stereo eye resolution in --world 3d (32 or 64)")
@@ -1541,6 +1566,7 @@ def main(argv: List[str] | None = None) -> None:
             layout=(args.world or None),
             llm_config=llm_cfg,
             pixel_only=args.pixel_only,
+            async_callosum=bool(args.async_callosum),
         )
         display_ip = detect_lan_ip() if bind_host == "0.0.0.0" else bind_host
         print(f"Holofield Observatory live at http://{display_ip}:{args.port}/ (private LAN/loopback only, Ctrl+C to stop)")

@@ -31,9 +31,31 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, List, Literal, Sequence, Tuple
 
-RecordType = Literal["OBSERVATION", "EVENT_BOUNDARY", "BELIEF_REVISION", "FORGET"]
+RecordType = Literal["OBSERVATION", "EVENT_BOUNDARY", "BELIEF_REVISION", "FORGET", "EPISTEMIC_QUESTION"]
 
 GENESIS_HASH = "0" * 64
+
+
+@dataclass(frozen=True)
+class EpistemicQuestion:
+    """First-class abstention object raised on high bilateral syndrome or ambiguity."""
+
+    why_syndrome: float
+    what_anchor: str
+    where_slot: int
+    ambiguity_kind: str = "BILATERAL_SYNDROME"
+    p_abstain: float = 0.0
+    step: int = 0
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "why_syndrome": round(float(self.why_syndrome), 6),
+            "what_anchor": str(self.what_anchor),
+            "where_slot": int(self.where_slot),
+            "ambiguity_kind": str(self.ambiguity_kind),
+            "p_abstain": round(float(self.p_abstain), 6),
+            "step": int(self.step),
+        }
 
 
 @dataclass(frozen=True)
@@ -306,6 +328,25 @@ class EvidenceLedger:
             payload=body,
         )
 
+    def append_epistemic_question(
+        self,
+        step: int,
+        question: EpistemicQuestion,
+        source_tag: str = "CALLOSAL_SYNDROME_MONITOR",
+        event_boundary_id: int | None = None,
+        rns_residue: Sequence[int] = (),
+        wave_phase: str = "RETRIEVE",
+    ) -> EvidenceRecord:
+        return self._append(
+            step=step,
+            record_type="EPISTEMIC_QUESTION",
+            source_tag=source_tag,
+            event_boundary_id=event_boundary_id,
+            rns_residue=rns_residue,
+            wave_phase=wave_phase,
+            payload=question.to_dict(),
+        )
+
     def append_belief_revision(
         self,
         step: int,
@@ -404,6 +445,7 @@ class EvidenceLedger:
 __all__ = [
     "GENESIS_HASH",
     "RecordType",
+    "EpistemicQuestion",
     "EvidenceRecord",
     "EvidenceLedger",
 ]

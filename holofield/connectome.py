@@ -211,6 +211,7 @@ class MarmosetBrain:
         bilateral_v4: bool = True,
         use_exact_xaxb_warmstart: bool = False,
         harmonic_cognition_v41: bool = False,
+        v42_callosum_syndrome: bool = False,
         dtype: torch.dtype = torch.float32,
     ) -> None:
         self.name = name
@@ -223,6 +224,7 @@ class MarmosetBrain:
         self.bilateral_v4 = bool(bilateral_v4)
         self.use_exact_xaxb_warmstart = bool(use_exact_xaxb_warmstart)
         self.harmonic_cognition_v41 = bool(harmonic_cognition_v41)
+        self.v42_callosum_syndrome = bool(v42_callosum_syndrome)
         self.dtype = dtype
 
         self.specs: List[GanglionSpec] = [g for g in MARMOSET_GANGLIA if g.layer <= layer]
@@ -387,6 +389,7 @@ class MarmosetBrain:
                 n_slots=34,
                 degree=3,
                 use_harmonic_chords=self.harmonic_cognition_v41,
+                use_16d_syndrome=self.v42_callosum_syndrome,
                 seed=seed + 2026,
                 dtype=dtype,
             )

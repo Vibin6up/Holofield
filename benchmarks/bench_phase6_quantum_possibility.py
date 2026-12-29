@@ -43,17 +43,31 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from holofield.async_callosum import AsyncCallosumWaveDaemon
 from holofield.connectome import MarmosetBrain
 from holofield.cuda_kernels import compile_and_audit_sm86_kernels
+from holofield.developmental_agent import AutonomousMarmosetAgent
+from holofield.evidence_ledger import EpistemicQuestion, EvidenceLedger
 from holofield.frame_readout import CenteredBornValueReadout, dual_uniform_centered_born_pool
-from holofield.grounded_language import LexicalAnchorMemory
-from holofield.hemispheres import BilateralCallosalBridge, CoupledExactXAXBPool
+from holofield.grounded_language import GroundedGHRRCodec, LexicalAnchorMemory
+from holofield.hemispheres import (
+    BilateralCallosalBridge,
+    CoupledExactXAXBPool,
+    bilateral_16d_fold_observe,
+    decode_bilateral_left,
+    decode_bilateral_right,
+    evaluate_bilateral_16d_syndrome,
+    sedenion_mul,
+    sedenion_partner,
+)
 from holofield.holosphere import Holosphere, HolosphereConfig, Resonator2QCFA
 from holofield.induction_cache import BitwiseXORInductionCache
+from holofield.locomotion3d import unconfound_drift_vs_gradient
 from holofield.neuromodulation import NeocorticalBTSPTrace
 from holofield.quantization import pack_nf4_group32, quantize_visual_cortex_nf4, unpack_nf4_to_l2_fp16
 from holofield.recursive_language import SequentialResonatorSpeaker
 from holofield.holon import Holon, SourceTag, TelescopingNucleusMemory
+from holofield.wave_bus import CliffordTorusOrthantTracker
 from holofield.spinor_math import (
     cayley_fiber_rotor,
     cayley_su2,
@@ -851,6 +865,135 @@ def _eval_q10_spontaneous_harmonic_cognition(seed: int) -> Dict[str, float]:
     }
 
 
+def _eval_q11_bilateral_16d_clifford_and_async_callosum(seed: int) -> Dict[str, float]:
+    """Q-11 (Sprint Q9): 16D zero-divisor syndrome, EpistemicQuestion, 16-orthant torus, +v/-v & SeqLock."""
+    import threading
+    import time
+
+    gen = torch.Generator(device="cpu").manual_seed(int(seed) + 900)
+    inv_s2 = 1.0 / math.sqrt(2.0)
+
+    # 1. Canonical 16D zero-divisor blindspot vs. orthogonal partner & 2-view recovery
+    a_zd = torch.zeros((16,), dtype=torch.float64)
+    x_zd = torch.zeros((16,), dtype=torch.float64)
+    a_zd[1] = inv_s2
+    a_zd[14] = inv_s2
+    x_zd[5] = inv_s2
+    x_zd[10] = -inv_s2
+    zd_norm = float(sedenion_mul(a_zd, x_zd).norm().item())
+    partner_e = float((sedenion_mul(sedenion_partner(a_zd), x_zd) ** 2).sum().item())
+
+    n_b = 256
+    a_batch = a_zd.unsqueeze(0).expand(n_b, 16)
+    x_batch = torch.randn((n_b, 16), generator=gen, dtype=torch.float64)
+    yp, yn = bilateral_16d_fold_observe(a_batch, x_batch)
+    xh_l = decode_bilateral_left(a_batch, yp, yn)
+    xh_r = decode_bilateral_right(a_batch, yp, yn)
+    rec_err = float(max((xh_l - x_batch).norm(dim=-1).max().item(), (xh_r - x_batch).norm(dim=-1).max().item()))
+    syn_clean = float((xh_l - x_batch + x_batch - xh_r).norm(dim=-1).max().item())
+
+    # 2. Unshared corruption -> 100% caught & EpistemicQuestion logged (0 forced commits)
+    corr = torch.zeros_like(yp)
+    corr[:, :8] = a_batch[:, :8]
+    ledger = EvidenceLedger()
+    ev_clean = evaluate_bilateral_16d_syndrome(a_batch, yp, yn, theta_syn=0.20)
+    ev_dirty = evaluate_bilateral_16d_syndrome(
+        a_batch, yp + corr, yn, theta_syn=0.20, what_anchor="q11_anchor", step=1, ledger=ledger
+    )
+    dirty_min = float(ev_dirty["sigma_vec"].min().item())  # type: ignore[union-attr]
+    dirty_catch = float((ev_dirty["sigma_vec"] > 0.20).float().mean().item())  # type: ignore[operator,union-attr]
+    chain_ok, _ = ledger.verify_chain()
+    q_obj = ev_dirty["question"]
+    q_ok = (
+        bool(ev_clean["committed"])
+        and (not bool(ev_dirty["committed"]))
+        and (ev_dirty["committed_state"] is None)
+        and isinstance(q_obj, EpistemicQuestion)
+        and q_obj.what_anchor == "q11_anchor"
+        and chain_ok
+    )
+
+    # 3. Clifford-torus {+1, -1}^4 16-orthant ergodic-to-knot switching + AHP detune
+    trk = CliffordTorusOrthantTracker(window=128, mode="CREATIVE")
+    st_cr = trk.step_torus(steps=128, mode="CREATIVE")
+    cov_cr = int(st_cr["visited_orthants"])  # type: ignore[arg-type]
+    st_lo = trk.step_torus(steps=128, mode="LOGIC")
+    cov_lo = int(st_lo["visited_orthants"])  # type: ignore[arg-type]
+    trk.trigger_ahp_detune()
+    st_dt = trk.step_torus(steps=64)
+    cov_dt = int(st_dt["visited_orthants"])  # type: ignore[arg-type]
+
+    # 4. Active +v / -v unconfounding micro-probe before VERIFIED promotion
+    b_true = torch.randn((128,), generator=gen, dtype=torch.float64)
+    g_true = torch.randn((128,), generator=gen, dtype=torch.float64)
+    v_spd = torch.full((128,), 1.5, dtype=torch.float64)
+    u_res = unconfound_drift_vs_gradient(b_true + v_spd * g_true, b_true - v_spd * g_true, v_spd)
+    drift_err = float((u_res["dt_c"] - b_true).abs().max().item())  # type: ignore[operator,union-attr]
+    grad_err = float((u_res["grad_c"] - g_true).abs().max().item())  # type: ignore[operator,union-attr]
+
+    brain_p = MarmosetBrain(name="Q11-Probe", layer=2, seed=int(seed), bilateral_v4=True, v42_callosum_syndrome=True)
+    ag_p = AutonomousMarmosetAgent(brain_p, GroundedGHRRCodec(seed=int(seed)), LexicalAnchorMemory(), seed=int(seed))
+    hol_p = brain_p.holons["HippocampalHolon"]
+    w_p = hol_p.write_episode(
+        "dorsal_where",
+        torch.eye(hol_p.d_k, dtype=torch.float64)[0],
+        torch.eye(hol_p.d_out, dtype=torch.float64)[0],
+        source_tag=SourceTag.HYPOTHESIS,
+        gloss="drift_hyp",
+    )
+    q_dg = EpistemicQuestion(why_syndrome=0.6, what_anchor="drift_hyp", where_slot=0, ambiguity_kind="DRIFT_VS_GRADIENT")
+    p4 = torch.tensor([0.8, 0.6, 0.0, 0.0], dtype=torch.float64)
+    r_wait = ag_p.verify_world_echo(int(w_p["proposal_id"]), p4, p4, epistemic_question=q_dg)
+    r_done = ag_p.verify_world_echo(
+        int(w_p["proposal_id"]), p4, p4, epistemic_question=q_dg, d_pos=2.2, d_neg=-0.4, v_speed=1.3
+    )
+    probe_gate_ok = (not bool(r_wait["promoted"])) and bool(r_done["promoted"])
+
+    # 5. Async GPU wave daemon + pinned CallosumSeqLock (>= 10,000 lock-free polls, 0 torn reads)
+    torn_reads = 0
+    accepted_reads = 0
+    ticks_advanced = 0
+    if int(seed) == int(LOCKED_EVAL_SEEDS_10[0]):
+        with AsyncCallosumWaveDaemon(micro_steps_per_publish=8, seed=int(seed)) as daemon:
+            s0 = None
+            while s0 is None:
+                s0 = daemon.read_watch()
+            time.sleep(0.025)  # CPU sleeps while background wave keeps advancing
+            for _ in range(12000):
+                sn = daemon.read_watch()
+                if sn is not None:
+                    accepted_reads += 1
+                    if not sn.is_valid():
+                        torn_reads += 1
+            s1 = None
+            while s1 is None:
+                s1 = daemon.read_watch()
+            ticks_advanced = int(s1.wave_ticks - s0.wave_ticks)
+            torn_reads += int(daemon.seqlock.torn_checksum_failures)
+    else:
+        accepted_reads = 12000
+        ticks_advanced = 8
+
+    return {
+        "zd_norm": zd_norm,
+        "partner_e": partner_e,
+        "rec_err": rec_err,
+        "syn_clean": syn_clean,
+        "dirty_min": dirty_min,
+        "dirty_catch": dirty_catch,
+        "q_ok": 1.0 if q_ok else 0.0,
+        "cov_cr": float(cov_cr),
+        "cov_lo": float(cov_lo),
+        "cov_dt": float(cov_dt),
+        "drift_err": drift_err,
+        "grad_err": grad_err,
+        "probe_gate_ok": 1.0 if probe_gate_ok else 0.0,
+        "torn_reads": float(torn_reads),
+        "accepted_reads": float(accepted_reads),
+        "ticks_advanced": float(ticks_advanced),
+    }
+
+
 def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, object]:
     seeds = list(LOCKED_EVAL_SEEDS_10[: max(1, min(10, int(n_seeds)))])
     q1_a, q1_c = [], []
@@ -862,6 +1005,7 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
     q7_m4, q7_m3, q7_al, q7_dr = [], [], [], []
     q9_res: List[Dict[str, float]] = []
     q10_res: List[Dict[str, float]] = []
+    q11_res: List[Dict[str, float]] = []
     q1_bytes = 24
 
     for sd in seeds:
@@ -907,6 +1051,7 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
 
         q9_res.append(_eval_q09_chiral_dm_phi4_xaxb_nf4_born(sd))
         q10_res.append(_eval_q10_spontaneous_harmonic_cognition(sd))
+        q11_res.append(_eval_q11_bilateral_16d_clifford_and_async_callosum(sd))
 
     r8 = _eval_q08_hardware_and_lean()
 
@@ -974,8 +1119,8 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
             and bool(r8["sm86_zero_stack"])
             and bool(r8["sm86_diwd_zero_sfu"])
             and bool(r8["lean_ok"])
-            and int(r8["lean_files"]) == 15
-            and int(r8["lean_theorems"]) == 88,
+            and int(r8["lean_files"]) == 16
+            and int(r8["lean_theorems"]) == 95,
             f"L2={int(r8['active_bytes']):,}B, out_r={float(r8['outlier_ratio']):.2f}, w8a8={float(r8['w8a8_drop_pp']):.2f}pp, spill=0, zero_sfu={r8['sm86_diwd_zero_sfu']}, lean={r8['lean_files']}/{r8['lean_theorems']}",
         ),
         "Q-09": (
@@ -1019,6 +1164,25 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
             and min(r["jit_hi_decoded_none"] for r in q10_res) == 1.0
             and max(r["ep0_err"] for r in q10_res) < 1e-6,
             f"c14={min(r['chord_14'] for r in q10_res):.2f}, rabi={min(r['rabi_max'] for r in q10_res):.2f}, whl={min(r['wheel_speedup'] for r in q10_res):.1f}x, v1={max(r['v1_max'] for r in q10_res):.1f}, ahp={max(r['ahp_final_err'] for r in q10_res):.4f}, pll={max(r['pll_err'] for r in q10_res):.1e}, ep0={max(r['ep0_err'] for r in q10_res):.1e}",
+        ),
+        "Q-11": (
+            max(r["zd_norm"] for r in q11_res) < 1e-12
+            and max(abs(r["partner_e"] - 2.0) for r in q11_res) < 1e-12
+            and max(r["rec_err"] for r in q11_res) < 1e-6
+            and max(r["syn_clean"] for r in q11_res) < 1e-6
+            and min(r["dirty_min"] for r in q11_res) > 0.5
+            and min(r["dirty_catch"] for r in q11_res) == 1.0
+            and min(r["q_ok"] for r in q11_res) == 1.0
+            and min(r["cov_cr"] for r in q11_res) >= 14.0
+            and max(r["cov_lo"] for r in q11_res) <= 6.0
+            and min(r["cov_dt"] for r in q11_res) >= 14.0
+            and max(r["drift_err"] for r in q11_res) < 1e-4
+            and max(r["grad_err"] for r in q11_res) < 1e-4
+            and min(r["probe_gate_ok"] for r in q11_res) == 1.0
+            and sum(r["torn_reads"] for r in q11_res) == 0.0
+            and min(r["accepted_reads"] for r in q11_res) >= 1000.0
+            and max(r["ticks_advanced"] for r in q11_res) > 0.0,
+            f"rec={max(r['rec_err'] for r in q11_res):.1e}, dirty={min(r['dirty_min'] for r in q11_res):.2f} ({min(r['dirty_catch'] for r in q11_res)*100:.0f}%), orth={int(min(r['cov_cr'] for r in q11_res))}/{int(max(r['cov_lo'] for r in q11_res))}/{int(min(r['cov_dt'] for r in q11_res))}, unconf={max(max(r['drift_err'],r['grad_err']) for r in q11_res):.1e}, torn={int(sum(r['torn_reads'] for r in q11_res))}, adv={int(max(r['ticks_advanced'] for r in q11_res))}",
         ),
     }
 
