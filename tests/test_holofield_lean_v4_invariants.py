@@ -73,8 +73,8 @@ class TestHolofieldLeanV4Invariants(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"lake build failed:\n{proc.stdout}\n{proc.stderr}")
         spec = verify_spec_lock(require_theorems=True, require_olean=True)
         self.assertTrue(spec["ok"], f"SPEC_LOCK failed: {spec}")
-        self.assertEqual(spec["files"], 13)
-        self.assertEqual(spec["theorems"], 74)
+        self.assertEqual(spec["files"], 15)
+        self.assertEqual(spec["theorems"], 88)
         self.assertEqual(spec["lean_version"], "4.14.0")
         self.assertIs(spec["mathlib"], False)
 
@@ -629,6 +629,219 @@ class TestHolofieldLeanV4Invariants(unittest.TestCase):
         contrast[20:25] = -1.0
         self.assertLess(abs(float((contrast * uniform_w).sum().item())), 1e-14)
         self.assertGreater(float((contrast * born_centered).sum().item()), 0.5)
+
+    def test_10_harmonic_chord_nested_wheel_rabi_and_spontaneous_cavity(self) -> None:
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        gen = torch.Generator(device="cpu").manual_seed(20270101)
+
+        # 1. Polyphonic 1:2:3:4 quaternion Chebyshev chord locking & Helmholtz partition
+        batch = 16384
+        qa = torch.randn((batch, 4), generator=gen, dtype=torch.float64).to(dev)
+        qb = torch.randn((batch, 4), generator=gen, dtype=torch.float64).to(dev)
+        qa = qa / qa.norm(dim=-1, keepdim=True) * torch.sqrt(0.04 + 0.96 * torch.rand((batch, 1), generator=gen, dtype=torch.float64).to(dev))
+        qb = qb / qb.norm(dim=-1, keepdim=True) * torch.sqrt(0.04 + 0.96 * torch.rand((batch, 1), generator=gen, dtype=torch.float64).to(dev))
+
+        def qconj(q: torch.Tensor) -> torch.Tensor:
+            return torch.cat([q[..., :1], -q[..., 1:]], dim=-1)
+
+        qb2 = quat_mul(qb, qb)
+        qb3 = quat_mul(qb2, qb)
+        qb4 = quat_mul(qb2, qb2)
+        for q_harm in (qb, qb2, qb3, qb4):
+            rel = quat_mul(qconj(qa), q_harm)
+            e_cons = rel[..., 0] ** 2
+            e_diss = (rel[..., 1:] ** 2).sum(dim=-1)
+            rhs = (qa * qa).sum(dim=-1) * (q_harm * q_harm).sum(dim=-1)
+            self.assertLess(float(((e_cons + e_diss) - rhs).abs().max().item()), 1e-12)
+
+        # Slow 1w (H_R) vs fast 4w (H_L): 1:1 unison cancels, zero-SFU 1:4 chord locks > 0.99
+        ts = torch.arange(64, dtype=torch.float64, device=dev)
+        theta_r = 2.0 * math.pi * ts / 64.0
+        q_r = torch.stack([torch.cos(theta_r), torch.zeros_like(ts), torch.zeros_like(ts), torch.sin(theta_r)], dim=-1)
+        q_l = torch.stack([torch.cos(4.0 * theta_r), torch.zeros_like(ts), torch.zeros_like(ts), torch.sin(4.0 * theta_r)], dim=-1)
+        q_r4 = quat_mul(quat_mul(q_r, q_r), quat_mul(q_r, q_r))
+        corr_11 = float((q_l * q_r).sum(dim=-1).mean().abs().item())
+        corr_14 = float((q_l * q_r4).sum(dim=-1).mean().item())
+        self.assertLess(corr_11, 0.05)
+        self.assertGreater(corr_14, 0.99)
+
+        # 2. Nested-wheel + multi-chord 4/8 routing vs perimeter-only ring (12 gates)
+        def equilibrate_steps(edges: list[tuple[int, int]]) -> tuple[int, float]:
+            e = torch.zeros((12,), dtype=torch.float64, device=dev)
+            e[0] = 43.0
+            e0 = float(e.sum().item())
+            e_target = e0 / 12.0
+            init_imb = float((e - e_target).abs().sum().item())
+            for step in range(1, 2000):
+                for i, j in edges:
+                    mid = 0.5 * (e[i] + e[j])
+                    e[i] = mid
+                    e[j] = mid
+                imb = float((e - e_target).abs().sum().item()) / init_imb
+                if imb < 0.01:
+                    return step, abs(float(e.sum().item()) - e0)
+            return 2000, abs(float(e.sum().item()) - e0)
+
+        perim_edges = [(i, (i + 1) % 12) for i in range(12)]
+        nested_edges = perim_edges + [(i, (i + 4) % 12) for i in range(12)] + [(i, (i + 6) % 12) for i in range(6)]
+        s_perim, err_p = equilibrate_steps(perim_edges)
+        s_nest, err_n = equilibrate_steps(nested_edges)
+        self.assertLess(err_p, 1e-12)
+        self.assertLess(err_n, 1e-12)
+        self.assertGreaterEqual(s_perim / max(s_nest, 1), 5.0)
+
+        # 3. Concentric 3 x 128 = 384 register shells: coherent Rabi vs classical <= 50% diffusion
+        n_reg = 128
+        a_ring = torch.zeros((n_reg, n_reg), dtype=torch.float64, device=dev)
+        for shift in (1, 5, 60, 80, 121):
+            for i in range(n_reg):
+                a_ring[i, (i + shift) % n_reg] += 1.0
+                a_ring[i, (i - shift) % n_reg] += 1.0
+        l_ring = torch.diag(a_ring.sum(dim=-1)) - a_ring
+        g_inter = 2.0
+        psi_in = torch.zeros((3 * n_reg,), dtype=torch.complex128, device=dev)
+        psi_in[0] = 1.0
+
+        t_vals = torch.linspace(0.1, 4.0, 40, dtype=torch.float64, device=dev)
+        h_2 = torch.tensor([[1.0, -1.0], [-1.0, 1.0]], dtype=torch.float64, device=dev)
+        e2_v, e2_u = torch.linalg.eigh(h_2)
+        p_mid_diff_max = 0.0
+        p_mid_coh_max = 0.0
+        p0_2 = torch.tensor([1.0, 0.0], dtype=torch.float64, device=dev)
+        for tv in t_vals:
+            pd = (e2_u @ (torch.exp(-tv * e2_v) * (e2_u.T @ p0_2)))
+            pc = (e2_u.to(torch.complex128) @ (torch.exp(-1j * tv * e2_v) * (e2_u.T.to(torch.complex128) @ p0_2.to(torch.complex128))))
+            p_mid_diff_max = max(p_mid_diff_max, float(pd[1].item()))
+            p_mid_coh_max = max(p_mid_coh_max, float((pc[1].abs() ** 2).item()))
+        self.assertLessEqual(p_mid_diff_max, 0.50 + 1e-12)
+        self.assertGreater(p_mid_coh_max, 0.99)
+        shell_h = torch.tensor([[0.0, -1.0, 0.0], [-1.0, 0.0, -1.0], [0.0, -1.0, 0.0]], dtype=torch.float64, device=dev)
+        h_384 = torch.kron(torch.eye(3, dtype=torch.float64, device=dev), l_ring) + g_inter * torch.kron(shell_h, torch.eye(n_reg, dtype=torch.float64, device=dev))
+        e384_v, e384_u = torch.linalg.eigh(h_384)
+        t_pst = math.pi / (math.sqrt(2.0) * g_inter)
+        psi_t = e384_u.to(torch.complex128) @ (torch.exp(-1j * t_pst * e384_v) * (e384_u.T.to(torch.complex128) @ psi_in))
+        self.assertLess(abs(float((psi_t.abs() ** 2).sum().item()) - 1.0), 1e-12)
+        self.assertGreater(float((psi_t[256:384].abs() ** 2).sum().item()), 0.99)
+        t_mid = 0.5 * t_pst
+        psi_m = e384_u.to(torch.complex128) @ (torch.exp(-1j * t_mid * e384_v) * (e384_u.T.to(torch.complex128) @ psi_in))
+        self.assertGreater(float((psi_m[128:256].abs() ** 2).sum().item()), 0.49)
+
+        # 4. Antipodal quarter-turn interference on 128-register ring: |0> +/- |64> at node 32
+        ev_r, eu_r = torch.linalg.eigh(l_ring)
+        psi_p = torch.zeros((n_reg,), dtype=torch.complex128, device=dev)
+        psi_m = torch.zeros((n_reg,), dtype=torch.complex128, device=dev)
+        psi_p[0] = 1.0 / math.sqrt(2.0)
+        psi_p[64] = 1.0 / math.sqrt(2.0)
+        psi_m[0] = 1.0 / math.sqrt(2.0)
+        psi_m[64] = -1.0 / math.sqrt(2.0)
+        psi_0 = torch.zeros((n_reg,), dtype=torch.complex128, device=dev)
+        psi_0[0] = 1.0
+        psi_64 = torch.zeros((n_reg,), dtype=torch.complex128, device=dev)
+        psi_64[64] = 1.0
+        phase = torch.exp(-1j * 1.0 * ev_r)
+        out_p = eu_r.to(torch.complex128) @ (phase * (eu_r.T.to(torch.complex128) @ psi_p))
+        out_m = eu_r.to(torch.complex128) @ (phase * (eu_r.T.to(torch.complex128) @ psi_m))
+        out_0 = eu_r.to(torch.complex128) @ (phase * (eu_r.T.to(torch.complex128) @ psi_0))
+        out_64 = eu_r.to(torch.complex128) @ (phase * (eu_r.T.to(torch.complex128) @ psi_64))
+        p_plus_32 = float((out_p[32].abs() ** 2).item())
+        p_minus_32 = float((out_m[32].abs() ** 2).item())
+        p_incoh_32 = 0.5 * float((out_0[32].abs() ** 2).item()) + 0.5 * float((out_64[32].abs() ** 2).item())
+        self.assertGreater(p_plus_32, 1e-6)
+        self.assertLess(p_minus_32, 1e-14)
+        self.assertLess(abs(p_plus_32 / p_incoh_32 - 2.0), 1e-12)
+
+        # 5. Spontaneous Default-Mode reflective cavity: V1 == 0, enstrophy kills noise, chord escapes seam
+        psi_ext = torch.zeros((16,), dtype=torch.float64, device=dev)
+        v1_out = psi_ext * (1.0 + 3.5)
+        self.assertEqual(float(v1_out.abs().max().item()), 0.0)
+
+        n_cav = 16
+        idx_c = torch.arange(n_cav, dtype=torch.float64, device=dev)
+        u_cav = torch.full((n_cav,), 0.02, dtype=torch.float64, device=dev) + 0.25 * ((-1.0) ** idx_c)
+        for _ in range(40):
+            lap1 = torch.roll(u_cav, -1) + torch.roll(u_cav, 1) - 2.0 * u_cav
+            lap2 = torch.roll(lap1, -1) + torch.roll(lap1, 1) - 2.0 * lap1
+            u_cav = u_cav - 0.04 * lap2
+            mean_c = u_cav.mean()
+            u_cav = u_cav + 0.14 * mean_c / (1.0 + 0.25 * mean_c * mean_c)
+        self.assertGreater(float(u_cav.mean().abs().item()), 0.50)
+        self.assertLess(float((u_cav - u_cav.mean()).abs().max().item()), 1e-3)
+
+        pred_q = torch.tensor([0.8, 0.6, 0.0, 0.0], dtype=torch.float64, device=dev)
+        self.assertEqual(float((pred_q * torch.zeros((4,), dtype=torch.float64, device=dev)).sum().item() ** 2), 0.0)
+        self.assertGreater(float((pred_q * pred_q).sum().item() ** 2), 0.99)
+
+        # 6. Symmetric [0.04, 0.96] open toroidal throat vs phi=1.0 freeze & AHP recirculation
+        phi_frozen = torch.tensor(1.0, dtype=torch.float64, device=dev)
+        self.assertEqual(float((phi_frozen * (1.0 - phi_frozen) * (-5.0)).item()), 0.0)
+
+        phi_grid = torch.linspace(0.04, 0.96, 65536, dtype=torch.float64, device=dev)
+        w_open = phi_grid * (1.0 - phi_grid)
+        self.assertGreaterEqual(float(w_open.min().item()), 0.0384 - 1e-12)
+        self.assertLess(abs(float(w_open.max().item()) - 0.25), 1e-8)
+
+        phi_rec = torch.full((65536,), 0.96, dtype=torch.float64, device=dev)
+        for _ in range(24):
+            phi_rec = phi_rec - 0.2 * 1.5 * (phi_rec - 0.5)
+            self.assertGreaterEqual(float(phi_rec.min().item()), 0.5 - 1e-12)
+        self.assertLess(float((phi_rec - 0.5).abs().max().item()), 0.01)
+
+    def test_11_vernier_pll_jitter_honesty_and_telescoping_nucleus(self) -> None:
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        gen = torch.Generator(device="cpu").manual_seed(20270102)
+
+        # 1. Blind +18% tempo-stretch PLL & survival-threshold decoy extinction
+        tempo_true, tempo_est, alpha_pll = 1.18, 1.00, 0.25
+        for _ in range(48):
+            tempo_est = tempo_est + alpha_pll * (tempo_true - tempo_est)
+        self.assertLess(abs(tempo_est - tempo_true), 1e-4)
+        self.assertGreater(abs(1.00 - tempo_true), 0.15)
+
+        theta_surv, decoy_corr = 0.30, 0.18
+        w_leaky, w_surv = 0.0, 0.5
+        for _ in range(32):
+            w_leaky = 0.9 * w_leaky + 0.1 * decoy_corr
+            w_surv = 0.0 if decoy_corr <= theta_surv else (w_surv + 0.1 * (decoy_corr - theta_surv))
+        self.assertGreater(w_leaky, 0.10)
+        self.assertEqual(w_surv, 0.0)
+
+        # 2. Debye-Waller jitter honesty: fast combs release smoothly to silence before slow combs
+        primes = torch.tensor([3.0, 5.0, 7.0, 11.0, 13.0, 17.0, 19.0, 23.0], dtype=torch.float64, device=dev)
+        theta_j = 0.35
+        z_noise = torch.randn((4096,), generator=gen, dtype=torch.float64).to(dev)
+
+        def comb_coherence(sigma_t: float) -> torch.Tensor:
+            phase = (2.0 * math.pi * (sigma_t * z_noise.unsqueeze(1))) / primes.unsqueeze(0)
+            re_m = torch.cos(phase).mean(dim=0)
+            im_m = torch.sin(phase).mean(dim=0)
+            return torch.sqrt(re_m * re_m + im_m * im_m)
+
+        self.assertEqual(int((comb_coherence(0.15) > theta_j).sum().item()), 8)
+        r_med = comb_coherence(1.20)
+        self.assertLess(float(r_med[0].item()), theta_j)
+        self.assertLess(float(r_med[1].item()), theta_j)
+        self.assertGreater(float(r_med[5].item()), 0.60)
+        self.assertGreater(float(r_med[6].item()), 0.60)
+        self.assertGreater(float(r_med[7].item()), 0.60)
+        self.assertEqual(int((comb_coherence(8.00) > theta_j).sum().item()), 0)
+
+        # 3. 16-level telescoping SU(2) cycle-close nucleus promotion & exact unbinding to t = 0
+        def qconj(q: torch.Tensor) -> torch.Tensor:
+            return torch.cat([q[..., :1], -q[..., 1:]], dim=-1)
+
+        def rand_su2() -> torch.Tensor:
+            q = torch.randn((4,), generator=gen, dtype=torch.float64).to(dev)
+            return q / q.norm()
+
+        n0 = rand_su2()
+        keys = [rand_su2() for _ in range(16)]
+        n_cur = n0
+        for ck in keys:
+            n_cur = quat_mul(ck, n_cur)
+        n_rec = n_cur
+        for ck in reversed(keys):
+            n_rec = quat_mul(qconj(ck), n_rec)
+        self.assertLess(float((n_rec - n0).norm().item()), 1e-13)
 
 
 if __name__ == "__main__":

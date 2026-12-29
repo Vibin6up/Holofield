@@ -57,10 +57,12 @@ from holofield.spinor_math import (
 )
 from holofield.vision import VISION_CLASSES, BinocularS2VisualCortex, encode_rgb_b64
 from holofield.wave_bus import (
+    CavityEnergyLedger,
     EventBoundaryStamp,
     ExecutiveEventBoundaryDetector,
     HolographicWaveBus,
     abrikosov_vortex_core,
+    cayley_rabi_3shell_step,
     l5_bac_bilinear_couple,
     meissner_screen_factor,
     mobius_strip_harmonics,
@@ -208,6 +210,7 @@ class MarmosetBrain:
         wk_kappa: float = 0.12,
         bilateral_v4: bool = True,
         use_exact_xaxb_warmstart: bool = False,
+        harmonic_cognition_v41: bool = False,
         dtype: torch.dtype = torch.float32,
     ) -> None:
         self.name = name
@@ -219,6 +222,7 @@ class MarmosetBrain:
         self.wk_kappa = float(wk_kappa)
         self.bilateral_v4 = bool(bilateral_v4)
         self.use_exact_xaxb_warmstart = bool(use_exact_xaxb_warmstart)
+        self.harmonic_cognition_v41 = bool(harmonic_cognition_v41)
         self.dtype = dtype
 
         self.specs: List[GanglionSpec] = [g for g in MARMOSET_GANGLIA if g.layer <= layer]
@@ -258,6 +262,7 @@ class MarmosetBrain:
                 prime_arch_gain=0.06 if (is_bilat and spec.manifold == "su2") else 0.0,
                 g_winfree=0.04 if (is_bilat and spec.manifold == "su2") else 0.0,
                 g_bac=0.18 if (is_bilat and spec.manifold == "su2") else 0.0,
+                open_throat_v41=(self.harmonic_cognition_v41 and is_v4_su2),
                 dtype=dtype,
             )
             g_main = Holosphere(config=cfg, seed=seed * 31 + idx)
@@ -292,6 +297,7 @@ class MarmosetBrain:
                     prime_arch_gain=0.06 if spec.manifold == "su2" else 0.0,
                     g_winfree=0.04 if spec.manifold == "su2" else 0.0,
                     g_bac=0.22 if spec.manifold == "su2" else 0.0,
+                    open_throat_v41=(self.harmonic_cognition_v41 and is_v4_su2),
                     dtype=dtype,
                 )
                 self.ganglia_r[spec.name] = Holosphere(config=cfg_r, seed=seed * 97 + idx + 19)
@@ -377,9 +383,18 @@ class MarmosetBrain:
         self.last_sheaf_outlier: str = "NONE"
         self.last_sheaf_temp_scale: float = 1.0
         self.hemispheres: DualHemisphereController | BilateralCallosalBridge = (
-            BilateralCallosalBridge(n_slots=34, degree=3, seed=seed + 2026, dtype=dtype)
+            BilateralCallosalBridge(
+                n_slots=34,
+                degree=3,
+                use_harmonic_chords=self.harmonic_cognition_v41,
+                seed=seed + 2026,
+                dtype=dtype,
+            )
             if self.bilateral_v4
             else DualHemisphereController()
+        )
+        self.cavity_ledger: CavityEnergyLedger | None = (
+            CavityEnergyLedger(e_active=1.0) if self.harmonic_cognition_v41 else None
         )
         self.callosal_bridge: BilateralCallosalBridge | None = (
             self.hemispheres if isinstance(self.hemispheres, BilateralCallosalBridge) else None
@@ -692,7 +707,30 @@ class MarmosetBrain:
 
             # Two-sided Glial Tension OOD/contradiction sensor with stateless spike bypass
             mean_tens = tens_acc / float(max(1, len(self.specs)))
+            if self.harmonic_cognition_v41 and self.callosal_bridge is not None:
+                mean_tens += 0.25 * self.callosal_bridge.last_e_dissonance
             self.update_glial_sensor(mean_tens)
+
+            # Sprint Q8: Concentric nested-shell coherent Cayley Rabi coupling + AHP recirculation
+            if self.harmonic_cognition_v41:
+                g_in = self.ganglia.get("basal_action_gate")
+                g_mid = self.ganglia.get("ventral_what")
+                g_out = self.ganglia.get("social_other_tracker")
+                if g_in is not None and g_mid is not None and g_out is not None:
+                    n_s = min(g_in.state.shape[0], g_mid.state.shape[0], g_out.state.shape[0])
+                    pi_n, pm_n, po_n = cayley_rabi_3shell_step(
+                        g_in.state[:n_s], g_mid.state[:n_s], g_out.state[:n_s], tau=0.08
+                    )
+                    g_in.state[:n_s].copy_(pi_n.detach())
+                    g_mid.state[:n_s].copy_(pm_n.detach())
+                    g_out.state[:n_s].copy_(po_n.detach())
+                    if self.cavity_ledger is not None:
+                        self.cavity_ledger.e_active = float(
+                            ((pi_n * pi_n).sum() + (pm_n * pm_n).sum() + (po_n * po_n).sum()).item()
+                        )
+                for g_ahp in self.ganglia.values():
+                    if g_ahp.cfg.open_throat_v41 and g_ahp.cfg.manifold == "su2":
+                        g_ahp.trigger_ahp_recirculation(bool(g_ahp.last_collapse.get("q_acc", 0.0) > 0.75))
 
             # Baldassano (2017) executive event-boundary monitoring stamped with RNS wave phase
             exec_name = "granular_pfc_planner" if "granular_pfc_planner" in self.ganglia else "trn_thalamic_gate"

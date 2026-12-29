@@ -254,6 +254,8 @@ class BilateralCallosalBridge(nn.Module):
         theta_pv: float = 0.15,
         gaba_b_rate: float = 0.08,
         gaba_b_max: float = 2.0,
+        use_harmonic_chords: bool = False,
+        chord_weights: Tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0),
         seed: int = 2026,
         dtype: torch.dtype = torch.float32,
     ) -> None:
@@ -263,6 +265,8 @@ class BilateralCallosalBridge(nn.Module):
         self.theta_pv = float(theta_pv)
         self.gaba_b_rate = float(gaba_b_rate)
         self.gaba_b_max = float(gaba_b_max)
+        self.use_harmonic_chords = bool(use_harmonic_chords)
+        self.chord_weights: Tuple[float, float, float, float] = tuple(float(w) for w in chord_weights)  # type: ignore[assignment]
         self.dtype = dtype
 
         gen = torch.Generator(device="cpu").manual_seed(seed)
@@ -287,6 +291,9 @@ class BilateralCallosalBridge(nn.Module):
         self.logic_verifications: int = 0
         self.last_pv_gate_rl: float = 0.0
         self.last_pv_gate_lr: float = 0.0
+        self.last_e_consonance: float = 0.0
+        self.last_e_dissonance: float = 0.0
+        self.last_best_harmonic: int = 1
 
     @property
     def nbytes(self) -> int:
@@ -343,19 +350,33 @@ class BilateralCallosalBridge(nn.Module):
             msg_r2l = self.transport_su2(pr, om_r - om_bar_r, direction="r2l", dt=dt)
             msg_l2r = self.transport_su2(pl, om_l - om_bar_l, direction="l2r", dt=dt)
 
-            norm_l = (pl * pl).sum(dim=-1).clamp(min=1e-6).sqrt()
-            norm_r = (pr * pr).sum(dim=-1).clamp(min=1e-6).sqrt()
-            norm_m_r2l = (msg_r2l * msg_r2l).sum(dim=-1).clamp(min=1e-6).sqrt()
-            norm_m_l2r = (msg_l2r * msg_l2r).sum(dim=-1).clamp(min=1e-6).sqrt()
+            if self.use_harmonic_chords:
+                from holofield.spinor_math import polyphonic_chord_lock
 
-            rho_r2l = (pl * msg_r2l).sum(dim=-1) / (norm_l * norm_m_r2l + 1e-6)
-            rho_l2r = (pr * msg_l2r).sum(dim=-1) / (norm_r * norm_m_l2r + 1e-6)
+                ch_r2l = polyphonic_chord_lock(pl, msg_r2l, weights=self.chord_weights)
+                ch_l2r = polyphonic_chord_lock(pr, msg_l2r, weights=self.chord_weights)
+                rho_r2l = ch_r2l["rho_chord"]
+                rho_l2r = ch_l2r["rho_chord"]
+                tgt_l = ch_r2l["matched_harmonic"]
+                tgt_r = ch_l2r["matched_harmonic"]
+                self.last_e_consonance = float(0.5 * (ch_r2l["e_consonance"].mean().item() + ch_l2r["e_consonance"].mean().item()))
+                self.last_e_dissonance = float(0.5 * (ch_r2l["e_dissonance"].mean().item() + ch_l2r["e_dissonance"].mean().item()))
+                self.last_best_harmonic = int(ch_r2l["best_harmonic"].float().median().round().item())
+            else:
+                norm_l = (pl * pl).sum(dim=-1).clamp(min=1e-6).sqrt()
+                norm_r = (pr * pr).sum(dim=-1).clamp(min=1e-6).sqrt()
+                norm_m_r2l = (msg_r2l * msg_r2l).sum(dim=-1).clamp(min=1e-6).sqrt()
+                norm_m_l2r = (msg_l2r * msg_l2r).sum(dim=-1).clamp(min=1e-6).sqrt()
+                rho_r2l = (pl * msg_r2l).sum(dim=-1) / (norm_l * norm_m_r2l + 1e-6)
+                rho_l2r = (pr * msg_l2r).sum(dim=-1) / (norm_r * norm_m_l2r + 1e-6)
+                tgt_l = msg_r2l
+                tgt_r = msg_l2r
 
             g_pv_r2l = torch.relu(rho_r2l - self.theta_pv)
             g_pv_l2r = torch.relu(rho_l2r - self.theta_pv)
 
             if ganglion_l.cp_state != "PNN_LOCKED":
-                step_l = (strength * g_pv_r2l * act_l).unsqueeze(-1) * (msg_r2l - pl)
+                step_l = (strength * g_pv_r2l * act_l).unsqueeze(-1) * (tgt_l - pl)
                 anc_l = ganglion_l.last_anchor[:n].to(dtype=torch.float32) + 0.35 * step_l
                 phi_al = (anc_l * anc_l).sum(dim=-1, keepdim=True).clamp(min=0.04, max=1.0)
                 if not ganglion_l.cfg.subunit_diwd:
@@ -363,7 +384,7 @@ class BilateralCallosalBridge(nn.Module):
                 ganglion_l.last_anchor[:n].copy_(anc_l.to(dtype=ganglion_l.last_anchor.dtype))
 
             if ganglion_r.cp_state != "PNN_LOCKED":
-                step_r = (strength * g_pv_l2r * act_r).unsqueeze(-1) * (msg_l2r - pr)
+                step_r = (strength * g_pv_l2r * act_r).unsqueeze(-1) * (tgt_r - pr)
                 anc_r = ganglion_r.last_anchor[:n].to(dtype=torch.float32) + 0.35 * step_r
                 phi_ar = (anc_r * anc_r).sum(dim=-1, keepdim=True).clamp(min=0.04, max=1.0)
                 if not ganglion_r.cfg.subunit_diwd:
@@ -401,6 +422,9 @@ class BilateralCallosalBridge(nn.Module):
                 "rho": mean_rho,
                 "gaba_b_l": self.gaba_b_shunt_l,
                 "gaba_b_r": self.gaba_b_shunt_r,
+                "e_consonance": self.last_e_consonance,
+                "e_dissonance": self.last_e_dissonance,
+                "best_harmonic": float(self.last_best_harmonic),
             }
 
     def _update_mode(self) -> None:
@@ -476,6 +500,9 @@ class BilateralCallosalBridge(nn.Module):
             "gaba_b_shunt_r": round(self.gaba_b_shunt_r, 4),
             "pv_gate_rl": round(self.last_pv_gate_rl, 4),
             "pv_gate_lr": round(self.last_pv_gate_lr, 4),
+            "e_consonance": round(self.last_e_consonance, 4),
+            "e_dissonance": round(self.last_e_dissonance, 4),
+            "best_harmonic": int(self.last_best_harmonic),
             "bridge_bytes": self.nbytes,
             "creative_breakthroughs": int(self.creative_breakthroughs),
             "logic_verifications": int(self.logic_verifications),

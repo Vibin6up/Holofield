@@ -102,6 +102,24 @@
       "coupled_exact_xaxb_fixed_point_vs_cross_stage_shock",
       "marchenko_pastur_cross_alignment_row_perm_collapse",
       "born_weighted_orthogonal_value_pool_decomposition"
+    ],
+    "HarmonicChordAndNestedCavity.lean": [
+      "quaternion_chebyshev_chord_harmonics_exact",
+      "helmholtz_consonance_dissonance_conservation",
+      "nested_shell_coherent_rabi_vs_classical_diffusion",
+      "antipodal_quarter_turn_phase_interference",
+      "default_mode_reflective_cavity_mode_selection_and_seam_escape",
+      "selective_enstrophy_damping_preserves_fundamental_chord",
+      "four_bucket_nested_cavity_energy_conservation",
+      "world_echo_efference_copy_reality_verification",
+      "toroidal_throat_symmetric_poles_and_ahp_recirculation"
+    ],
+    "VernierPLLAndTelescopingNucleus.lean": [
+      "survival_threshold_extinguishes_echo_vs_leaky_tail",
+      "jitter_washout_selective_comb_release",
+      "zero_sfu_pll_tempo_stretch_contraction",
+      "mod12_counter_rotating_shells_isolate_primes",
+      "telescoping_nucleus_reversible_unbinding_to_origin"
     ]
   },
   "files": {
@@ -117,6 +135,8 @@
     "SpacetimeAndCausalDiamond.lean": "3c013dbe6695609ae2745a2be6685c105b93174f3b312116160023d0846e26cd",
     "ModularLanglandsAndContextuality.lean": "db440392e97b62fce7eb45babecf76d5e4fc8e3e1fd71803614c1aafa1e3996b",
     "GenesisPrimeTensionAndCayleyPassivity.lean": "984513f378764bb6a85b4af425255e1df78e065b8748ce0d2b050f264ffea7c7",
-    "ChiralDMAndVariationalPhi4.lean": "2dd24bd30fb954397cb9533ee89e0e6128c0ee599114e259e5c5d280c05eb7f0"
+    "ChiralDMAndVariationalPhi4.lean": "2dd24bd30fb954397cb9533ee89e0e6128c0ee599114e259e5c5d280c05eb7f0",
+    "HarmonicChordAndNestedCavity.lean": "8f2c41caf3b328dbddcc974ccf319e1b110fb3998f8d153b09004feecea54823",
+    "VernierPLLAndTelescopingNucleus.lean": "f13ce2d789a018b45f43f74d2b62b5a1556f0f240684c3e206fabe578e591f98"
   }
 }

@@ -301,9 +301,102 @@ class TestHolofieldPhase6Possibility(unittest.TestCase):
         self.assertLess(mp["sv_max_diff"], 1e-10)
         self.assertLess(mp["alignment_collapse_ratio"], 0.30)
 
+    def test_q8_gate_q10_harmonic_chords_dmn_cavity_throat_pll_and_nucleus(self) -> None:
+        from holofield.holon import Holon, SourceTag, TelescopingNucleusMemory
+        from holofield.wave_bus import AdaptiveVernierPLL, DefaultModeCavity
+
+        audit = compile_and_audit_sm86_kernels("sm_86")
+        self.assertTrue(audit["compiled"])
+        self.assertTrue(audit["zero_spill"])
+        self.assertTrue(audit["zero_stack"])
+        self.assertTrue(audit["diwd_zero_sfu"])
+
+        if torch.cuda.is_available():
+            dev = torch.device("cuda")
+            torch.manual_seed(2028)
+            B, N, F = 4, 16, 4
+            psi0 = torch.randn(B, N, 4, device=dev)
+            psi0 = psi0 / psi0.norm(dim=-1, keepdim=True) * 0.96 ** 0.5
+            anc = torch.randn(B, N, 4, device=dev)
+            anc = anc / anc.norm(dim=-1, keepdim=True)
+            src = torch.randint(0, N, (N, F), device=dev, dtype=torch.int64)
+            js = 0.2 * torch.randn(N, F, device=dev)
+            act = torch.ones(N, device=dev)
+            om = torch.linspace(-1.0, 1.0, N, device=dev)
+            d_cu = su2_diwd_quadrature_loops(
+                psi0, anc, src, js, act, om, steps=8, dt=0.12, gamma=0.20, lambda_anc=0.35,
+                d_base=5.0 / 64.0, omega_bar=float(om.mean().item()), prime_arch_gain=0.04,
+                phi_max=0.96, gamma_ahp=1.5, post_burst=True,
+                include_fiber=True, force_ref=False,
+            )
+            d_rf = su2_diwd_quadrature_loops(
+                psi0, anc, src, js, act, om, steps=8, dt=0.12, gamma=0.20, lambda_anc=0.35,
+                d_base=5.0 / 64.0, omega_bar=float(om.mean().item()), prime_arch_gain=0.04,
+                phi_max=0.96, gamma_ahp=1.5, post_burst=True,
+                include_fiber=True, force_ref=True,
+            )
+            self.assertLessEqual(float((d_cu - d_rf).abs().max().item()), 1e-5)
+            phi_max_seen = float((d_cu * d_cu).sum(dim=-1).max().item())
+            self.assertLessEqual(phi_max_seen, 0.96 + 1e-5)
+
+        # Live MarmosetBrain with harmonic_cognition_v41=True inside 4.25 MiB L2 ceiling
+        bh = MarmosetBrain(name="Q8-Harm", layer=3, seed=101, bilateral_v4=True, harmonic_cognition_v41=True)
+        for _ in range(4):
+            bh.step_brain(saliences={s.name: 0.55 for s in bh.specs})
+        self.assertLessEqual(bh.active_core_bytes, 4_456_448)
+        self.assertIsNotNone(bh.cavity_ledger)
+
+        # Quiet-room DefaultModeCavity keeps V1 == 0.0 and quarantines HYPOTHESIS until echo
+        hol = Holon("DMN-Unit", d_k=16, d_out=16)
+        hol.attach_tap("default", d_in=16)
+        cav = DefaultModeCavity(n_sites=16, dtype=torch.float64)
+        cav.reset(init_field=torch.full((16,), 0.05, dtype=torch.float64))
+        pid = None
+        for _ in range(30):
+            out = cav.step_cavity(
+                torch.zeros(16, dtype=torch.float64),
+                torch.ones(16, dtype=torch.float64) * 0.4,
+                holon=hol,
+                tap_name="default",
+            )
+            self.assertEqual(out["v1_max"], 0.0)
+            if out["proposal_id"] is not None:
+                pid = int(out["proposal_id"])
+        self.assertIsNotNone(pid)
+        p4 = torch.tensor([0.8, 0.6, 0.0, 0.0], dtype=torch.float64)
+        self.assertFalse(hol.verify_hypothesis_with_world_echo(pid, p4, torch.zeros(4, dtype=torch.float64))["promoted"])
+        self.assertTrue(hol.verify_hypothesis_with_world_echo(pid, p4, p4)["promoted"])
+
+        # EmbodiedMarmoset3D verify_world_echo hook
+        em3 = EmbodiedMarmoset3D("MomoQ8", bilateral_v4=True, device="cpu")
+        h3 = em3.brain.holons["HippocampalHolon"]
+        k_q = torch.eye(h3.d_k, dtype=torch.float64)[0]
+        v_q = torch.eye(h3.d_out, dtype=torch.float64)[0]
+        w3 = h3.write_episode("dorsal_where", k_q, v_q, source_tag=SourceTag.HYPOTHESIS, gloss="test_hyp")
+        self.assertEqual(w3["status"], "QUARANTINED")
+        self.assertTrue(em3.verify_world_echo(int(w3["proposal_id"]), p4, p4)["promoted"])
+
+        # Vernier PLL & 16-level TelescopingNucleusMemory unbinding from Holon matrix weights
+        clk = RNSPhaseClock()
+        pll = AdaptiveVernierPLL()
+        for _ in range(48):
+            pll.step_pll(1.18)
+        self.assertLess(abs(pll.alpha_tempo - 1.18), 1e-3)
+        self.assertEqual(pll.evaluate_jitter_combs(clk, list(clk.rrns_encode(42)), sigma_t=8.0)["active_count"], 0)
+
+        hol_n = Holon("Nuc-Unit", d_k=16, d_out=16)
+        g = torch.Generator(device="cpu").manual_seed(2028)
+        n0 = torch.randn(4, generator=g, dtype=torch.float64)
+        n0 = n0 / n0.norm()
+        tmem = TelescopingNucleusMemory(hol_n, n0=n0)
+        for _ in range(16):
+            ck = torch.randn(4, generator=g, dtype=torch.float64)
+            tmem.promote_cycle(ck / ck.norm())
+        self.assertLess(float((tmem.unbind_to_origin() - n0).norm().item()), 1e-12)
+
     def test_q6_all_8_falsification_gates_pass(self) -> None:
         res = run_benchmark(n_seeds=10, dequant_audit=True)
-        self.assertEqual(len(res["gates"]), 9)
+        self.assertEqual(len(res["gates"]), 10)
         self.assertTrue(res["all_pass"], f"Failed gates: {[k for k, (ok, _) in res['gates'].items() if not ok]}")
 
 

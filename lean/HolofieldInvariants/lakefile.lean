@@ -19,5 +19,7 @@ lean_lib HolofieldInvariants where
     `SpacetimeAndCausalDiamond,
     `ModularLanglandsAndContextuality,
     `GenesisPrimeTensionAndCayleyPassivity,
-    `ChiralDMAndVariationalPhi4
+    `ChiralDMAndVariationalPhi4,
+    `HarmonicChordAndNestedCavity,
+    `VernierPLLAndTelescopingNucleus
   ]

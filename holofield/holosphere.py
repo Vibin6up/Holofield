@@ -102,6 +102,9 @@ class HolosphereConfig:
     dm_gain: float = 0.0
     phi4_kappa: float = 0.0
     phi4_alpha: float = 1.0
+    # Sprint Q8 opt-in open toroidal throat [0.04, 0.96] & post-collapse AHP recirculation
+    open_throat_v41: bool = False
+    gamma_ahp: float = 1.5
     dtype: torch.dtype = torch.float32
 
     @property
@@ -263,14 +266,25 @@ class Resonator2QCFA(nn.Module):
         self,
         length: int,
         serotonin_5ht: float = 0.0,
+        tempo_scale: float = 1.0,
+        jitter_sigma: float = 0.0,
     ) -> Dict[str, float]:
         """Evaluate a unary / quasi-periodic sequence of length `n` in exact O(1) registers."""
         n = max(1, int(length))
+        ts = max(0.25, float(tempo_scale))
+        if abs(ts - 1.0) < 1e-12:
+            r_re, r_im = self.r_re, self.r_im
+        else:
+            # Zero-SFU Cayley tempo-scaled step rotor
+            t_s = self.t_half / ts
+            inv_d = 1.0 / (1.0 + t_s * t_s)
+            r_re = (1.0 - t_s * t_s) * inv_d
+            r_im = (2.0 * t_s) * inv_d
         z_re, z_im = 1.0, 0.0
         for _ in range(n):
             z_re, z_im = (
-                z_re * self.r_re - z_im * self.r_im,
-                z_re * self.r_im + z_im * self.r_re,
+                z_re * r_re - z_im * r_im,
+                z_re * r_im + z_im * r_re,
             )
         with torch.no_grad():
             self.psi.zero_()
@@ -283,9 +297,15 @@ class Resonator2QCFA(nn.Module):
             dtype=torch.float64,
         )
         w_weil = float(weil_measure_subunit(psi_d).item())
-        a_acc = self.kappa_a / float(n * n)
-        b_rej = self.kappa_b * (z_im * z_im)
-        g0 = max(1e-8, self.gamma_0 * (1.0 + 4.0 * max(0.0, float(serotonin_5ht))))
+        # Debye-Waller jitter honesty via zero-SFU rational cubic survival
+        j_coh = (
+            float(rational_cubic_survival(min(25.0, 2.0 * (math.pi ** 2) * (float(jitter_sigma) ** 2) / 9.0)).item())
+            if float(jitter_sigma) > 0.0
+            else 1.0
+        )
+        a_acc = (self.kappa_a / float(n * n)) * j_coh
+        b_rej = self.kappa_b * (z_im * z_im) * j_coh
+        g0 = max(1e-8, self.gamma_0 * (1.0 + 4.0 * max(0.0, float(serotonin_5ht))) + (1.0 - j_coh))
         lam = a_acc + b_rej + g0
         u_arg = min(25.0, lam * 4.0 * float(n * n))
         surv = float(rational_cubic_survival(u_arg).item())
@@ -297,7 +317,8 @@ class Resonator2QCFA(nn.Module):
             "q_rej": q_rej,
             "p_abstain": p_abs,
             "w_weil": w_weil,
-            "accept": 1.0 if (q_acc > q_rej and w_weil > 2.5) else 0.0,
+            "jitter_coherence": j_coh,
+            "accept": 1.0 if (j_coh > 0.35 and q_acc > q_rej and w_weil > 2.5) else 0.0,
             "state_bytes": float(self.state_bytes),
         }
 
@@ -561,6 +582,7 @@ class Holosphere(nn.Module):
         self._last_step_velocity: Tensor | None = None
         # Holofield v4.0 QCPF state
         self.gaba_b_shunt: float = 0.0
+        self.post_burst_ahp: bool = False
         self.hazard_halter = CompetingHazardHalter()
         self.last_collapse: Dict[str, float] = {
             "q_acc": 0.0,
@@ -646,6 +668,10 @@ class Holosphere(nn.Module):
             max=self.cfg.gamma_max,
         )
 
+    def trigger_ahp_recirculation(self, active: bool = True) -> None:
+        """Toggle post-burst refractory AHP recirculation back toward Phi = 0.5 equator."""
+        self.post_burst_ahp = bool(active)
+
     def step(
         self,
         state: Tensor,
@@ -705,6 +731,9 @@ class Holosphere(nn.Module):
                 dm_gain=self.cfg.dm_gain,
                 phi4_kappa=self.cfg.phi4_kappa,
                 phi4_alpha=self.cfg.phi4_alpha,
+                phi_max=0.96 if self.cfg.open_throat_v41 else 1.0,
+                gamma_ahp=self.cfg.gamma_ahp if self.cfg.open_throat_v41 else 0.0,
+                post_burst=self.post_burst_ahp if self.cfg.open_throat_v41 else False,
                 include_fiber=include_fiber,
                 sc_popout=sc_popout,
             )

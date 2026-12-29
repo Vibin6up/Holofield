@@ -285,6 +285,18 @@ class RecursiveGHRRCodec(GroundedGHRRCodec):
             + 0.75 * cross
         )
 
+    @staticmethod
+    def bind_with_nucleus(wave: Tensor, nucleus_c0: Tensor) -> Tensor:
+        """Pin promoted cycle-close SU(2) nucleus c_0 onto a GHRR wave packet."""
+        n_u = nucleus_c0 / nucleus_c0.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        return ghrr_bind(n_u, wave)
+
+    @staticmethod
+    def unbind_from_nucleus(wave: Tensor, nucleus_c0: Tensor) -> Tensor:
+        """Reversibly unbind promoted cycle-close nucleus c_0 from a GHRR wave packet."""
+        n_u = nucleus_c0 / nucleus_c0.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        return ghrr_unbind(wave, n_u)
+
     def encode_text_any(self, text: str) -> Tensor:
         """Encode plain UTF-8 Micro-English string including 3D extra words & aliases."""
         tokens = [t.strip().lower() for t in text.strip().split() if t.strip()]

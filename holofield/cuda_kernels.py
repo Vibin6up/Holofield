@@ -82,7 +82,7 @@ def _load_cuda_ext(device: torch.device | str | int | None = None):
     try:
         build_dir = REPO_ROOT / ".holofield_state" / "cuda_build"
         build_dir.mkdir(parents=True, exist_ok=True)
-        so_path = build_dir / f"libholofield_v40_q7_{arch}.so"
+        so_path = build_dir / f"libholofield_v41_q8_{arch}.so"
         src_mtime = CUDA_SRC.stat().st_mtime
         if not so_path.exists() or so_path.stat().st_mtime < src_mtime:
             cmd = [
@@ -236,6 +236,9 @@ def _load_cuda_ext(device: torch.device | str | int | None = None):
             ctypes.c_float,   # dm_gain
             ctypes.c_float,   # phi4_kappa
             ctypes.c_float,   # phi4_alpha
+            ctypes.c_float,   # phi_max
+            ctypes.c_float,   # gamma_ahp
+            ctypes.c_int,     # post_burst
             ctypes.c_int,     # include_fiber
             ctypes.c_int,     # sc_popout
             ctypes.c_void_p,  # stream
@@ -832,6 +835,9 @@ def su2_diwd_quadrature_loops(
     dm_gain: float = 0.0,
     phi4_kappa: float = 0.0,
     phi4_alpha: float = 1.0,
+    phi_max: float = 1.0,
+    gamma_ahp: float = 0.0,
+    post_burst: bool = False,
     include_fiber: bool = True,
     sc_popout: bool = False,
     force_ref: bool = False,
@@ -900,6 +906,9 @@ def su2_diwd_quadrature_loops(
                     float(dm_gain),
                     float(phi4_kappa),
                     float(phi4_alpha),
+                    float(phi_max),
+                    float(gamma_ahp),
+                    1 if post_burst else 0,
                     1 if include_fiber else 0,
                     1 if sc_popout else 0,
                     ctypes.c_void_p(stream),
@@ -933,6 +942,9 @@ def su2_diwd_quadrature_loops(
             dm_gain=dm_gain,
             phi4_kappa=phi4_kappa,
             phi4_alpha=phi4_alpha,
+            phi_max=phi_max,
+            gamma_ahp=gamma_ahp,
+            post_burst=post_burst,
             include_fiber=include_fiber,
             sc_popout=sc_popout,
         )

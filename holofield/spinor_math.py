@@ -569,6 +569,54 @@ def spinor_phi4_log_force(psi: Tensor, kappa: float = 0.0, alpha: float = 1.0) -
     return torch.stack((c1 * u1, c1 * g1, c2 * u2, c2 * g2), dim=-1)
 
 
+def quat_chebyshev_harmonics(q: Tensor) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Zero-SFU 1:2:3:4 quaternion Chebyshev harmonic lifting (q, q^2, q^3, q^4)."""
+    q2 = quat_mul(q, q)
+    q3 = quat_mul(q2, q)
+    q4 = quat_mul(q2, q2)
+    return q, q2, q3, q4
+
+
+def helmholtz_chord_partition(a: Tensor, b: Tensor) -> Tuple[Tensor, Tensor]:
+    """Exact 4D Helmholtz partition E_cons + E_diss == ||a||^2 * ||b||^2 (0 SFUs)."""
+    rel = quat_mul(quat_conj(a), b)
+    e_cons = rel[..., 0] * rel[..., 0]
+    e_diss = (rel[..., 1:] * rel[..., 1:]).sum(dim=-1)
+    return e_cons, e_diss
+
+
+def polyphonic_chord_lock(
+    psi_l: Tensor,
+    psi_r: Tensor,
+    weights: Tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0),
+    eps: float = 1e-8,
+) -> Dict[str, Tensor]:
+    """Zero-SFU 1:2:3:4 quaternion Chebyshev harmonic chord lock between H_L and H_R."""
+    harms = quat_chebyshev_harmonics(psi_r)
+    h_stack = torch.stack(harms, dim=-2)  # (..., 4, 4)
+    norm_l = (psi_l * psi_l).sum(dim=-1, keepdim=True).clamp_min(eps * eps).sqrt()  # (..., 1)
+    norm_h = (h_stack * h_stack).sum(dim=-1).clamp_min(eps * eps).sqrt()  # (..., 4)
+    dots = (psi_l.unsqueeze(-2) * h_stack).sum(dim=-1)  # (..., 4)
+    rhos = dots / (norm_l * norm_h + eps)
+    w_t = torch.tensor(weights, device=psi_l.device, dtype=psi_l.dtype)
+    while w_t.ndim < rhos.ndim:
+        w_t = w_t.unsqueeze(0)
+    scored = rhos * w_t
+    best_idx = scored.argmax(dim=-1)  # (...) in {0,1,2,3}
+    rho_chord = rhos.gather(-1, best_idx.unsqueeze(-1)).squeeze(-1)
+    gather_idx = best_idx.unsqueeze(-1).unsqueeze(-1).expand(*best_idx.shape, 1, 4)
+    matched_h = h_stack.gather(-2, gather_idx).squeeze(-2)
+    e_cons, e_diss = helmholtz_chord_partition(psi_l, matched_h)
+    return {
+        "rho_chord": rho_chord,
+        "rho_unison": rhos[..., 0],
+        "best_harmonic": best_idx + 1,
+        "matched_harmonic": matched_h,
+        "e_consonance": e_cons,
+        "e_dissonance": e_diss,
+    }
+
+
 def diwd_quadrature_step_su2(
     psi: Tensor,
     anchor: Tensor,
@@ -593,6 +641,9 @@ def diwd_quadrature_step_su2(
     dm_gain: float = 0.0,
     phi4_kappa: float = 0.0,
     phi4_alpha: float = 1.0,
+    phi_max: float = 1.0,
+    gamma_ahp: float = 0.0,
+    post_burst: bool | Tensor = False,
     include_fiber: bool = True,
     sc_popout: bool = False,
 ) -> Tensor:
@@ -653,26 +704,41 @@ def diwd_quadrature_step_su2(
         rf = cayley_fiber_rotor(0.5 * delta_oz * dt).view(1, N_max, 4)
         psi = quat_mul(psi, rf)
 
-    # Stage II: zero-SFU radial quadrature update
-    phi = (psi * psi).sum(dim=-1, keepdim=True).clamp(min=0.04, max=1.0)
+    # Stage II: zero-SFU radial quadrature update (supports open toroidal throat [0.04, 0.96] + AHP)
+    phi_hi = float(phi_max)
+    phi = (psi * psi).sum(dim=-1, keepdim=True).clamp(min=0.04, max=phi_hi)
     if sc_popout:
         for _ in range(3):
-            sc = (phi + 3.0) / (3.0 * phi + 1.0)
+            sc = (phi + 3.0 * phi_hi) / (3.0 * phi + phi_hi)
             psi = psi * sc
             phi = phi * sc * sc
     else:
+        if isinstance(post_burst, Tensor):
+            pb_mask = post_burst.to(device=psi.device, dtype=psi.dtype)
+            if pb_mask.dim() == 1:
+                pb_mask = pb_mask.view(1, N_max, 1)
+            elif pb_mask.dim() == 2:
+                pb_mask = pb_mask.unsqueeze(-1)
+            has_pb = True
+        else:
+            pb_mask = 1.0 if bool(post_burst) else 0.0
+            has_pb = bool(post_burst)
         eta = (
             eta_bus.to(device=psi.device, dtype=psi.dtype).view(B, N_max, 1)
             if eta_bus is not None
             else 0.0
         )
+        if has_pb:
+            eta = eta * (1.0 - pb_mask)
         inv_shunt = 1.0 / (1.0 + max(0.0, float(gaba_b_shunt)))
         w_quad = phi * (1.0 - phi)
         d_eff = d_base * (1.0 + wk_kappa * w_quad) * inv_shunt
         d_phi = dt * d_eff * w_quad * (2.0 * phi - 1.0 + eta)
         if phi4_kappa > 0.0:
             d_phi = d_phi / (1.0 + max(0.0, float(phi4_alpha)) * float(phi4_kappa) * phi * phi)
-        phi_new = (phi + d_phi).clamp(min=0.04, max=1.0)
+        if gamma_ahp > 0.0 and has_pb:
+            d_phi = d_phi - dt * float(gamma_ahp) * pb_mask * (phi - 0.5)
+        phi_new = (phi + d_phi).clamp(min=0.04, max=phi_hi)
         scale = (phi + 3.0 * phi_new) / (3.0 * phi + phi_new)
         psi = psi * scale
 
@@ -715,5 +781,8 @@ __all__ = [
     "variational_phi4_log_force",
     "rational_phi4_stabilizer",
     "spinor_phi4_log_force",
+    "quat_chebyshev_harmonics",
+    "helmholtz_chord_partition",
+    "polyphonic_chord_lock",
     "diwd_quadrature_step_su2",
 ]

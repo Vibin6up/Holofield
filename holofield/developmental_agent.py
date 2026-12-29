@@ -1761,6 +1761,25 @@ class AutonomousMarmosetAgent:
 
         return self._finalize_action(best_a)
 
+    def verify_world_echo(
+        self,
+        proposal_id: int,
+        psi_pred: Tensor,
+        psi_echo: Tensor,
+        *,
+        holon_name: str = "HippocampalHolon",
+        theta_echo: float = 0.55,
+    ) -> Dict[str, object]:
+        """Promote a pending HYPOTHESIS -> VERIFIED via L5 BTSP after consonant sensory echo."""
+        hol = self.brain.holons.get(holon_name) or next(iter(self.brain.holons.values()))
+        return hol.verify_hypothesis_with_world_echo(
+            proposal_id=proposal_id,
+            psi_pred=psi_pred,
+            psi_echo=psi_echo,
+            theta_echo=theta_echo,
+            btsp_trace=self.brain.btsp_trace,
+        )
+
 
 __all__ = [
     "FULL_VOCAB_34",

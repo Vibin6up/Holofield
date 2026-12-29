@@ -622,6 +622,9 @@ void su2_diwd_quadrature_kernel(
     float dm_gain,
     float phi4_kappa,
     float phi4_alpha,
+    float phi_max,
+    float gamma_ahp,
+    int post_burst,
     int include_fiber,
     int sc_popout
 ) {
@@ -820,26 +823,31 @@ void su2_diwd_quadrature_kernel(
             }
 
             // Stage II: Zero-SFU cnoidal-WK-Anselmi radial quadrature & single-div Pade sqrt
+            // Supports symmetric [0.04f, phi_max] open toroidal throat + post-burst AHP recirculation.
             float phi = fmaf(
                 psi.x, psi.x, fmaf(psi.y, psi.y, fmaf(psi.z, psi.z, psi.w * psi.w))
             );
-            phi = fminf(1.0f, fmaxf(0.04f, phi));
+            phi = fminf(phi_max, fmaxf(0.04f, phi));
             if (sc_popout != 0) {
-                // 3 scalar Halley/Pade sub-steps for 1-tick exogenous SC reflex pop-out (0.04 -> 0.99998)
+                // 3 scalar Halley/Pade sub-steps for 1-tick exogenous SC reflex pop-out (0.04 -> phi_max)
                 for (int sp = 0; sp < 3; ++sp) {
-                    const float sc = (phi + 3.0f) * __frcp_rn(3.0f * phi + 1.0f);
+                    const float sc = (phi + 3.0f * phi_max) * __frcp_rn(3.0f * phi + phi_max);
                     psi = make_float4(psi.x * sc, psi.y * sc, psi.z * sc, psi.w * sc);
                     phi = phi * sc * sc;
                 }
             } else {
+                const float eta_eff = (post_burst != 0) ? 0.0f : eta_i;
                 const float w_quad = phi * (1.0f - phi);
                 const float d_eff = d_base * (1.0f + wk_kappa * w_quad) * inv_shunt;
-                float d_phi = dt * d_eff * w_quad * (2.0f * phi - 1.0f + eta_i);
+                float d_phi = dt * d_eff * w_quad * (2.0f * phi - 1.0f + eta_eff);
                 if (phi4_kappa > 0.0f) {
                     const float a_eff = fmaxf(0.0f, phi4_alpha) * phi4_kappa;
                     d_phi *= __frcp_rn(fmaf(a_eff, phi * phi, 1.0f));
                 }
-                const float phi_new = fminf(1.0f, fmaxf(0.04f, phi + d_phi));
+                if (gamma_ahp > 0.0f && post_burst != 0) {
+                    d_phi -= dt * gamma_ahp * (phi - 0.5f);
+                }
+                const float phi_new = fminf(phi_max, fmaxf(0.04f, phi + d_phi));
                 const float scale = (phi + 3.0f * phi_new) * __frcp_rn(3.0f * phi + phi_new);
                 psi = make_float4(psi.x * scale, psi.y * scale, psi.z * scale, psi.w * scale);
             }
@@ -1093,6 +1101,9 @@ extern "C" int launch_su2_diwd_quadrature(
     float dm_gain,
     float phi4_kappa,
     float phi4_alpha,
+    float phi_max,
+    float gamma_ahp,
+    int post_burst,
     int include_fiber,
     int sc_popout,
     cudaStream_t stream
@@ -1129,6 +1140,9 @@ extern "C" int launch_su2_diwd_quadrature(
         dm_gain,
         phi4_kappa,
         phi4_alpha,
+        phi_max,
+        gamma_ahp,
+        post_burst,
         include_fiber,
         sc_popout
     );
@@ -1251,6 +1265,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         double dm_gain,
         double phi4_kappa,
         double phi4_alpha,
+        double phi_max,
+        double gamma_ahp,
+        bool post_burst,
         bool include_fiber,
         bool sc_popout
     ) {
@@ -1288,6 +1305,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
             static_cast<float>(prime_arch_gain),
             static_cast<float>(dm_gain), static_cast<float>(phi4_kappa),
             static_cast<float>(phi4_alpha),
+            static_cast<float>(phi_max), static_cast<float>(gamma_ahp),
+            post_burst ? 1 : 0,
             include_fiber ? 1 : 0, sc_popout ? 1 : 0
         );
         return out;

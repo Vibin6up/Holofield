@@ -74,14 +74,40 @@ class RNSPhaseClock:
         # Holofield v4.0 intrinsic causal-diamond proper-time accumulator
         self._proper_time_accum: float = 0.0
         self._proper_time_total: float = 0.0
+        # Holofield v4.1 split external/internal proper time & adaptive Vernier PLL
+        self.proper_time_ext: float = 0.0
+        self.proper_time_int: float = 0.0
+        self.vernier_pll: AdaptiveVernierPLL | None = None
 
     def reset(self) -> None:
         self.step_count = 0
         self.slow_phase = 0.0
         self._proper_time_accum = 0.0
         self._proper_time_total = 0.0
+        self.proper_time_ext = 0.0
+        self.proper_time_int = 0.0
         self.re.fill_(1.0)
         self.im.fill_(0.0)
+
+    def advance_split_proper_time(
+        self,
+        dtau_ext: float,
+        dtau_int: float = 0.0,
+        tick_quantum: float = 0.15,
+    ) -> Dict[str, float]:
+        """Advance external sensory and internal counterfactual proper time separately."""
+        d_ext = max(0.0, float(dtau_ext))
+        d_int = max(0.0, float(dtau_int))
+        self.proper_time_ext += d_ext
+        self.proper_time_int += d_int
+        n_ticks = self.advance_proper_time(d_ext + d_int, tick_quantum=tick_quantum)
+        return {
+            "dtau_ext": d_ext,
+            "dtau_int": d_int,
+            "proper_time_ext": self.proper_time_ext,
+            "proper_time_int": self.proper_time_int,
+            "ticks": float(n_ticks),
+        }
 
     def advance_proper_time(self, delta_tau_cog: float, tick_quantum: float = 0.15) -> int:
         """Advance RNS episodic clock strictly by intrinsic causal-diamond proper time.
@@ -750,6 +776,352 @@ class ExecutiveEventBoundaryDetector:
         )
 
 
+@dataclass
+class CavityEnergyLedger:
+    """Exact 4-bucket nested cavity energy conservation ledger (E_act+E_sto+E_tr+E_dmp = const)."""
+
+    e_active: float = 0.0
+    e_stored: float = 0.0
+    e_transferred: float = 0.0
+    e_damped: float = 0.0
+
+    @property
+    def total(self) -> float:
+        return float(self.e_active + self.e_stored + self.e_transferred + self.e_damped)
+
+    def record_storage(self, delta: float) -> None:
+        d = float(delta)
+        self.e_active -= d
+        self.e_stored += d
+
+    def record_transfer(self, delta: float) -> None:
+        d = float(delta)
+        self.e_active -= d
+        self.e_transferred += d
+
+    def record_damping(self, delta: float) -> None:
+        d = float(delta)
+        self.e_active -= d
+        self.e_damped += d
+
+
+def cayley_rabi_2shell_step(
+    psi_inner: Tensor,
+    psi_middle: Tensor,
+    t_rabi: float = 0.35,
+) -> Tuple[Tensor, Tensor]:
+    """Zero-SFU unitary Cayley 2-shell Rabi coupling (100% transfer at t=1 vs <=50% diffusion)."""
+    t = float(t_rabi)
+    t2 = t * t
+    inv = 1.0 / (1.0 + t2)
+    c = (1.0 - t2) * inv
+    s = (2.0 * t) * inv
+    return c * psi_inner - s * psi_middle, s * psi_inner + c * psi_middle
+
+
+def cayley_rabi_3shell_step(
+    psi_inner: Tensor,
+    psi_middle: Tensor,
+    psi_outer: Tensor,
+    tau: float = 0.35,
+) -> Tuple[Tensor, Tensor, Tensor]:
+    """Zero-SFU unitary Cayley 3-shell Rabi coupling (Inner <-> Middle <-> Outer).
+
+    Exact Cayley transform U = (I + tau*A)(I - tau*A)^{-1} of the skew-symmetric tridiagonal
+    generator A = [[0, 1, 0], [-1, 0, 1], [0, -1, 0]]; preserves sum ||psi_s||^2 identically.
+    """
+    t = float(tau)
+    t2 = t * t
+    inv = 1.0 / (1.0 + 2.0 * t2)
+    # Row 0: [1, 2t, 2t^2] / (1 + 2t^2)
+    # Row 1: [-2t, 1 - 2t^2, 2t] / (1 + 2t^2)
+    # Row 2: [2t^2, -2t, 1] / (1 + 2t^2)
+    p_in = inv * (psi_inner + (2.0 * t) * psi_middle + (2.0 * t2) * psi_outer)
+    p_mid = inv * ((-2.0 * t) * psi_inner + (1.0 - 2.0 * t2) * psi_middle + (2.0 * t) * psi_outer)
+    p_out = inv * ((2.0 * t2) * psi_inner + (-2.0 * t) * psi_middle + psi_outer)
+    return p_in, p_mid, p_out
+
+
+def nested_wheel_multichord_step(
+    ring: Tensor,
+    nucleus: Tensor | None = None,
+    *,
+    chord_offsets: Sequence[int] | None = None,
+    spoke_gain: float = 0.15,
+    dt_unitary: float = 0.25,
+    unitary: bool = False,
+) -> Tuple[Tensor, Tensor | None]:
+    """Nested-wheel {+/-1, +/-3, +/-5, +/-N/4, +/-N/2} multi-chord + spoke routing.
+
+    - unitary=False: symmetric dyadic midpoint exchanges conserving exact total sum.
+    - unitary=True:  skew-Hermitian Cayley unitary propagation preserving antipodal
+                     quarter-turn (|0> +/- |N/2> -> N/4) 2x / 0 interference.
+    """
+    n = int(ring.shape[0])
+    offsets = (
+        tuple(int(o) for o in chord_offsets)
+        if chord_offsets is not None
+        else tuple(sorted({o for o in (1, 3, 5, max(1, n // 4), max(1, n // 2)) if 0 < o < n}))
+    )
+    if unitary:
+        # Build exact symmetric graph Laplacian L and step via Cayley (I - i*dt*L)(I + i*dt*L)^{-1}
+        l_mat = torch.zeros((n, n), dtype=torch.float64, device=ring.device)
+        for off in offsets:
+            for i in range(n):
+                j = (i + off) % n
+                l_mat[i, i] += 1.0
+                l_mat[i, j] -= 1.0
+                if j != i:
+                    l_mat[j, j] += 1.0
+                    l_mat[j, i] -= 1.0
+        eye = torch.eye(n, dtype=torch.complex128, device=ring.device)
+        lc = (0.5 * float(dt_unitary)) * l_mat.to(dtype=torch.complex128)
+        psi_c = ring.to(dtype=torch.complex128)
+        rhs = (eye - 1j * lc) @ psi_c
+        out_c = torch.linalg.solve(eye + 1j * lc, rhs)
+        return out_c, nucleus
+
+    e = ring.clone()
+    for off in offsets:
+        limit = (n // 2) if (off * 2 == n) else n
+        for i in range(limit):
+            j = (i + off) % n
+            if i == j:
+                continue
+            mid = 0.5 * (e[i] + e[j])
+            e[i] = mid
+            e[j] = mid
+    nuc_out = nucleus
+    if nucleus is not None and float(spoke_gain) > 0.0:
+        sg = max(0.0, min(0.5, float(spoke_gain)))
+        mean_r = e.mean(dim=0)
+        delta = sg * (mean_r - nucleus)
+        nuc_out = nucleus + delta
+        e = e - delta / float(n)
+    return e, nuc_out
+
+
+def biharmonic_enstrophy_damp(field: Tensor, nu: float = 0.04) -> Tuple[Tensor, float]:
+    """Selective biharmonic -nu * Delta^2 enstrophy damping along dim=0 (0 loss on fundamental)."""
+    lap1 = torch.roll(field, -1, dims=0) + torch.roll(field, 1, dims=0) - 2.0 * field
+    lap2 = torch.roll(lap1, -1, dims=0) + torch.roll(lap1, 1, dims=0) - 2.0 * lap1
+    damped = field - float(nu) * lap2
+    e_before = float((field * field).sum().item())
+    e_after = float((damped * damped).sum().item())
+    return damped, max(0.0, e_before - e_after)
+
+
+class DefaultModeCavity:
+    """Quiet-room reflective WaveBus <-> Holon Default-Mode cavity (V1 == 0.0, HYPOTHESIS)."""
+
+    def __init__(self, n_sites: int = 16, dtype: torch.dtype = torch.float64) -> None:
+        self.n_sites = int(n_sites)
+        self.dtype = dtype
+        self.cavity_field = torch.zeros((self.n_sites,), dtype=dtype)
+        self.ledger = CavityEnergyLedger(e_active=0.0)
+        self.hypotheses_emitted: int = 0
+        self.last_proposal_id: int | None = None
+
+    def reset(self, init_field: Tensor | None = None) -> None:
+        if init_field is not None:
+            self.cavity_field = init_field.detach().to(dtype=self.dtype).clone()
+        else:
+            self.cavity_field.zero_()
+        e0 = float((self.cavity_field * self.cavity_field).sum().item())
+        self.ledger = CavityEnergyLedger(e_active=e0)
+        self.hypotheses_emitted = 0
+        self.last_proposal_id = None
+
+    def step_cavity(
+        self,
+        psi_ext: Tensor,
+        holon_chord: Tensor,
+        *,
+        phi_goal: float = 0.80,
+        nu_biharm: float = 0.04,
+        g_cavity: float = 0.14,
+        alpha_sat: float = 0.25,
+        seam_thresh: float = 0.20,
+        holon: object | None = None,
+        tap_name: str = "default",
+    ) -> Dict[str, object]:
+        """Step reflective DMN cavity keeping V1 strictly 0.0 when psi_ext == 0."""
+        pe = psi_ext.detach().to(dtype=self.dtype)
+        hc = holon_chord.detach().to(dtype=self.dtype).reshape(-1)
+        if hc.numel() != self.n_sites:
+            buf = torch.zeros((self.n_sites,), dtype=self.dtype, device=pe.device)
+            n = min(self.n_sites, hc.numel())
+            buf[:n] = hc[:n]
+            hc = buf
+
+        # Strict L5 BAC zero-hallucination gate on primary V1
+        v1_out = l5_bac_bilinear_couple(pe, self.cavity_field.to(device=pe.device, dtype=self.dtype)[: pe.shape[-1]] if pe.numel() <= self.n_sites else pe)
+        v1_max = float(v1_out.abs().max().item()) if v1_out.numel() > 0 else 0.0
+
+        # Split proper time: dtau_ext == 0 in dark room while dtau_int > 0
+        dtau_ext = float((pe * pe).sum().sqrt().item())
+        phi_mem = float((hc * hc).mean().item())
+        dtau_int = math.sqrt(max(0.0, 2.0 * phi_mem * max(0.0, float(phi_goal))))
+
+        # Seed subtle memory echo on cavity field + apply selective biharmonic enstrophy damping
+        u = self.cavity_field.to(device=pe.device, dtype=self.dtype) + 0.02 * hc
+        u_d, d_enst = biharmonic_enstrophy_damp(u, nu=nu_biharm)
+        self.ledger.record_damping(d_enst)
+        mean_c = u_d.mean()
+        # Rational Phi_4-saturated constructive cavity gain (0 SFUs)
+        u_next = u_d + float(g_cavity) * mean_c / (1.0 + float(alpha_sat) * mean_c * mean_c)
+        self.cavity_field = u_next.detach()
+        self.ledger.e_active = float((u_next * u_next).sum().item())
+
+        fund_amp = float(u_next.mean().abs().item())
+        noise_amp = float((u_next - u_next.mean()).abs().max().item())
+        breached = fund_amp >= float(seam_thresh)
+        emitted_pid: int | None = None
+        if breached and holon is not None and hasattr(holon, "write_episode") and tap_name in getattr(holon, "taps", {}):
+            from holofield.holon import SourceTag
+
+            d_k = int(getattr(holon, "d_k"))
+            d_out = int(getattr(holon, "d_out"))
+            k_h = toroidal_rns_wave_key(symbol=f"hyp:{self.hypotheses_emitted}", d_k=d_k, dtype=torch.float64)
+            v_h = torch.zeros((d_out,), dtype=torch.float64)
+            n_v = min(d_out, u_next.numel())
+            v_h[:n_v] = u_next[:n_v].detach().cpu().to(dtype=torch.float64)
+            w_res = holon.write_episode(  # type: ignore[attr-defined]
+                tap_name=tap_name,
+                raw_key=k_h,
+                value=v_h,
+                source_tag=SourceTag.HYPOTHESIS,
+                gloss="dmn_spontaneous_hypothesis",
+                protect_anchor=False,
+            )
+            emitted_pid = int(w_res.get("proposal_id", -1)) if isinstance(w_res, dict) else None
+            self.last_proposal_id = emitted_pid
+            self.hypotheses_emitted += 1
+        elif breached:
+            self.hypotheses_emitted += 1
+
+        return {
+            "v1_max": v1_max,
+            "dtau_ext": dtau_ext,
+            "dtau_int": dtau_int,
+            "fund_amp": fund_amp,
+            "noise_amp": noise_amp,
+            "seam_breached": breached,
+            "proposal_id": emitted_pid,
+            "probe_query": "?" if breached else "",
+            "efference_pred": u_next.detach().clone(),
+        }
+
+
+class AdaptiveVernierPLL:
+    """Zero-SFU adaptive master tempo PLL, survival-threshold bonds & Debye-Waller jitter gate."""
+
+    def __init__(
+        self,
+        k_pll: float = 0.25,
+        theta_surv: float = 0.30,
+        theta_jitter: float = 0.35,
+        moduli: Sequence[int] = RNS_MODULI,
+    ) -> None:
+        self.alpha_tempo: float = 1.0
+        self.k_pll = float(k_pll)
+        self.theta_surv = float(theta_surv)
+        self.theta_jitter = float(theta_jitter)
+        self.moduli: Tuple[int, ...] = tuple(int(m) for m in moduli)
+        self.bonds = torch.zeros((len(self.moduli),), dtype=torch.float64)
+
+    def reset(self) -> None:
+        self.alpha_tempo = 1.0
+        self.bonds.zero_()
+
+    def step_pll(self, tempo_obs: float) -> float:
+        """Zero-SFU rational PLL contraction toward observed tempo stretch."""
+        self.alpha_tempo = self.alpha_tempo + self.k_pll * (float(tempo_obs) - self.alpha_tempo)
+        return self.alpha_tempo
+
+    def update_survival_bonds(
+        self,
+        corrs: Tensor,
+        theta_surv: float | None = None,
+        gain: float = 0.1,
+    ) -> Tensor:
+        """Hard survival-threshold bonds: sub-threshold decoys extinguish identically to 0.0."""
+        th = self.theta_surv if theta_surv is None else float(theta_surv)
+        c = corrs.to(dtype=self.bonds.dtype, device=self.bonds.device)
+        if c.numel() != self.bonds.numel():
+            self.bonds = torch.zeros_like(c)
+        alive = c > th
+        self.bonds = torch.where(alive, self.bonds + float(gain) * (c - th), torch.zeros_like(self.bonds))
+        return self.bonds
+
+    def evaluate_jitter_combs(
+        self,
+        clock: RNSPhaseClock,
+        residues: Sequence[Optional[int]] | None = None,
+        *,
+        sigma_t: float = 0.0,
+        phase_samples: Tensor | None = None,
+        theta_jitter: float | None = None,
+    ) -> Dict[str, object]:
+        """Debye-Waller jitter gate dropping washed-out fast combs to 0.0 / P_abstain."""
+        tj = self.theta_jitter if theta_jitter is None else float(theta_jitter)
+        if phase_samples is not None:
+            re_m = torch.cos(phase_samples).mean(dim=0)
+            im_m = torch.sin(phase_samples).mean(dim=0)
+            coherences = torch.sqrt(re_m * re_m + im_m * im_m)
+        else:
+            # Zero-SFU 8-fold rational cubic survival Debye-Waller approximation exp(-2 pi^2 s^2 / p^2)
+            p_t = torch.tensor(self.moduli, dtype=torch.float64)
+            args = (2.0 * (math.pi ** 2) * (float(sigma_t) ** 2)) / (p_t * p_t)
+            u = torch.clamp(args, max=25.0) * 0.125
+            s1 = 6.0 / (6.0 + u * (6.0 + u * (3.0 + u)))
+            s2 = s1 * s1
+            s4 = s2 * s2
+            coherences = s4 * s4
+
+        active_mask = coherences > tj
+        active_count = int(active_mask.sum().item())
+        active_primes = [self.moduli[i] for i in range(len(self.moduli)) if bool(active_mask[i].item())]
+        span = 1
+        for p in active_primes:
+            span *= p
+
+        decoded_tick: Optional[int] = None
+        bad_idx: int = -1
+        p_abstain = 1.0
+        if residues is not None and active_count >= 6:
+            masked: List[Optional[int]] = [
+                (residues[i] if bool(active_mask[i].item()) else None)
+                for i in range(len(self.moduli))
+            ]
+            try:
+                decoded_tick, bad_idx = clock.rrns_decode(masked)
+                p_abstain = 0.0
+            except ValueError:
+                decoded_tick = None
+                p_abstain = 1.0
+        elif active_count >= 6:
+            p_abstain = 0.0
+
+        return {
+            "coherences": coherences,
+            "active_mask": active_mask,
+            "active_count": active_count,
+            "active_primes": active_primes,
+            "vernier_span": span,
+            "decoded_tick": decoded_tick,
+            "bad_idx": bad_idx,
+            "p_abstain": p_abstain,
+        }
+
+
+def promote_cycle_nucleus(prev_nucleus: Tensor, cycle_rotor: Tensor) -> Tuple[Tensor, Tensor]:
+    """Bind cycle rotor non-commutatively onto nucleus: (N_t = C_t * N_{t-1}, conj(C_t))."""
+    c_u = cycle_rotor / cycle_rotor.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+    n_t = quat_mul(c_u, prev_nucleus)
+    return n_t, quat_conj(c_u)
+
+
 __all__ = [
     "RNS_MODULI",
     "RNSPhaseClock",
@@ -766,6 +1138,14 @@ __all__ = [
     "l5_bac_bilinear_couple",
     "abrikosov_vortex_core",
     "toroidal_rns_wave_key",
+    "CavityEnergyLedger",
+    "cayley_rabi_2shell_step",
+    "cayley_rabi_3shell_step",
+    "nested_wheel_multichord_step",
+    "biharmonic_enstrophy_damp",
+    "DefaultModeCavity",
+    "AdaptiveVernierPLL",
+    "promote_cycle_nucleus",
     "WaveBusStats",
     "HolographicWaveBus",
     "EventBoundaryStamp",

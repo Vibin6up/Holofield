@@ -905,6 +905,24 @@ class HomeostaticSleepController:
         )
         return self._record_receipt(rec)
 
+    def step_quiet_default_mode(
+        self,
+        cavity: object,
+        psi_ext: Tensor,
+        holon_chord: Tensor,
+        *,
+        phi_goal: float = 0.80,
+        tap_name: str = "default",
+    ) -> Dict[str, object]:
+        """Delegate quiet-room Default-Mode reflective cavity tick without altering astro bytes."""
+        return cavity.step_cavity(  # type: ignore[attr-defined]
+            psi_ext=psi_ext,
+            holon_chord=holon_chord,
+            phi_goal=phi_goal,
+            holon=self.holon,
+            tap_name=tap_name,
+        )
+
 
 __all__ = [
     "AstrocytePurinergicState",

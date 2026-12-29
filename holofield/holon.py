@@ -33,16 +33,58 @@ from __future__ import annotations
 import copy
 import math
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Dict, List, Literal, Tuple
 
 import torch
 import torch.nn as nn
 from torch import Tensor
 
-from holofield.spinor_math import mobius_retraction_sd
+from holofield.spinor_math import helmholtz_chord_partition, mobius_retraction_sd, quat_conj, quat_mul
 
-SourceTag = Literal["SELF_PERCEPT", "PARTNER_TESTIMONY", "HUMAN_TEACHER", "LLM_PROPOSAL", "DREAM_SYNTHETIC"]
+
+class SourceTag(str, Enum):
+    """Source-monitoring tag enum (inherits str for 100% backward string equality)."""
+
+    SELF_PERCEPT = "SELF_PERCEPT"
+    PARTNER_TESTIMONY = "PARTNER_TESTIMONY"
+    HUMAN_TEACHER = "HUMAN_TEACHER"
+    LLM_PROPOSAL = "LLM_PROPOSAL"
+    DREAM_SYNTHETIC = "DREAM_SYNTHETIC"
+    CERTIFIED_ANCHOR = "CERTIFIED_ANCHOR"
+    HYPOTHESIS = "HYPOTHESIS"
+    VERIFIED = "VERIFIED"
+
+
+QUARANTINED_SOURCE_TAGS = (
+    "PARTNER_TESTIMONY",
+    "LLM_PROPOSAL",
+    "DREAM_SYNTHETIC",
+    "HYPOTHESIS",
+)
 ChannelMaturity = Literal["IMMATURE_NURSERY", "MATURE_ANCHOR"]
+
+
+def compute_world_echo_gate(psi_pred: Tensor, psi_echo: Tensor) -> Dict[str, float]:
+    """Compute world-echo reality gate G_real = <Psi_pred, Psi_echo>^2 & 4D Helmholtz partition."""
+    pp = psi_pred.detach().to(dtype=torch.float64).reshape(-1)
+    pe = psi_echo.detach().to(dtype=torch.float64).reshape(-1)
+    n = min(pp.numel(), pe.numel())
+    if n == 0:
+        return {"g_real": 0.0, "e_consonance": 0.0, "e_dissonance": 0.0}
+    dot_val = float((pp[:n] * pe[:n]).sum().item())
+    g_real = dot_val * dot_val
+    p4 = torch.zeros((4,), dtype=torch.float64)
+    e4 = torch.zeros((4,), dtype=torch.float64)
+    m4 = min(4, n)
+    p4[:m4] = pp[:m4]
+    e4[:m4] = pe[:m4]
+    ec, ed = helmholtz_chord_partition(p4, e4)
+    return {
+        "g_real": g_real,
+        "e_consonance": float(ec.item()),
+        "e_dissonance": float(ed.item()),
+    }
 
 
 def fit_orthogonal_procrustes(src: Tensor, dst: Tensor) -> Tuple[Tensor, float]:
@@ -446,8 +488,8 @@ class Holon:
         if self.use_flint_context and tap_name in self.taps:
             self.taps[tap_name].context_spinor.update(k)
 
-        # Sperber epistemic vigilance quarantine: untrusted/synthetic tags never write MATURE_ANCHOR
-        if source_tag in ("PARTNER_TESTIMONY", "LLM_PROPOSAL", "DREAM_SYNTHETIC"):
+        # Sperber epistemic vigilance quarantine: untrusted/synthetic/hypothesis tags never write MATURE_ANCHOR
+        if source_tag in QUARANTINED_SOURCE_TAGS:
             pid = self._next_proposal_id
             self._next_proposal_id += 1
             rec = {
@@ -531,7 +573,7 @@ class Holon:
         drift on all untouched modalities and sibling anchors. Scans all channels
         when channel_id is None.
         """
-        if source_tag in ("PARTNER_TESTIMONY", "LLM_PROPOSAL"):
+        if source_tag in ("PARTNER_TESTIMONY", "LLM_PROPOSAL", "HYPOTHESIS"):
             q_res = self.write_episode(
                 tap_name=tap_name,
                 raw_key=raw_key,
@@ -978,6 +1020,51 @@ class Holon:
             return (best_text, best_cos, best_ch)
         return None
 
+    def verify_hypothesis_with_world_echo(
+        self,
+        proposal_id: int,
+        psi_pred: Tensor,
+        psi_echo: Tensor,
+        *,
+        theta_echo: float = 0.55,
+        prev_e_diss: float | None = None,
+        btsp_trace: object | None = None,
+    ) -> Dict[str, object]:
+        """Promote quarantined HYPOTHESIS -> VERIFIED strictly after consonant sensory echo."""
+        rec = None
+        for q_rec in self.quarantine_episodes:
+            if int(q_rec.get("proposal_id", -1)) == int(proposal_id):
+                rec = q_rec
+                break
+        gate = compute_world_echo_gate(psi_pred, psi_echo)
+        if rec is None:
+            return {"promoted": False, "reason": "PROPOSAL_NOT_FOUND", **gate}
+        diss_ok = (
+            gate["e_dissonance"] < float(prev_e_diss)
+            if prev_e_diss is not None
+            else (gate["e_dissonance"] <= gate["e_consonance"])
+        )
+        if not (gate["g_real"] > float(theta_echo) and diss_ok):
+            return {"promoted": False, "reason": "INSUFFICIENT_ECHO", **gate}
+
+        val = rec["value"].clone()  # type: ignore[union-attr]
+        if btsp_trace is not None and hasattr(btsp_trace, "step"):
+            btsp_trace.step(val[: min(val.numel(), getattr(btsp_trace, "n_pre", val.numel()))], delta_tau_cog=0.1)  # type: ignore[attr-defined]
+        w_res = self.write_episode(
+            tap_name=str(rec["tap"]),
+            raw_key=rec["key"].clone(),  # type: ignore[union-attr]
+            value=val,
+            source_tag=SourceTag.VERIFIED,
+            gloss=str(rec.get("gloss", "verified_hypothesis")),
+            protect_anchor=True,
+            key_is_projected=True,
+        )
+        if w_res["status"] == "WRITTEN":
+            rec["status"] = "VERIFIED"
+            rec["source_tag"] = SourceTag.VERIFIED
+            return {"promoted": True, "channel_id": int(w_res["channel_id"]), **gate}
+        return {"promoted": False, "reason": str(w_res["status"]), **gate}
+
     def snapshot(self) -> Dict[str, object]:
         return {
             "channels": copy.deepcopy(self.channels),
@@ -1004,10 +1091,100 @@ class Holon:
         self._invalidate_cache()
 
 
+class TelescopingNucleusMemory:
+    """Telescoping cycle-close SU(2)/GHRR nucleus promotion & reversible unbinding to Episode 0.
+
+    On cycle close t, binds N_t = C_t * N_{t-1} and writes conjugate key conj(C_t) into Holon
+    joint-nullspace memory under an orthogonal level key k_t. Unbinding reads conj(C_t) directly
+    from Holon weight matrices (zero cached value list!) and recovers N_0 identically.
+    """
+
+    def __init__(
+        self,
+        holon: Holon,
+        tap_name: str = "nucleus",
+        n0: Tensor | None = None,
+    ) -> None:
+        self.holon = holon
+        self.tap_name = tap_name
+        if tap_name not in self.holon.taps:
+            self.holon.attach_tap(tap_name, d_in=self.holon.d_k)
+        if n0 is None:
+            init = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float64)
+        else:
+            init = n0.detach().to(dtype=torch.float64).clone()
+            init = init / init.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        self.nucleus_c0: Tensor = init.clone()
+        self.level_records: List[Tuple[Tensor, int]] = []  # (key k_t, channel_id) — ZERO cached C_t!
+        # Deterministic orthogonal basis pool for lossless Holon retrieval across levels
+        gen = torch.Generator(device="cpu").manual_seed(20270807)
+        q_basis, _ = torch.linalg.qr(torch.randn((self.holon.d_k, self.holon.d_k), generator=gen, dtype=torch.float64))
+        self._basis: Tensor = q_basis
+
+    def promote_cycle(self, cycle_rotor: Tensor) -> Tensor:
+        """Bind cycle rotor onto current nucleus N_t = C_t * N_{t-1} and store conj(C_t) in Holon."""
+        c = cycle_rotor.detach().to(dtype=torch.float64)
+        c_u = c / c.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        self.nucleus_c0 = quat_mul(c_u, self.nucleus_c0)
+        c_conj = quat_conj(c_u).reshape(-1)
+        val = torch.zeros((self.holon.d_out,), dtype=torch.float64)
+        n_v = min(self.holon.d_out, c_conj.numel())
+        val[:n_v] = c_conj[:n_v]
+
+        lvl = len(self.level_records)
+        col_idx = lvl % self.holon.d_k
+        k_t = self._basis[:, col_idx].clone()
+        # Spawn a fresh channel cleanly if current channel hits orthogonal slot capacity
+        ch_id = self.holon.channels[-1].channel_id
+        if self.holon.protected_rank(ch_id) >= max(1, self.holon.d_k - 1):
+            ch_id = self.holon.auto_mitosis(gloss=f"nucleus_lvl_{lvl}", source_tag=SourceTag.VERIFIED)
+        res = self.holon.write_episode(
+            tap_name=self.tap_name,
+            raw_key=k_t,
+            value=val,
+            source_tag=SourceTag.VERIFIED,
+            gloss=f"nucleus_conj_{lvl}",
+            protect_anchor=True,
+            channel_id=ch_id,
+            allow_mitosis=False,
+            key_is_projected=True,
+        )
+        if res["status"] != "WRITTEN":
+            ch_id = self.holon.auto_mitosis(gloss=f"nucleus_ovf_{lvl}", source_tag=SourceTag.VERIFIED)
+            res = self.holon.write_episode(
+                tap_name=self.tap_name,
+                raw_key=k_t,
+                value=val,
+                source_tag=SourceTag.VERIFIED,
+                gloss=f"nucleus_conj_{lvl}",
+                protect_anchor=True,
+                channel_id=ch_id,
+                allow_mitosis=False,
+                key_is_projected=True,
+            )
+        self.level_records.append((k_t, int(res["channel_id"])))
+        return self.nucleus_c0.clone()
+
+    def unbind_to_origin(self) -> Tensor:
+        """Read conj(C_t) strictly from Holon weights and unbind back to Episode 0."""
+        cur = self.nucleus_c0.clone()
+        shape_q = cur.shape
+        n_flat = cur.numel()
+        for k_t, ch_id in reversed(self.level_records):
+            v_rec = self.holon.read(self.tap_name, k_t, channel_id=ch_id).reshape(-1)
+            c_conj_hat = v_rec[:n_flat].view(shape_q)
+            c_conj_hat = c_conj_hat / c_conj_hat.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+            cur = quat_mul(c_conj_hat, cur)
+        return cur
+
+
 __all__ = [
     "SourceTag",
+    "QUARANTINED_SOURCE_TAGS",
     "ChannelMaturity",
+    "compute_world_echo_gate",
     "fit_orthogonal_procrustes",
+    "flint_householder_reflect",
     "Rank2CayleyContextSpinor",
     "HolonTap",
     "HolonChannel",
@@ -1015,4 +1192,5 @@ __all__ = [
     "nullspace_projector",
     "shy_compact_episodes",
     "Holon",
+    "TelescopingNucleusMemory",
 ]

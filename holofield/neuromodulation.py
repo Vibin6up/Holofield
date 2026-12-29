@@ -410,6 +410,7 @@ def closed_form_efe(
     action_cost: float = 0.0,
     risk_sensitive_quartic: bool = False,
     born_value_bonus: float = 0.0,
+    dissonance_drive: float = 0.0,
 ) -> float:
     """Zero-Monte-Carlo continuous Expected Free Energy (Friston / Parr et al. 2022).
 
@@ -446,7 +447,8 @@ def closed_form_efe(
         mat = eye + ss64 @ io64
         _, logdet = torch.linalg.slogdet(mat)
         epistemic_gain = 0.5 * float(logdet.item())
-    return pragmatic - epistemic_gain + action_cost - float(born_value_bonus)
+    epistemic_eff = epistemic_gain * (1.0 + max(0.0, float(dissonance_drive)))
+    return pragmatic - epistemic_eff + action_cost - float(born_value_bonus)
 
 
 def cerebello_striatal_precision(beta_0: float, cerebellar_err_norm: float) -> float:
