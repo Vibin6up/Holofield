@@ -171,17 +171,15 @@ class RNSPhaseClock:
         raise ValueError("Uncorrectable RRNS syndrome (>1 corrupted channel)")
 
     def tick(self, load_stretch: float = 1.0) -> Tuple[Tensor, Tensor]:
-        """Advance one step with zero-drift rotation + periodic exact renormalization."""
+        """Advance one step with zero-drift rotation + zero-SFU FMA unit-circle polisher."""
         self.step_count += 1
         new_re = self.re * self._cos_step - self.im * self._sin_step
         new_im = self.re * self._sin_step + self.im * self._cos_step
-        # Exact unit-circle anchor every 256 steps eliminates float rounding accumulation
-        if self.step_count % 256 == 0:
-            inv_r = 1.0 / torch.sqrt(new_re * new_re + new_im * new_im)
-            new_re = new_re * inv_r
-            new_im = new_im * inv_r
-        self.re = new_re
-        self.im = new_im
+        # Zero-SFU, zero-division Newton unit-circle polisher (eliminates float drift quadratically)
+        r2 = new_re * new_re + new_im * new_im
+        s = 1.5 - 0.5 * r2
+        self.re = new_re * s
+        self.im = new_im * s
         eff_period = max(2.0, self.slow_period_steps * max(1.0, load_stretch))
         self.slow_phase = (self.slow_phase + (2.0 * math.pi / eff_period)) % (2.0 * math.pi)
         return self.re, self.im
@@ -1124,6 +1122,34 @@ def promote_cycle_nucleus(prev_nucleus: Tensor, cycle_rotor: Tensor) -> Tuple[Te
     return n_t, quat_conj(c_u)
 
 
+def hpp_tlm_90deg_step(field_4hw: Tensor, wall_mask: Tensor | None = None) -> Tensor:
+    """Zero-trig, zero-sqrt HPP/TLM 90-degree head-on cardinal unitary scattering sheet.
+
+    field_4hw channels: 0=E, 1=N, 2=W, 3=S. Strictly energy-conserving and involutive (U^2 = I).
+    """
+    d_e, d_n, d_w, d_s = field_4hw[0], field_4hw[1], field_4hw[2], field_4hw[3]
+    q_sc = 0.5 * ((d_e + d_w) - (d_n + d_s))
+    s_e = d_e - q_sc
+    s_n = d_n + q_sc
+    s_w = d_w - q_sc
+    s_s = d_s + q_sc
+    if wall_mask is not None:
+        o_e = torch.where(wall_mask, d_w, s_e)
+        o_n = torch.where(wall_mask, d_s, s_n)
+        o_w = torch.where(wall_mask, d_e, s_w)
+        o_s = torch.where(wall_mask, d_n, s_s)
+        s_e, s_n, s_w, s_s = o_e, o_n, o_w, o_s
+    return torch.stack(
+        [
+            torch.roll(s_e, shifts=1, dims=1),
+            torch.roll(s_n, shifts=-1, dims=0),
+            torch.roll(s_w, shifts=-1, dims=1),
+            torch.roll(s_s, shifts=1, dims=0),
+        ],
+        dim=0,
+    )
+
+
 def su2_orthant_codes(q: Tensor) -> Tensor:
     """Map (..., 4) SU(2) spinors onto {+1, -1}^4 tesseract orthant indices 0..15."""
     b0 = (q[..., 0] >= 0.0).to(dtype=torch.int64)
@@ -1294,6 +1320,7 @@ __all__ = [
     "DefaultModeCavity",
     "AdaptiveVernierPLL",
     "promote_cycle_nucleus",
+    "hpp_tlm_90deg_step",
     "su2_orthant_codes",
     "su2_orthant_bitmask",
     "CliffordTorusOrthantTracker",

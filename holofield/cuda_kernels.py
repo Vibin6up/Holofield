@@ -82,7 +82,7 @@ def _load_cuda_ext(device: torch.device | str | int | None = None):
     try:
         build_dir = REPO_ROOT / ".holofield_state" / "cuda_build"
         build_dir.mkdir(parents=True, exist_ok=True)
-        so_path = build_dir / f"libholofield_v41_q8_{arch}.so"
+        so_path = build_dir / f"libholofield_v42_q96_{arch}.so"
         src_mtime = CUDA_SRC.stat().st_mtime
         if not so_path.exists() or so_path.stat().st_mtime < src_mtime:
             cmd = [
@@ -379,6 +379,9 @@ def _su2_cayley_fused_ref(
         q = quat_mul(cayley_su2(w), q)
         if fib_r is not None:
             q = quat_mul(q, fib_r.unsqueeze(0))
+    # Zero-SFU, zero-division FMA unit-sphere Newton polisher (unit carriers only)
+    q2 = (q * q).sum(dim=-1, keepdim=True)
+    q = q * torch.add(1.5, q2, alpha=-0.5)
     return q
 
 

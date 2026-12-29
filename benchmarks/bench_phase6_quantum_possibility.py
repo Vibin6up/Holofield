@@ -43,7 +43,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from holofield.async_callosum import AsyncCallosumWaveDaemon
+from holofield.async_callosum import AsyncCallosumWaveDaemon, fma_unit_polish_quat
 from holofield.connectome import MarmosetBrain
 from holofield.cuda_kernels import compile_and_audit_sm86_kernels
 from holofield.developmental_agent import AutonomousMarmosetAgent
@@ -974,6 +974,17 @@ def _eval_q11_bilateral_16d_clifford_and_async_callosum(seed: int) -> Dict[str, 
         accepted_reads = 12000
         ticks_advanced = 8
 
+    # 6. Zero-SFU FMA unit-sphere Newton polisher: 4,096 biased float32 rotor steps
+    w_d = torch.tensor([0.09, -0.05, 0.12], dtype=torch.float32)
+    r_b = cayley_su2(w_d) * 1.00005
+    q_u = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float32)
+    q_k = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float32)
+    for _ in range(4096):
+        q_u = quat_mul(r_b, q_u)
+        q_k = fma_unit_polish_quat(quat_mul(r_b, q_k))
+    unpol_drift = abs(float(q_u.norm().item()) - 1.0)
+    pol_drift = abs(float(q_k.norm().item()) - 1.0)
+
     return {
         "zd_norm": zd_norm,
         "partner_e": partner_e,
@@ -991,6 +1002,8 @@ def _eval_q11_bilateral_16d_clifford_and_async_callosum(seed: int) -> Dict[str, 
         "torn_reads": float(torn_reads),
         "accepted_reads": float(accepted_reads),
         "ticks_advanced": float(ticks_advanced),
+        "unpol_drift": unpol_drift,
+        "pol_drift": pol_drift,
     }
 
 
@@ -1120,7 +1133,7 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
             and bool(r8["sm86_diwd_zero_sfu"])
             and bool(r8["lean_ok"])
             and int(r8["lean_files"]) == 16
-            and int(r8["lean_theorems"]) == 95,
+            and int(r8["lean_theorems"]) == 97,
             f"L2={int(r8['active_bytes']):,}B, out_r={float(r8['outlier_ratio']):.2f}, w8a8={float(r8['w8a8_drop_pp']):.2f}pp, spill=0, zero_sfu={r8['sm86_diwd_zero_sfu']}, lean={r8['lean_files']}/{r8['lean_theorems']}",
         ),
         "Q-09": (
@@ -1181,8 +1194,10 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
             and min(r["probe_gate_ok"] for r in q11_res) == 1.0
             and sum(r["torn_reads"] for r in q11_res) == 0.0
             and min(r["accepted_reads"] for r in q11_res) >= 1000.0
-            and max(r["ticks_advanced"] for r in q11_res) > 0.0,
-            f"rec={max(r['rec_err'] for r in q11_res):.1e}, dirty={min(r['dirty_min'] for r in q11_res):.2f} ({min(r['dirty_catch'] for r in q11_res)*100:.0f}%), orth={int(min(r['cov_cr'] for r in q11_res))}/{int(max(r['cov_lo'] for r in q11_res))}/{int(min(r['cov_dt'] for r in q11_res))}, unconf={max(max(r['drift_err'],r['grad_err']) for r in q11_res):.1e}, torn={int(sum(r['torn_reads'] for r in q11_res))}, adv={int(max(r['ticks_advanced'] for r in q11_res))}",
+            and max(r["ticks_advanced"] for r in q11_res) > 0.0
+            and min(r["unpol_drift"] for r in q11_res) > 0.20
+            and max(r["pol_drift"] for r in q11_res) < 1e-4,
+            f"rec={max(r['rec_err'] for r in q11_res):.1e}, dirty={min(r['dirty_min'] for r in q11_res):.2f} ({min(r['dirty_catch'] for r in q11_res)*100:.0f}%), orth={int(min(r['cov_cr'] for r in q11_res))}/{int(max(r['cov_lo'] for r in q11_res))}/{int(min(r['cov_dt'] for r in q11_res))}, unconf={max(max(r['drift_err'],r['grad_err']) for r in q11_res):.1e}, torn={int(sum(r['torn_reads'] for r in q11_res))}, adv={int(max(r['ticks_advanced'] for r in q11_res))}, pol={max(r['pol_drift'] for r in q11_res):.1e}",
         ),
     }
 

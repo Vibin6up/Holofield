@@ -18,7 +18,7 @@ limitations under the License.
 
 **Author:** Michael Rainwater  
 **Target Repository:** `Vibin6up/Holofield` (`~/Holofield`)  
-**Baseline / Current Version:** `Holofield v4.2` (`Sprints Q0–Q9`, `Gates Q-01..Q-11` — `16` Lean `v4.14.0` modules / `95` theorems locked in [`SPEC_LOCK.json`](lean/HolofieldInvariants/SPEC_LOCK.json))  
+**Baseline / Current Version:** `Holofield v4.2` (`Sprints Q0–Q9`, `Task Q9.6`, `Gates Q-01..Q-11` — `16` Lean `v4.14.0` modules / `97` theorems locked in [`SPEC_LOCK.json`](lean/HolofieldInvariants/SPEC_LOCK.json))  
 **Mathematical Companion Paper:** [`docs/QUANTUM_CLASSICAL_POSSIBILITY_FIELD_PAPER.md`](docs/QUANTUM_CLASSICAL_POSSIBILITY_FIELD_PAPER.md) (Standalone Repository: [`Vibin6up/QCPF`](https://github.com/Vibin6up/QCPF))  
 **Date:** December 29, 2026  
 **Hardware Envelope:** RTX 3090 (`SM_86`, `24 GiB`, `6 MiB` shared L2 cache; `CUDA_HOME=/usr/local/cuda`, `nvcc V13.5.79`, PyTorch `cuda:0` active — ignore any `nvidia-smi` NVML CLI library-mismatch warning) · Replication Target: `6–8 GiB` consumer GPUs & CPUs · **Strict L2 Budget:** `<= 4.25 MiB` active working set · **Zero `LayerNorm` / `BatchNorm` / `GroupNorm` / buried MLPs**  
@@ -301,11 +301,12 @@ Every claim in `Holofield v4.0` is strictly **BLOCKED** unless its matched-byte,
 Synced 1:1 from companion repo `Vibin6up/QCPF` (`Apache-2.0`, zero code copied from `CC-BY-NC-SA-4.0`, `LicenseRef-MITNC-1.0`, or patent-pending sources):
 - **`Sprint Q7` (`Gate Q-09`, Module 13 `ChiralDMAndVariationalPhi4.lean`, `7` thms):** Conservative chiral DM exchange, zero-SFU rational `-grad Phi_4^log` anti-overshoot, coupled block-triangular `ExactXAXB` warm-start pool `(2, 2)`, group-32 `NF4 -> L2-hot FP16` packer + `prng_replacement_audit()`, and orthogonal dual uniform + centered-Born value readout (`< 256 B`).
 - **`Sprint Q8` (`Gate Q-10`, Modules 14–15 `HarmonicChordAndNestedCavity.lean` + `VernierPLLAndTelescopingNucleus.lean`, `14` thms):** `1:2:3:4` quaternion Chebyshev harmonic chord bank & Helmholtz partition, concentric nested-shell Cayley Rabi coupling & 4-bucket energy ledger, quiet-room `DefaultModeCavity` (`V1 == 0.0`) + world-echo verification gate (`HYPOTHESIS -> VERIFIED` via `L5 BTSP`), symmetric `[0.04, 0.96]` open toroidal throat + post-burst `AHP` recirculation, adaptive Vernier `PLL` & Debye–Waller jitter honesty, and 16-level telescoping `SU(2)` nucleus provenance anchors.
-- **`Sprint Q9` (`Gate Q-11`, Module 16 `BilateralZeroDivisorAndCliffordErgodicity.lean`, `7` thms — `16` modules / `95` theorems total):**
+- **`Sprint Q9` (`Gate Q-11`, Module 16 `BilateralZeroDivisorAndCliffordErgodicity.lean`, `9` thms — `16` modules / `97` theorems total):**
   1. `16D` bilateral complementary `(a_L, +a_R) / (a_L, -a_R)` fold-back, ground-truth-free syndrome `Sigma_bilat = ||X_hat_L - X_hat_R||_2`, and first-class `EpistemicQuestion(why_syndrome, what_anchor, where_slot)` abstention in `EvidenceLedger` (`holofield/hemispheres.py`, `holofield/evidence_ledger.py`).
   2. Live `{+1, -1}^4` (`16`-orthant) `SU(2)` Clifford-torus occupancy tracker (`CREATIVE >= 14/16`, `LOGIC <= 6/16`, post-burst `AHP` detuning back to `>= 14/16` within `64` ticks) (`holofield/wave_bus.py`, `holofield/holosphere.py`).
   3. Active motor heading-reversal (`+v / -v`) unconfounding micro-probe separating `d_t c = (d_+ + d_-)/2` from `v * grad c = (d_+ - d_-)/2` before promoting memories to `VERIFIED` (`holofield/locomotion3d.py`, `holofield/developmental_agent.py`).
   4. Persistent non-blocking GPU wave daemon (`AsyncCallosumWaveDaemon`) on a dedicated `torch.cuda.Stream` publishing `48 B` pinned host snapshots via canonical odd/even `CallosumSeqLock` (`read_watch()`, `0` torn reads across `>= 10,000` polls, `0` host `cuda.synchronize()` stalls), integrated into `ShmRingTransport` and `observatory.py` (`--async-callosum`).
+  5. **`Task Q9.6`:** Zero-SFU, zero-division FMA unit-sphere Newton polisher (`q *= fmaf(-0.5f, dot4(q, q), 1.5f)`) applied strictly to unit-norm carriers (`su2_cayley_holosphere_fused_kernel` exit, `async_callosum.py`, and `RNSPhaseClock.tick()` — never on Stage-II sub-unit `QCPF` envelopes), plus optional `hpp_tlm_90deg_step()` unitary `90°` cardinal wave scattering sheet (`holofield/wave_bus.py`).
 
 ---
 

@@ -144,6 +144,9 @@ void su2_cayley_holosphere_fused_kernel(
     }
 
     if (valid_lane) {
+        const float q2 = fmaf(q.x, q.x, fmaf(q.y, q.y, fmaf(q.z, q.z, q.w * q.w)));
+        const float s = fmaf(-0.5f, q2, 1.5f);
+        q = make_float4(q.x * s, q.y * s, q.z * s, q.w * s);
         state_out[offset] = q;
     }
 }

@@ -549,6 +549,36 @@ class TestHolofieldPhase6Possibility(unittest.TestCase):
                     assert got is not None
                     self.assertIn("orthant_coverage", got.callosum_watch)
 
+        # 5. Zero-SFU FMA unit polisher drift check (unit carriers only; never sub-unit DIWD!)
+        from holofield.async_callosum import fma_unit_polish_quat
+        from holofield.spinor_math import cayley_su2
+
+        w_d = torch.tensor([0.09, -0.05, 0.12], dtype=torch.float32)
+        r_b = cayley_su2(w_d) * 1.00005
+        q_u = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float32)
+        q_k = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float32)
+        for _ in range(4096):
+            q_u = quat_mul(r_b, q_u)
+            q_k = fma_unit_polish_quat(quat_mul(r_b, q_k))
+        self.assertGreater(abs(float(q_u.norm().item()) - 1.0), 0.20)
+        self.assertLess(abs(float(q_k.norm().item()) - 1.0), 1e-4)
+
+        clk_p = RNSPhaseClock()
+        for _ in range(10000):
+            clk_p.tick()
+        self.assertLess(clk_p.max_norm_err, 1e-12)
+
+        # Sub-unit DIWD envelope stays strictly sub-unit (Phi = 0.25, NOT unit-polished)
+        psi_sub = torch.zeros((1, 8, 4), dtype=torch.float32)
+        psi_sub[..., 0] = 0.5  # Phi = 0.25
+        anc_sub = psi_sub * 2.0
+        src_s = torch.stack([(torch.arange(8) + k) % 8 for k in range(1, 5)], dim=-1).long()
+        out_sub = su2_diwd_quadrature_loops(
+            psi_sub, anc_sub, src_s, torch.zeros((8, 4)), torch.ones((8,)), torch.zeros((8,)),
+            steps=4, dt=0.05, gamma=0.0, lambda_anc=0.0, d_base=0.0, include_fiber=False, force_ref=True,
+        )
+        self.assertLess(float((out_sub * out_sub).sum(dim=-1).max().item()), 0.50)
+
     def test_q6_all_8_falsification_gates_pass(self) -> None:
         res = run_benchmark(n_seeds=10, dequant_audit=True)
         self.assertEqual(len(res["gates"]), 11)

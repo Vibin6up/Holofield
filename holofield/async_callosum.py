@@ -49,6 +49,15 @@ def seq_lock_accept(seq_begin: int, seq_end: int) -> bool:
     return (int(seq_begin) % 2 == 0) and (int(seq_begin) == int(seq_end))
 
 
+def fma_unit_polish_quat(q: Tensor) -> Tensor:
+    """Single-pass zero-SFU, zero-division FMA unit-sphere Newton polisher (unit carriers only).
+
+    Computes q * (1.5 - 0.5 * ||q||^2). Never apply to sub-unit QCPF envelopes Psi_i.
+    """
+    q2 = (q * q).sum(dim=-1, keepdim=True)
+    return q * torch.add(torch.full_like(q2, 1.5), q2, alpha=-0.5)
+
+
 @dataclass(frozen=True)
 class CallosumWaveSnapshot:
     """Immutable atomic snapshot published by AsyncCallosumWaveDaemon."""
@@ -284,19 +293,17 @@ class AsyncCallosumWaveDaemon:
                 if len(self._mask_history) > self._window_len:
                     self._mask_history = self._mask_history[-self._window_len :]
                 self._gpu_q = quat_mul(self._step_q_rotor, self._gpu_q)
-                # Zero-SFU Newton-Raphson unit-sphere anchor
-                q2 = (self._gpu_q * self._gpu_q).sum()
-                self._gpu_q = self._gpu_q * (1.5 - 0.5 * q2)
+                # Zero-SFU, zero-division FMA Newton unit-sphere polisher
+                self._gpu_q = fma_unit_polish_quat(self._gpu_q)
                 self._wave_ticks += 1
 
-            # Normalize torus radius to 1/sqrt(2) to curb long-run FP32 drift
-            inv_s2 = 1.0 / math.sqrt(2.0)
-            n1 = math.sqrt(max(1e-12, z1x * z1x + z1y * z1y))
-            n2 = math.sqrt(max(1e-12, z2x * z2x + z2y * z2y))
-            self._z1[0] = (z1x / n1) * inv_s2
-            self._z1[1] = (z1y / n1) * inv_s2
-            self._z2[0] = (z2x / n2) * inv_s2
-            self._z2[1] = (z2y / n2) * inv_s2
+            # Zero-SFU, zero-division Newton polisher on |z_k| = 1/sqrt(2) Clifford-torus phasors
+            s1 = 1.5 - (z1x * z1x + z1y * z1y)
+            s2 = 1.5 - (z2x * z2x + z2y * z2y)
+            self._z1[0] = z1x * s1
+            self._z1[1] = z1y * s1
+            self._z2[0] = z2x * s2
+            self._z2[1] = z2y * s2
 
             union_mask = mask_acc
             for m in self._mask_history:
@@ -305,8 +312,8 @@ class AsyncCallosumWaveDaemon:
             orthant_cov = union_mask.bit_count()
 
             # Evolve bilateral SU(2) pair & evaluate 1:2:3:4 harmonic chord + 16D syndrome
-            self._psi_l = quat_mul(self._step_q_rotor.unsqueeze(0), self._psi_l)
-            self._psi_r = quat_mul(self._gpu_q.unsqueeze(0), self._psi_r)
+            self._psi_l = fma_unit_polish_quat(quat_mul(self._step_q_rotor.unsqueeze(0), self._psi_l))
+            self._psi_r = fma_unit_polish_quat(quat_mul(self._gpu_q.unsqueeze(0), self._psi_r))
             ch = polyphonic_chord_lock(self._psi_l, self._psi_r)
             e_cons = ch["e_consonance"].mean()
             e_diss = ch["e_dissonance"].mean()
@@ -330,8 +337,8 @@ class AsyncCallosumWaveDaemon:
             self._dmn_field = d_next
             glial_t = d_next.abs().mean()
 
-            # Normalize outgoing chord summary strictly on device
-            q_out = self._gpu_q / self._gpu_q.norm().clamp_min(1e-12)
+            # Polish outgoing unit chord summary strictly on device (zero SFU, zero divide)
+            q_out = fma_unit_polish_quat(self._gpu_q)
             self._gpu_pkt[:4].copy_(q_out)
             self._gpu_pkt[4] = sigma_bilat
             self._gpu_pkt[5] = float(orthant_cov)
@@ -397,6 +404,7 @@ class AsyncCallosumWaveDaemon:
 
 __all__ = [
     "seq_lock_accept",
+    "fma_unit_polish_quat",
     "CallosumWaveSnapshot",
     "CallosumSeqLock",
     "AsyncCallosumWaveDaemon",
