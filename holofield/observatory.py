@@ -1075,7 +1075,7 @@ def create_web_server(
     layout: str | None = None,
     llm_config: object | None = None,
     pixel_only: bool = False,
-    async_callosum: bool = False,
+    async_callosum: bool = True,
 ):
     """Create a zero-dependency web Observatory HTTP server with private-LAN guard."""
     world = DualMarmosetWorld(
@@ -1309,6 +1309,12 @@ def create_web_server(
     class ReusableThreadingHTTPServer(ThreadingHTTPServer):
         allow_reuse_address = True
 
+        def server_close(self) -> None:
+            stop_event.set()
+            if callosum_daemon is not None:
+                callosum_daemon.stop()
+            super().server_close()
+
     server = ReusableThreadingHTTPServer((host, port), Handler)
     server.stop_event = stop_event  # type: ignore[attr-defined]
     server.world = world  # type: ignore[attr-defined]
@@ -1500,7 +1506,8 @@ def main(argv: List[str] | None = None) -> None:
     parser.add_argument("--rule-flips", action="store_true", help="Enable periodic MATCH_COLOR <-> INVERT_COLOR rule reversals")
     parser.add_argument("--pragmatic-only", action="store_true", help="Pure pragmatic language rewards (zero perceptual-target grading)")
     parser.add_argument("--pixel-only", action="store_true", help="Drive perception strictly from binocular 24x24 RGB eyes (zero symbolic coordinates)")
-    parser.add_argument("--async-callosum", action="store_true", help="Enable non-blocking async GPU Callosum Wave Daemon + SeqLock telemetry")
+    parser.add_argument("--async-callosum", action="store_true", default=True, help="Enable non-blocking async GPU Callosum Wave Daemon + SeqLock telemetry (default: on)")
+    parser.add_argument("--no-async-callosum", dest="async_callosum", action="store_false", help="Disable async GPU Callosum Wave Daemon")
     parser.add_argument("--world", type=str, choices=("2room", "4room", "3d"), default="", help="Optional room layout override (2room, 4room, or 3d portal)")
     parser.add_argument("--troop", type=int, default=4, help="Number of marmosets in --world 3d (2..6, default 4: Momo, Pip, Kiki, Luna)")
     parser.add_argument("--eye-size", type=int, default=64, help="Stereo eye resolution in --world 3d (32 or 64)")

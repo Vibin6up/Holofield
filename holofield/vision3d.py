@@ -249,9 +249,9 @@ class BinocularS2VisualCortex3D(nn.Module):
         use_mono_kernel: bool = True,
         use_retina: bool = True,
         bilateral_v4: bool = False,
-        use_chiral_dm: bool = False,
+        use_chiral_dm: Optional[bool] = None,
         dm_gain: float = 0.08,
-        use_centered_born: bool = False,
+        use_centered_born: Optional[bool] = None,
         seed: int = 101,
     ) -> None:
         super().__init__()
@@ -259,9 +259,9 @@ class BinocularS2VisualCortex3D(nn.Module):
         self.c1 = int(c1)
         self.img_size = int(img_size)
         self.bilateral_v4 = bool(bilateral_v4)
-        self.use_chiral_dm = bool(use_chiral_dm)
+        self.use_chiral_dm = self.bilateral_v4 if use_chiral_dm is None else bool(use_chiral_dm)
         self.dm_gain = float(dm_gain) if self.use_chiral_dm else 0.0
-        self.use_centered_born = bool(use_centered_born)
+        self.use_centered_born = self.bilateral_v4 if use_centered_born is None else bool(use_centered_born)
         self.k_ticks = max(2, int(k_ticks)) if self.bilateral_v4 else int(k_ticks)
         self.multi_peak_collapse = self.bilateral_v4
         self.dt = float(dt)

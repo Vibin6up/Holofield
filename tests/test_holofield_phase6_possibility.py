@@ -597,6 +597,23 @@ class TestHolofieldPhase6Possibility(unittest.TestCase):
         self.assertEqual(r12["biased_alert"], 1.0)
         self.assertEqual(r12["block_ok"], 1.0)
 
+        # Default v4.3 brains & 3D retina enable Q7-Q10 automatically within 4.25 MiB L2 ceiling
+        b_def = MarmosetBrain(name="Q10-Def", layer=3, seed=7)
+        self.assertTrue(b_def.bilateral_v4)
+        self.assertTrue(b_def.use_exact_xaxb_warmstart)
+        self.assertTrue(b_def.harmonic_cognition_v41)
+        self.assertTrue(b_def.v42_callosum_syndrome)
+        self.assertIsNotNone(b_def.dmn_cavity)
+        self.assertIsNotNone(b_def.wave_bus.clock.vernier_pll)
+        self.assertLessEqual(b_def.active_core_bytes, 4_456_448)
+        em_def = EmbodiedMarmoset3D("MomoDef", device="cpu")
+        self.assertTrue(em_def.vision3d.use_chiral_dm)
+        self.assertTrue(em_def.vision3d.use_centered_born)
+        self.assertIsNotNone(em_def.vision3d.born_value_head)
+        self.assertTrue(em_def.brain.use_exact_xaxb_warmstart)
+        self.assertTrue(em_def.brain.harmonic_cognition_v41)
+        self.assertTrue(em_def.brain.v42_callosum_syndrome)
+
         # Agent verify_world_echo blocks VERIFIED promotion on PRIME_SCALE_BIAS
         brain_p = MarmosetBrain(name="Q12-Agent", layer=2, seed=42, bilateral_v4=True)
         ag_p = AutonomousMarmosetAgent(brain_p, GroundedGHRRCodec(seed=42), LexicalAnchorMemory(), seed=42)

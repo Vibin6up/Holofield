@@ -57,7 +57,9 @@ from holofield.spinor_math import (
 )
 from holofield.vision import VISION_CLASSES, BinocularS2VisualCortex, encode_rgb_b64
 from holofield.wave_bus import (
+    AdaptiveVernierPLL,
     CavityEnergyLedger,
+    DefaultModeCavity,
     EventBoundaryStamp,
     ExecutiveEventBoundaryDetector,
     HolographicWaveBus,
@@ -209,9 +211,9 @@ class MarmosetBrain:
         use_glial: bool = True,
         wk_kappa: float = 0.12,
         bilateral_v4: bool = True,
-        use_exact_xaxb_warmstart: bool = False,
-        harmonic_cognition_v41: bool = False,
-        v42_callosum_syndrome: bool = False,
+        use_exact_xaxb_warmstart: bool = True,
+        harmonic_cognition_v41: bool = True,
+        v42_callosum_syndrome: bool = True,
         dtype: torch.dtype = torch.float32,
     ) -> None:
         self.name = name
@@ -222,9 +224,9 @@ class MarmosetBrain:
         self.use_glial = use_glial
         self.wk_kappa = float(wk_kappa)
         self.bilateral_v4 = bool(bilateral_v4)
-        self.use_exact_xaxb_warmstart = bool(use_exact_xaxb_warmstart)
-        self.harmonic_cognition_v41 = bool(harmonic_cognition_v41)
-        self.v42_callosum_syndrome = bool(v42_callosum_syndrome)
+        self.use_exact_xaxb_warmstart = bool(use_exact_xaxb_warmstart) and self.bilateral_v4
+        self.harmonic_cognition_v41 = bool(harmonic_cognition_v41) and self.bilateral_v4
+        self.v42_callosum_syndrome = bool(v42_callosum_syndrome) and self.bilateral_v4
         self.dtype = dtype
 
         self.specs: List[GanglionSpec] = [g for g in MARMOSET_GANGLIA if g.layer <= layer]
@@ -264,7 +266,10 @@ class MarmosetBrain:
                 prime_arch_gain=0.06 if (is_bilat and spec.manifold == "su2") else 0.0,
                 g_winfree=0.04 if (is_bilat and spec.manifold == "su2") else 0.0,
                 g_bac=0.18 if (is_bilat and spec.manifold == "su2") else 0.0,
+                dm_gain=0.04 if is_v4_su2 else 0.0,
+                phi4_kappa=0.15 if is_v4_su2 else 0.0,
                 open_throat_v41=(self.harmonic_cognition_v41 and is_v4_su2),
+                track_clifford_orthants=(self.v42_callosum_syndrome and is_v4_su2),
                 dtype=dtype,
             )
             g_main = Holosphere(config=cfg, seed=seed * 31 + idx)
@@ -299,7 +304,10 @@ class MarmosetBrain:
                     prime_arch_gain=0.06 if spec.manifold == "su2" else 0.0,
                     g_winfree=0.04 if spec.manifold == "su2" else 0.0,
                     g_bac=0.22 if spec.manifold == "su2" else 0.0,
+                    dm_gain=0.04 if is_v4_su2 else 0.0,
+                    phi4_kappa=0.15 if is_v4_su2 else 0.0,
                     open_throat_v41=(self.harmonic_cognition_v41 and is_v4_su2),
+                    track_clifford_orthants=(self.v42_callosum_syndrome and is_v4_su2),
                     dtype=dtype,
                 )
                 self.ganglia_r[spec.name] = Holosphere(config=cfg_r, seed=seed * 97 + idx + 19)
@@ -399,6 +407,11 @@ class MarmosetBrain:
         self.cavity_ledger: CavityEnergyLedger | None = (
             CavityEnergyLedger(e_active=1.0) if self.harmonic_cognition_v41 else None
         )
+        self.dmn_cavity: DefaultModeCavity | None = (
+            DefaultModeCavity(n_sites=16, dtype=torch.float64) if self.harmonic_cognition_v41 else None
+        )
+        if self.harmonic_cognition_v41:
+            self.wave_bus.clock.vernier_pll = AdaptiveVernierPLL()
         self.callosal_bridge: BilateralCallosalBridge | None = (
             self.hemispheres if isinstance(self.hemispheres, BilateralCallosalBridge) else None
         )
@@ -734,6 +747,18 @@ class MarmosetBrain:
                 for g_ahp in self.ganglia.values():
                     if g_ahp.cfg.open_throat_v41 and g_ahp.cfg.manifold == "su2":
                         g_ahp.trigger_ahp_recirculation(bool(g_ahp.last_collapse.get("q_acc", 0.0) > 0.75))
+                if self.dmn_cavity is not None and max(sal.values(), default=0.0) <= 0.05:
+                    self.dmn_cavity.step_cavity(
+                        torch.zeros(16, dtype=torch.float64),
+                        torch.full((16,), 0.25, dtype=torch.float64),
+                        holon=self.holons.get("HippocampalHolon"),
+                        tap_name="dorsal_where",
+                    )
+
+            # Sprint Q9: live {+1,-1}^4 Clifford-torus occupancy tracking
+            if self.v42_callosum_syndrome:
+                dom_mode = "LOGIC" if getattr(self.hemispheres, "dominant", "BALANCED") == "LOGIC" else "CREATIVE"
+                self.wave_bus.clifford_tracker.step_torus(steps=1, mode=dom_mode)
 
             # Baldassano (2017) executive event-boundary monitoring stamped with RNS wave phase
             exec_name = "granular_pfc_planner" if "granular_pfc_planner" in self.ganglia else "trn_thalamic_gate"
@@ -1028,6 +1053,10 @@ class MarmosetBrain:
             "sheaf_outlier": self.last_sheaf_outlier,
             "prime_graph_gap": round(float(self.wave_bus.prime_detector.last_gap), 6),
             "prime_bias_alert": bool(self.wave_bus.prime_detector.bias_alert_active),
+            "e_consonance": round(float(getattr(self.callosal_bridge, "last_e_consonance", 0.0)), 4),
+            "e_dissonance": round(float(getattr(self.callosal_bridge, "last_e_dissonance", 0.0)), 4),
+            "sigma_bilat": round(float(getattr(self.callosal_bridge, "last_sigma_bilat", 0.0)), 6),
+            "orthant_coverage": int(self.wave_bus.clifford_tracker.visited_orthants),
             "sleep_kappa": round(self.sleep.drift_tracker.last_kappa, 3),
             "vision": (
                 {

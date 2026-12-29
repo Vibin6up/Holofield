@@ -147,16 +147,20 @@ def encode_situation_key(state_summary: Dict[str, object], d_k: int = 32) -> Ten
     can_sw = int(bool(state_summary.get("can_reach_switch", True)))
     layout = str(state_summary.get("layout", ""))
     rule = str(state_summary.get("rule_believed", ""))
-    disc_sig = f"L={layout}|d={d_lock}|g={g_lock}|s={can_sw}|r={rule}"
+    disc_sig = f"L={layout}|g={g_lock}|s={can_sw}"
+    rule_v = 0.5 if rule == "INVERT_COLOR" else 0.0
     v_disc = toroidal_rns_wave_key(symbol=disc_sig, d_k=int(d_k), dtype=torch.float64)
-    # Continuous drive subspace (gentle toroidal angles -> cos > 0.92 across drive drift)
-    v_cont = toroidal_rns_wave_key(symbol="", coords=(h, t), d_k=int(d_k), coord_scale=0.75, dtype=torch.float64)
+    # Continuous drive/rule subspace (smooth toroidal angles -> cos > 0.92 across drift/flips)
+    v_cont = toroidal_rns_wave_key(
+        symbol="", coords=(h, t, rule_v), d_k=int(d_k), coord_scale=0.65, dtype=torch.float64
+    )
     # Multiplicative sign modulation preserves both smooth drive similarity & sharp discrete flip
     combined = 0.85 * v_disc + 0.15 * v_cont
-    # Ensure exact sign flip on half of dims when door_locked toggles (guarantees cos < 0.50!)
+    # Flip 1/4 of (cos, sin) phasor pairs on door_locked toggle (<k0,k1> ~ 0.48 < 0.85, > min_norm=0.35)
     if d_lock == 1:
         sign = torch.ones((int(d_k),), dtype=torch.float64)
-        sign[::2] = -1.0
+        sign[0::8] = -1.0
+        sign[1::8] = -1.0
         combined = combined * sign
     if g_lock == 1:
         sign_g = torch.ones((int(d_k),), dtype=torch.float64)

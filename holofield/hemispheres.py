@@ -505,6 +505,7 @@ class BilateralCallosalBridge(nn.Module):
         dt: float = 0.1,
         strength: float = 0.12,
         sc_alert: float = 0.0,
+        allow_r2l_anchor: bool = True,
     ) -> Dict[str, float]:
         """Couple one bilateral twin pair (H_L, H_R) via PV+ GABA_A & L1 GABA_B shunt."""
         if getattr(ganglion_l.cfg, "manifold", "") != "su2" or getattr(ganglion_r.cfg, "manifold", "") != "su2":
@@ -561,7 +562,7 @@ class BilateralCallosalBridge(nn.Module):
                 )
                 abstain_commit = not bool(syn_res["committed"])
 
-            if (not abstain_commit) and ganglion_l.cp_state != "PNN_LOCKED":
+            if allow_r2l_anchor and (not abstain_commit) and ganglion_l.cp_state != "PNN_LOCKED":
                 step_l = (strength * g_pv_r2l * act_l).unsqueeze(-1) * (tgt_l - pl)
                 anc_l = ganglion_l.last_anchor[:n].to(dtype=torch.float32) + 0.35 * step_l
                 phi_al = (anc_l * anc_l).sum(dim=-1, keepdim=True).clamp(min=0.04, max=1.0)
@@ -781,11 +782,6 @@ class CoupledExactXAXBPool:
         cold = bool(is_reset) or (key not in self._pool)
         kl, kr = (int(k_cold), int(k_cold)) if cold else (int(k_warm[0]), int(k_warm[1]))
         with torch.no_grad():
-            if not cold:
-                _, pl_c, pr_c = self._pool[key]
-                ganglion_l.state.copy_(pl_c.to(device=ganglion_l.state.device, dtype=ganglion_l.state.dtype))
-                ganglion_r.state.copy_(pr_c.to(device=ganglion_r.state.device, dtype=ganglion_r.state.dtype))
-
             s_v1 = ganglion_l.last_anchor.detach().clone()
             g_l = ganglion_l.cfg.gamma if gamma_l is None else float(gamma_l)
             g_r = ganglion_r.cfg.gamma if gamma_r is None else float(gamma_r)
@@ -837,6 +833,14 @@ class CoupledExactXAXBPool:
             else:
                 psi_r = ganglion_r.state
 
+            if bridge is not None:
+                bridge.couple_pair(
+                    ganglion_l,
+                    ganglion_r,
+                    dt=ganglion_l.cfg.dt,
+                    sc_alert=sc_alert,
+                    allow_r2l_anchor=False,
+                )
             self._pool[key] = (s_v1, psi_l.detach().clone(), psi_r.detach().clone())
         return kl + kr
 

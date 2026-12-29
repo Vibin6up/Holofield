@@ -395,14 +395,18 @@ class EmbodiedMarmoset3D:
         seed: int = 101,
         img_size: int = 32,
         bilateral_v4: bool = True,
-        use_exact_xaxb_warmstart: bool = False,
+        use_exact_xaxb_warmstart: bool = True,
+        harmonic_cognition_v41: bool = True,
+        v42_callosum_syndrome: bool = True,
         device: str | None = None,
     ) -> None:
         self.name = name
         self.seed = int(seed)
         self.img_size = int(img_size)
         self.bilateral_v4 = bool(bilateral_v4)
-        self.use_exact_xaxb_warmstart = bool(use_exact_xaxb_warmstart)
+        self.use_exact_xaxb_warmstart = bool(use_exact_xaxb_warmstart) and self.bilateral_v4
+        self.harmonic_cognition_v41 = bool(harmonic_cognition_v41) and self.bilateral_v4
+        self.v42_callosum_syndrome = bool(v42_callosum_syndrome) and self.bilateral_v4
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.brain = MarmosetBrain(
             name=name,
@@ -411,6 +415,8 @@ class EmbodiedMarmoset3D:
             spatial_dim=3,
             bilateral_v4=self.bilateral_v4,
             use_exact_xaxb_warmstart=self.use_exact_xaxb_warmstart,
+            harmonic_cognition_v41=self.harmonic_cognition_v41,
+            v42_callosum_syndrome=self.v42_callosum_syndrome,
         )
         self.sb_sweeper: Optional[SchrodingerBridgeSweeper] = (
             SchrodingerBridgeSweeper(grid_size=64) if self.bilateral_v4 else None
