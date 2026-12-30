@@ -448,6 +448,33 @@ class ResonatorListener:
             "elapsed_ms": dt_ms,
         }
 
+    def decode_utterance_wave(
+        self,
+        wave: Tensor,
+        roles: Sequence[str] = ("WHO", "ACT", "OBJ", "ATTR", "WHERE", "EPIST"),
+        threshold: float = 0.17,
+    ) -> Dict[str, object]:
+        """Decode an acoustic SU(2)^(512) utterance wave directly via role unbinding (< 0.5 ms)."""
+        w_cpu = wave.detach().to(dtype=torch.float32, device="cpu")
+        decoded: Dict[str, str] = {}
+        tokens: List[str] = []
+        sims: List[float] = []
+        for role in roles:
+            rv = self.codec.role_vecs.get(role)
+            if rv is None:
+                continue
+            u = ghrr_unbind(w_cpu, rv)
+            tok, sc = self._best_token(u, threshold=float(threshold))
+            if tok:
+                decoded[role] = tok
+                tokens.append(tok)
+                sims.append(float(sc))
+        return {
+            "roles": decoded,
+            "tokens": tokens,
+            "mean_sim": float(sum(sims) / max(1, len(sims))),
+        }
+
     def decode_clause(
         self,
         wave: Tensor,
@@ -799,6 +826,7 @@ class SequentialResonatorSpeaker:
             psi_res = items.detach().clone().to(dtype=self.codec.dtype, device="cpu")
         else:
             psi_res = self.encode_intent(items)
+        psi_init = psi_res.clone()
 
         vocab_set = set(allowed_vocab) if allowed_vocab is not None else set(self.codec.vocab)
         n_blocks = float(self.codec.n_blocks)
@@ -807,7 +835,7 @@ class SequentialResonatorSpeaker:
         used_slots: set[Tuple[str, int]] = set()
         cand_words = [w for w in self.codec.vocab if w in vocab_set]
         if not cand_words:
-            return {"text": "", "tokens": [], "phi_res": 0.0, "halted_silence": True}
+            return {"text": "", "tokens": [], "phi_res": 0.0, "halted_silence": True, "wave": psi_init}
 
         # Pre-stack candidate word flat vectors for fast inner-product resonance
         w_mat = torch.stack([self.codec.word_vecs[w].reshape(-1) for w in cand_words], dim=0)  # (V, 4*M)
@@ -861,6 +889,7 @@ class SequentialResonatorSpeaker:
             "phi_res": round(phi_final, 5),
             "halted_silence": len(tokens) == 0,
             "policy_conf": round(float(self.policy.forward(psi_res)[1]), 4),
+            "wave": psi_init,
         }
 
     @staticmethod

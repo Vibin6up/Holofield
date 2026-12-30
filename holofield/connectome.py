@@ -217,6 +217,8 @@ class MarmosetBrain:
         harmonic_cognition_v41: bool = True,
         v42_callosum_syndrome: bool = True,
         v44_shtuka_phase_loop: bool = True,
+        cortical_scale: float = 1.0,
+        n_actions: int = 8,
         dtype: torch.dtype = torch.float32,
     ) -> None:
         self.name = name
@@ -231,6 +233,8 @@ class MarmosetBrain:
         self.harmonic_cognition_v41 = bool(harmonic_cognition_v41) and self.bilateral_v4
         self.v42_callosum_syndrome = bool(v42_callosum_syndrome) and self.bilateral_v4
         self.v44_shtuka_phase_loop = bool(v44_shtuka_phase_loop) and self.bilateral_v4
+        self.cortical_scale = max(1.0, float(cortical_scale))
+        self.n_actions = int(n_actions)
         self.dtype = dtype
 
         self.specs: List[GanglionSpec] = [g for g in MARMOSET_GANGLIA if g.layer <= layer]
@@ -247,12 +251,20 @@ class MarmosetBrain:
             g_integrator: Literal["cayley", "baoab"] = (
                 "cayley" if is_v4_su2 else (integrator if spec.manifold in ("su2", "s2") else "cayley")
             )
+            if self.cortical_scale > 1.0:
+                # Compact neonatal active core (~454 bilateral spinors) + scaled dormant progenitor pool for mitotic doubling
+                n_c = spec.n_content
+                n_s = spec.n_status
+                target_tot = min(64, int(round((spec.n_content + spec.n_status + spec.n_dormant) * self.cortical_scale)))
+                n_d = min(64 - n_c - n_s, max(spec.n_dormant + 8, target_tot - n_c - n_s))
+            else:
+                n_c, n_s, n_d = spec.n_content, spec.n_status, spec.n_dormant
             cfg = HolosphereConfig(
                 name=spec.name,
                 manifold=spec.manifold,
-                n_content=spec.n_content,
-                n_status=spec.n_status,
-                n_dormant=spec.n_dormant,
+                n_content=n_c,
+                n_status=n_s,
+                n_dormant=n_d,
                 sphere_dim=spec.sphere_dim,
                 fan_in=6,
                 omega=0.35,
@@ -288,9 +300,9 @@ class MarmosetBrain:
                 cfg_r = HolosphereConfig(
                     name=f"{spec.name}_r",
                     manifold=spec.manifold,
-                    n_content=spec.n_content,
-                    n_status=spec.n_status,
-                    n_dormant=spec.n_dormant,
+                    n_content=n_c,
+                    n_status=n_s,
+                    n_dormant=n_d,
                     sphere_dim=spec.sphere_dim,
                     fan_in=6,
                     omega=0.35 * 0.25,
@@ -324,7 +336,7 @@ class MarmosetBrain:
         self.last_wave_energy: float = 0.0
         self.drives = HomeostaticDrives()
         self.neuromod = NeuromodulatorQuadrant()
-        self.opal = OpALStarGate(n_actions=8)
+        self.opal = OpALStarGate(n_actions=self.n_actions)
         self.torus = ToroidalGridAttractor(spatial_dim=spatial_dim)
 
         # Cumulative Holon hubs (one per ring layer)

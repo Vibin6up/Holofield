@@ -65,6 +65,171 @@ def dual_gradmax_init(
     return w_in.to(dtype=g_aux.dtype), w_out.to(dtype=g_aux.dtype), grad_norm
 
 
+def build_error_g_aux(sphere: Holosphere, pred_err: float) -> Tensor:
+    """Build a (state_dim, n_max) residual error matrix for Dual GradMax birth.
+
+    Uses the ganglion's own anchor-vs-state tracking residual weighted by `pred_err`
+    so newborn incoming `j_sparse` weights align with the top singular error direction
+    while keeping `w_out[slot] === 0.0` (exact 0.0 Step-0 output diff).
+    """
+    err_vec = (sphere.last_anchor - sphere.state).detach().to(dtype=torch.float32)
+    scale = float(max(1e-3, pred_err))
+    return (scale * err_vec.T).contiguous()
+
+
+def mitotic_divide_overloaded_spinors(
+    sphere: Holosphere,
+    pred_err: float = 0.25,
+    *,
+    overload_thresh: float = 0.085,
+    eps_split: float = 5e-3,
+    max_splits: int | None = None,
+) -> Dict[str, object]:
+    """Exponential k -> 2k mitotic cell division via symmetric rotor splitting (su2_symmetric_split).
+
+    Every overloaded mature non-status spinor divides simultaneously into (parent, daughter)
+    whenever dormant progenitor slots remain, preserving Step-0 readout_vector to < 1e-6 while
+    breaking incoming/frequency symmetry so daughter cells specialize independently.
+    """
+    if sphere.cp_state == "PNN_LOCKED":
+        return {"splits": 0, "pairs": [], "skipped_locked": True}
+    dormant = (sphere.slot_state == SLOT_DORMANT).nonzero(as_tuple=False).flatten().tolist()
+    if not dormant:
+        return {"splits": 0, "pairs": [], "skipped_locked": False}
+    n_c = int(sphere.cfg.n_content)
+    n_s = int(sphere.cfg.n_status)
+    n_max = int(sphere.cfg.n_max)
+    candidates: List[Tuple[float, int, Tensor]] = []
+    for p in range(n_max):
+        if n_c <= p < n_c + n_s:
+            continue
+        if int(sphere.slot_state[p].item()) != SLOT_MATURE:
+            continue
+        diff_p = (sphere.last_anchor[p] - sphere.state[p]).detach().to(dtype=torch.float32)
+        w_norm = float(sphere.w_out[p].norm().item())
+        overload_p = (w_norm + 0.20) * (float(diff_p.norm().item()) + 0.35 * float(pred_err))
+        if overload_p >= float(overload_thresh):
+            candidates.append((overload_p, p, diff_p))
+    if not candidates:
+        return {"splits": 0, "pairs": [], "skipped_locked": False}
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    lim = len(dormant) if max_splits is None else max(0, int(max_splits))
+    k = min(len(candidates), len(dormant), lim)
+    pairs: List[Tuple[int, int]] = []
+    eps = float(eps_split)
+    with torch.no_grad():
+        for idx in range(k):
+            _, p, diff_p = candidates[idx]
+            d = int(dormant[idx])
+            st_p = sphere.state[p].clone()
+            dir_v = diff_p.to(dtype=st_p.dtype, device=st_p.device)
+            if sphere.cfg.manifold == "su2" and int(st_p.numel()) == 4:
+                r_p = st_p.norm().clamp_min(1e-6)
+                q_u = st_p / r_p
+                v3 = dir_v[1:4]
+                if float(v3.norm().item()) < 1e-6:
+                    v3 = torch.tensor([1.0, -0.5, 0.25], dtype=st_p.dtype, device=st_p.device)
+                v3 = v3 / v3.norm().clamp_min(1e-12)
+                q_plus, q_minus = su2_symmetric_split(q_u.unsqueeze(0), v3.unsqueeze(0), eps=eps)
+                c_eps = 1.0 / (1.0 + 0.25 * eps * eps)
+                sphere.state[p].copy_(q_plus[0] * r_p)
+                sphere.state[d].copy_(q_minus[0] * r_p)
+                w_half = (0.5 / max(0.5, float(c_eps))) * sphere.w_out[p].clone()
+                sphere.w_out[p].copy_(w_half)
+                sphere.w_out[d].copy_(w_half)
+            else:
+                denom = (st_p * st_p).sum().clamp_min(1e-8)
+                proj = ((dir_v * st_p).sum() / denom) * st_p
+                u_perp = dir_v - proj
+                if float(u_perp.norm().item()) < 1e-6:
+                    basis = torch.zeros_like(st_p)
+                    basis[int(torch.argmin(st_p.abs()).item())] = 1.0
+                    u_perp = basis - ((basis * st_p).sum() / denom) * st_p
+                u_perp = u_perp / u_perp.norm().clamp_min(1e-12)
+                st_norm = st_p.norm().clamp_min(1e-6)
+                xp = st_p + eps * st_norm * u_perp
+                xm = st_p - eps * st_norm * u_perp
+                if sphere.cfg.manifold == "h3":
+                    xp_n = xp.norm().clamp_min(1e-8)
+                    xm_n = xm.norm().clamp_min(1e-8)
+                    if float(xp_n.item()) > 0.95:
+                        xp = xp * (0.95 / xp_n)
+                    if float(xm_n.item()) > 0.95:
+                        xm = xm * (0.95 / xm_n)
+                else:
+                    xp = xp * (st_norm / xp.norm().clamp_min(1e-8))
+                    xm = xm * (st_norm / xm.norm().clamp_min(1e-8))
+                mid = 0.5 * (xp + xm)
+                c_eps = float(((mid * st_p).sum() / denom).item())
+                sphere.state[p].copy_(xp)
+                sphere.state[d].copy_(xm)
+                w_half = (0.5 / max(0.5, c_eps)) * sphere.w_out[p].clone()
+                sphere.w_out[p].copy_(w_half)
+                sphere.w_out[d].copy_(w_half)
+
+            sphere.last_anchor[d].copy_(sphere.last_anchor[p])
+            # Break daughter dynamical symmetry so sister spinors separate over subsequent ticks
+            sphere.src_idx[d].copy_(sphere.src_idx[p])
+            j_copy = sphere.j_sparse[p].clone()
+            sphere.j_sparse[d].copy_(j_copy * 0.96)
+            sphere.j_sparse[p].copy_(j_copy * 1.04)
+            om_copy = sphere.omega_vec[p].clone()
+            sphere.omega_vec[d].copy_(om_copy * 1.035)
+            sphere.omega_vec[p].copy_(om_copy * 0.965)
+
+            sphere.slot_state[d] = SLOT_IMMATURE
+            sphere.slot_age[d] = 0.0
+            sphere.nmda_survival[d] = 0.05
+            sphere.grad_plasticity_boost[d] = 1.5
+            pairs.append((p, d))
+    return {"splits": len(pairs), "pairs": pairs, "skipped_locked": False}
+
+
+def prune_idle_mature_spinors(
+    sphere: Holosphere,
+    base_n_content: int,
+    *,
+    decay: float = 0.88,
+    min_age: float = 6.0,
+    prune_thresh: float = 0.04,
+    max_prune: int = 2,
+) -> Dict[str, object]:
+    """Recycle low-utility grown SLOT_MATURE spinors (idx >= base_n_content) back to SLOT_DORMANT.
+
+    Baseline anatomical content slots [0, base_n_content) are strictly spared.
+    """
+    if sphere.cp_state == "PNN_LOCKED":
+        return {"pruned": [], "skipped_locked": True}
+    n_max = int(sphere.cfg.n_max)
+    start_idx = max(0, min(n_max, int(base_n_content)))
+    pruned: List[int] = []
+    if start_idx >= n_max:
+        return {"pruned": pruned, "skipped_locked": False}
+    with torch.no_grad():
+        candidates: List[Tuple[float, int]] = []
+        for slot in range(start_idx, n_max):
+            if int(sphere.slot_state[slot].item()) != SLOT_MATURE:
+                continue
+            sphere.slot_age[slot] += 1.0
+            st_norm = float(sphere.state[slot].norm().item())
+            w_mean = float(sphere.w_out[slot].abs().mean().item())
+            util = 0.05 * w_mean * st_norm
+            surv = float(sphere.nmda_survival[slot].item()) * float(decay) + util
+            sphere.nmda_survival[slot] = surv
+            if float(sphere.slot_age[slot].item()) >= float(min_age) and surv < float(prune_thresh):
+                candidates.append((surv, slot))
+        candidates.sort(key=lambda pair: pair[0])
+        for _, slot in candidates[: max(0, int(max_prune))]:
+            sphere.slot_state[slot] = SLOT_DORMANT
+            sphere.slot_age[slot] = 0.0
+            sphere.nmda_survival[slot] = 0.0
+            sphere.grad_plasticity_boost[slot] = 0.0
+            sphere.w_out[slot].zero_()
+            sphere.j_sparse[sphere.src_idx == slot] = 0.0
+            pruned.append(slot)
+    return {"pruned": pruned, "skipped_locked": False}
+
+
 def birth_dual_gradmax_spinor(
     sphere: Holosphere,
     g_aux: Tensor | None = None,
@@ -352,6 +517,9 @@ class CriticalPeriodController:
 
 __all__ = [
     "dual_gradmax_init",
+    "build_error_g_aux",
+    "mitotic_divide_overloaded_spinors",
+    "prune_idle_mature_spinors",
     "birth_dual_gradmax_spinor",
     "su2_symmetric_split",
     "immature_excitability_bonus",

@@ -64,7 +64,9 @@ from holofield.grounded_language import (
 from holofield.growth import (
     CriticalPeriodController,
     birth_dual_gradmax_spinor,
+    build_error_g_aux,
     graduate_or_prune_immature_spinors,
+    prune_idle_mature_spinors,
     srigl_rem_triage,
 )
 from holofield.llm_bridge import LLMBridgeConfig, QwenHolofieldBridge
@@ -266,13 +268,16 @@ class DualMarmosetWorld:
                     g.nmda_survival.add_(g.active_mask * 0.15)
             grad_res = graduate_or_prune_immature_spinors(
                 g,
-                da_credit=max(0.20, agent._episode_da_pos),
+                da_credit=float(agent._episode_da_pos),
                 min_mature_age=3.0,
                 theta_surv=0.35,
                 eps_idle=0.05,
             )
+            base_name = g_name[:-2] if g_name.endswith("_r") else g_name
+            base_nc = self.brain_a.spec_map[base_name].n_content if base_name in self.brain_a.spec_map else 0
+            prune_m = prune_idle_mature_spinors(g, base_n_content=base_nc)
             n_grad = len(grad_res["graduated"])  # type: ignore[arg-type]
-            n_prun = len(grad_res["pruned"])  # type: ignore[arg-type]
+            n_prun = len(grad_res["pruned"]) + len(prune_m["pruned"])  # type: ignore[arg-type]
             self.neurogenesis_graduated += n_grad
             self.neurogenesis_pruned += n_prun
             if n_grad > 0:
@@ -281,7 +286,7 @@ class DualMarmosetWorld:
                     self.milestones = self.milestones[-100:]
             srigl_rem_triage(g, n_rewire=1)
             if agent.last_cb_err_norm > 0.25 and bool((g.slot_state == 0).any().item()):
-                birth_dual_gradmax_spinor(g)
+                birth_dual_gradmax_spinor(g, g_aux=build_error_g_aux(g, agent.last_cb_err_norm))
         # Drain buffered Wake surprise episodes through SHY SVD compaction when present
         if brain.sleep.inbox:
             try:

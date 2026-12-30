@@ -49,6 +49,8 @@ from holofield.marmoset_world import DualMarmosetWorld
 from holofield.moram import ProductKeyMoRAM
 from holofield.recursive_language import (
     RecursiveGHRRCodec,
+    ResonatorListener,
+    SequentialResonatorSpeaker,
     ground_3d_telemetry_to_utterance,
 )
 from holofield.schema_compiler import SchemaCompiler, encode_relational_situation_key
@@ -179,6 +181,7 @@ class InteractiveWorld3D:
         eye_size: int = 32,
         day_length_sec: float = 900.0,
         bilateral_v4: bool = True,
+        ecological_v45: bool | None = None,
     ) -> None:
         self.seed = int(seed)
         self.bilateral_v4 = bool(bilateral_v4)
@@ -191,6 +194,7 @@ class InteractiveWorld3D:
         self.closed_loop_3d = bool(closed_loop_3d)
         self.prelinguistic_only = bool(prelinguistic_only)
         self.troop_size = max(2, min(len(TROOP_ROSTER), int(troop_size)))
+        self.ecological_v45: bool = (self.troop_size >= 4) if ecological_v45 is None else bool(ecological_v45)
         self.eye_size = int(eye_size)
         self.day_length_sec = max(10.0, float(day_length_sec))
         self.slot_marm_base = 0
@@ -199,14 +203,17 @@ class InteractiveWorld3D:
         self.selected_eye_idx: int = 0
         self.weather_sim = CircadianWeatherSim(day_length_sec=self.day_length_sec, seed=self.seed)
         self._manual_cct: bool = False
+        rhw = 4.6 if self.ecological_v45 else 3.2
+        rhd = 4.6 if self.ecological_v45 else 3.2
+        rhh = 3.2 if self.ecological_v45 else 2.7
         self.world = WarpWorld3D(
             batch_size=1,
             height=self.eye_size,
             width=self.eye_size,
             gamma_fov=1.6,
-            room_half_w=3.2,
-            room_half_d=3.2,
-            room_h=2.7,
+            room_half_w=rhw,
+            room_half_d=rhd,
+            room_h=rhh,
             device=dev,
             use_warp=(dev == "cuda" and has_warp_cuda()),
             seed=self.seed,
@@ -255,8 +262,13 @@ class InteractiveWorld3D:
         self.marmosets: List[MarmosetAvatar3D] = []
         self.word_caches: List[BitwiseXORInductionCache] = []
         self._vels: List[Tuple[float, float, float]] = []
+        self._dyaws: List[float] = []
         self._bumpeds: List[bool] = []
         self._rewards: List[float] = []
+        self._fall_impulses: List[float] = []
+        self._on_climbables: List[bool] = []
+        self._event_tags: List[str] = []
+        self._drink_cooldowns: List[int] = []
         self._last_actions: List[str] = []
         self._eyes_l: List[Tensor] = []
         self._eyes_r: List[Tensor] = []
@@ -271,6 +283,7 @@ class InteractiveWorld3D:
                 seed=self.seed + idx * 17,
                 img_size=self.eye_size,
                 bilateral_v4=self.bilateral_v4,
+                ecological_v45=self.ecological_v45,
                 device=dev,
             )
             if self.checkpoint_dir is not None:
@@ -278,6 +291,14 @@ class InteractiveWorld3D:
                     "brain_3d_a.json" if idx == 0 else ("brain_3d_b.json" if idx == 1 else f"brain_3d_{name.lower()}.json")
                 )
                 br.load_checkpoint(ckpt_file)
+                mp_file = self.checkpoint_dir / (
+                    "moram_a.pbkc" if idx == 0 else ("moram_b.pbkc" if idx == 1 else f"moram_{name.lower()}.pbkc")
+                )
+                if mp_file.exists():
+                    try:
+                        br.moram.import_pbkc(mp_file)
+                    except Exception:
+                        pass
             self.brains_3d.append(br)
             self.marmosets.append(
                 MarmosetAvatar3D(
@@ -292,8 +313,13 @@ class InteractiveWorld3D:
             )
             self.word_caches.append(BitwiseXORInductionCache(window_size=256, n_symbols=8))
             self._vels.append((0.0, 0.0, 0.0))
+            self._dyaws.append(0.0)
             self._bumpeds.append(False)
             self._rewards.append(0.0)
+            self._fall_impulses.append(0.0)
+            self._on_climbables.append(False)
+            self._event_tags.append("")
+            self._drink_cooldowns.append(0)
             self._last_actions.append("")
             self._eyes_l.append(torch.zeros((self.eye_size, self.eye_size, 3), dtype=torch.float32))
             self._eyes_r.append(torch.zeros((self.eye_size, self.eye_size, 3), dtype=torch.float32))
@@ -307,6 +333,18 @@ class InteractiveWorld3D:
         self.word_cache_b = self.word_caches[1]
         self._spawn_rng = __import__("random").Random(self.seed + 707)
         self.codec_3d = RecursiveGHRRCodec(n_blocks=512, seed=self.seed)
+        self._res_listener_3d = ResonatorListener(self.codec_3d)
+        self._res_speaker_3d = SequentialResonatorSpeaker(codec=self.codec_3d)
+        self._switch_latched: bool = False
+        self._last_day_index: int = -1
+        self._daily_fruits_meta: List[Dict[str, object]] = []
+        self._recent_calls: List[Dict[str, object]] = []
+        self.switches_triggered: int = 0
+        self.tree_climbs: int = 0
+        self.drinks_count: int = 0
+        self.falls_count: int = 0
+        self.acoustic_calls_emitted: int = 0
+        self.acoustic_coop_hits: int = 0
         self.moram = ProductKeyMoRAM(n_half=128, slot_dim=32, max_slots_per_bucket=4, seed=self.seed)
         self.schema_compiler = SchemaCompiler(self.moram, d_k=32)
         self._dialogue_3d: List[Dict[str, object]] = []
@@ -378,42 +416,159 @@ class InteractiveWorld3D:
         self.visitor.held_kind = ""
         self.visitor.held_timer = 0.0
 
-        # Default interactive sanctuary objects (slots self.slot_objects + 0..5)
+        # Default interactive sanctuary objects (slots self.slot_objects + ...)
         so = self.slot_objects
-        _set_prim(
-            self.world.prim_data, 0, so + 0, PRIM_SPHERE,
-            (-0.12, 0.22, 1.05), (0.22, 0.22, 0.22), (0.94, 0.22, 0.18),
-            tex_id=0, flags=FLAG_SOLID | FLAG_VISIBLE, owner_group=0,
-        )
-        _set_prim(
-            self.world.prim_data, 0, so + 1, PRIM_CYLINDER,
-            (1.18, 0.28, 1.25), (0.16, 0.28, 0.0), (0.18, 0.48, 0.94),
-            tex_id=3, flags=FLAG_SOLID | FLAG_VISIBLE, owner_group=0,
-        )
-        _set_prim(
-            self.world.prim_data, 0, so + 2, PRIM_SLATTED_FENCE,
-            (-1.15, 0.36, -0.15), (0.68, 0.36, 0.04), (0.64, 0.46, 0.28),
-            tex_id=2, flags=FLAG_SOLID | FLAG_VISIBLE, aux14=0.22, owner_group=0,
-        )
-        _set_prim(
-            self.world.prim_data, 0, so + 3, PRIM_RAMP,
-            (-1.85, 0.14, 1.15), (0.48, 0.14, 0.65), (0.56, 0.58, 0.62),
-            tex_id=3, flags=FLAG_CLIMBABLE | FLAG_VISIBLE, owner_group=0,
-        )
-        _set_prim(
-            self.world.prim_data, 0, so + 4, PRIM_BOX,
-            (1.65, 0.22, -0.35), (0.16, 0.22, 0.16), (0.96, 0.74, 0.18),
-            tex_id=0, flags=FLAG_SOLID | FLAG_VISIBLE | FLAG_EMISSIVE, owner_group=0,
-        )
-        # Cozy warm hearth / shelter beacon in indoor corner (x < -0.5, z < -0.5)
-        _set_prim(
-            self.world.prim_data, 0, so + 5, PRIM_SPHERE,
-            (-2.15, 0.18, -1.75), (0.20, 0.20, 0.20), (1.00, 0.48, 0.12),
-            tex_id=0, flags=FLAG_VISIBLE | FLAG_EMISSIVE, owner_group=0,
-        )
-        self._next_obj_slot = so + 6
+        if self.ecological_v45:
+            # 1. Permanent East water stream (2 blue cylinder segments — never teleports!)
+            _set_prim(
+                self.world.prim_data, 0, so + 0, PRIM_CYLINDER,
+                (3.35, 0.30, -0.85), (0.22, 0.30, 0.0), (0.18, 0.48, 0.94),
+                tex_id=3, flags=FLAG_SOLID | FLAG_VISIBLE, owner_group=0,
+            )
+            _set_prim(
+                self.world.prim_data, 0, so + 1, PRIM_CYLINDER,
+                (3.35, 0.30, 0.45), (0.22, 0.30, 0.0), (0.18, 0.48, 0.94),
+                tex_id=3, flags=FLAG_SOLID | FLAG_VISIBLE, owner_group=0,
+            )
+            # 2. NW slatted fence (detour puzzle)
+            _set_prim(
+                self.world.prim_data, 0, so + 2, PRIM_SLATTED_FENCE,
+                (-1.95, 0.38, 1.55), (1.15, 0.38, 0.05), (0.64, 0.46, 0.28),
+                tex_id=2, flags=FLAG_SOLID | FLAG_VISIBLE, aux14=0.22, owner_group=0,
+            )
+            # 3. NE climbable tree branch ramp (z=0.85, y=0.0 -> z=2.55, y=1.04), vivid mossy-lime cue
+            _set_prim(
+                self.world.prim_data, 0, so + 3, PRIM_RAMP,
+                (1.85, 0.52, 1.70), (0.46, 0.52, 0.85), (0.22, 0.78, 0.24),
+                tex_id=3, flags=FLAG_CLIMBABLE | FLAG_VISIBLE, owner_group=0,
+            )
+            # 4. SE emissive amber lever/switch (drops hanging fruit y=1.62 -> 0.24)
+            _set_prim(
+                self.world.prim_data, 0, so + 4, PRIM_BOX,
+                (2.10, 0.22, -2.15), (0.18, 0.22, 0.18), (0.98, 0.78, 0.18),
+                tex_id=0, flags=FLAG_SOLID | FLAG_VISIBLE | FLAG_EMISSIVE, owner_group=0,
+            )
+            # 5. SW warm dry shelter hearth beacon (under_roof: x < -1.5 and z < -1.5)
+            _set_prim(
+                self.world.prim_data, 0, so + 5, PRIM_SPHERE,
+                (-3.10, 0.22, -3.10), (0.24, 0.24, 0.24), (1.00, 0.48, 0.12),
+                tex_id=0, flags=FLAG_VISIBLE | FLAG_EMISSIVE, owner_group=0,
+            )
+            # 6. NE tree trunk + 7. elevated canopy platform (top y = 1.04 m)
+            _set_prim(
+                self.world.prim_data, 0, so + 6, PRIM_CYLINDER,
+                (1.85, 0.72, 3.05), (0.24, 0.72, 0.0), (0.48, 0.34, 0.22),
+                tex_id=2, flags=FLAG_SOLID | FLAG_VISIBLE, owner_group=0,
+            )
+            _set_prim(
+                self.world.prim_data, 0, so + 7, PRIM_BOX,
+                (1.85, 0.96, 2.95), (0.62, 0.08, 0.55), (0.26, 0.54, 0.24),
+                tex_id=3, flags=FLAG_CLIMBABLE | FLAG_VISIBLE, owner_group=0,
+            )
+            self._switch_latched = False
+            self._recent_calls = []
+            # Start cleanly at sunrise (phase=0.25, warming daytime) rather than midnight
+            self.weather_sim.sim_time_s = 0.25 * self.day_length_sec
+            self.weather_sim._recompute()
+            self._last_day_index = self._dawn_day_index()
+            self._spawn_daily_fruits(max(0, self._last_day_index))
+            self._next_obj_slot = so + 13
+        else:
+            _set_prim(
+                self.world.prim_data, 0, so + 0, PRIM_SPHERE,
+                (-0.12, 0.22, 1.05), (0.22, 0.22, 0.22), (0.94, 0.22, 0.18),
+                tex_id=0, flags=FLAG_SOLID | FLAG_VISIBLE, owner_group=0,
+            )
+            _set_prim(
+                self.world.prim_data, 0, so + 1, PRIM_CYLINDER,
+                (1.18, 0.28, 1.25), (0.16, 0.28, 0.0), (0.18, 0.48, 0.94),
+                tex_id=3, flags=FLAG_SOLID | FLAG_VISIBLE, owner_group=0,
+            )
+            _set_prim(
+                self.world.prim_data, 0, so + 2, PRIM_SLATTED_FENCE,
+                (-1.15, 0.36, -0.15), (0.68, 0.36, 0.04), (0.64, 0.46, 0.28),
+                tex_id=2, flags=FLAG_SOLID | FLAG_VISIBLE, aux14=0.22, owner_group=0,
+            )
+            _set_prim(
+                self.world.prim_data, 0, so + 3, PRIM_RAMP,
+                (-1.85, 0.14, 1.15), (0.48, 0.14, 0.65), (0.56, 0.58, 0.62),
+                tex_id=3, flags=FLAG_CLIMBABLE | FLAG_VISIBLE, owner_group=0,
+            )
+            _set_prim(
+                self.world.prim_data, 0, so + 4, PRIM_BOX,
+                (1.65, 0.22, -0.35), (0.16, 0.22, 0.16), (0.96, 0.74, 0.18),
+                tex_id=0, flags=FLAG_SOLID | FLAG_VISIBLE | FLAG_EMISSIVE, owner_group=0,
+            )
+            # Cozy warm hearth / shelter beacon in indoor corner (x < -0.5, z < -0.5)
+            _set_prim(
+                self.world.prim_data, 0, so + 5, PRIM_SPHERE,
+                (-2.15, 0.18, -1.75), (0.20, 0.20, 0.20), (1.00, 0.48, 0.12),
+                tex_id=0, flags=FLAG_VISIBLE | FLAG_EMISSIVE, owner_group=0,
+            )
+            self._next_obj_slot = so + 6
         self._sync_avatars()
         self._render_marmoset_eyes()
+
+    def _spawn_daily_fruits(self, day_idx: int) -> List[Dict[str, object]]:
+        """Spawn 1-5 scarce fruits once per circadian dawn across 3 puzzle tiers (0 mid-day respawns)."""
+        so = self.slot_objects
+        self._switch_latched = False
+        counts_sched = (2, 1, 3, 2, 4, 1, 5, 3)
+        n_fruits = counts_sched[(int(day_idx) + int(self.seed)) % len(counts_sched)]
+        tier_sites: List[Tuple[str, Tuple[float, float, float]]] = [
+            ("tree", (1.85, 1.26, 2.95)),
+            ("switch", (2.10, 1.62, -3.15)),
+            ("fenced", (-2.15, 0.24, 2.85)),
+            ("far_ground_sw", (-3.25, 0.24, 2.35)),
+            ("far_ground_s", (0.35, 0.24, -3.45)),
+        ]
+        # Rotate primary puzzle tier so 1-fruit lean days cover tree, switch, and fenced puzzles
+        rot = (int(day_idx) + int(self.seed)) % 3
+        order = [tier_sites[rot]] + [tier_sites[i] for i in range(3) if i != rot] + tier_sites[3:]
+        chosen = order[:n_fruits]
+        self._daily_fruits_meta = []
+        for k in range(5):
+            slot = so + 8 + k
+            if k < len(chosen):
+                tier, pos = chosen[k]
+                _set_prim(
+                    self.world.prim_data, 0, slot, PRIM_SPHERE,
+                    pos, (0.24, 0.24, 0.24), (0.94, 0.20, 0.18),
+                    tex_id=0, flags=FLAG_SOLID | FLAG_VISIBLE, owner_group=0,
+                )
+                self._daily_fruits_meta.append(
+                    {"slot": slot, "tier": tier, "eaten": False, "eaten_by": "", "eaten_tick": -1}
+                )
+            else:
+                self.world.prim_data[0, slot].zero_()
+        return list(self._daily_fruits_meta)
+
+    def _active_fruits_remaining(self) -> int:
+        if not self.ecological_v45:
+            return 1
+        return sum(1 for f in self._daily_fruits_meta if not bool(f.get("eaten", True)))
+
+    def _dawn_day_index(self) -> int:
+        return int(math.floor(self.weather_sim.sim_time_s / max(10.0, self.day_length_sec) - 0.25 + 1e-6))
+
+    def _compute_surface_elevation(self, nx: float, nz: float, old_y: float) -> Tuple[float, bool, float]:
+        """Compute true 3D surface y on NE climbable branch ramp & canopy platform + fall impulse."""
+        ny = 0.0
+        on_climb = False
+        if abs(nx - 1.85) <= 0.64 and 2.38 <= nz <= 3.52 and old_y >= 0.55:
+            ny = 1.04
+            on_climb = True
+        elif abs(nx - 1.85) <= 0.66 and 0.70 <= nz <= 2.58:
+            frac = max(0.0, min(1.0, (nz - 0.75) / 1.80))
+            ramp_y = 1.04 * frac
+            if old_y <= ramp_y + 0.35:
+                ny = ramp_y
+                on_climb = True
+        fall_imp = 0.0
+        drop = float(old_y) - float(ny)
+        if drop >= 0.42:
+            fall_imp = 0.55 + 0.90 * drop
+        return (ny, on_climb, fall_imp)
 
     def _sync_avatars(self) -> None:
         for idx, marm in enumerate(self.marmosets):
@@ -462,6 +617,8 @@ class InteractiveWorld3D:
         for idx, br in enumerate(self.brains_3d):
             fname = "brain_3d_a.json" if idx == 0 else ("brain_3d_b.json" if idx == 1 else f"brain_3d_{br.name.lower()}.json")
             br.save_checkpoint(self.checkpoint_dir / fname)
+            mp_name = "moram_a.pbkc" if idx == 0 else ("moram_b.pbkc" if idx == 1 else f"moram_{br.name.lower()}.pbkc")
+            br.moram.export_pbkc(self.checkpoint_dir / mp_name)
         self.moram.export_pbkc(self.checkpoint_dir / "moram.pbkc")
         aliases_path = self.checkpoint_dir / "aliases_3d.json"
         tmp_a = aliases_path.with_suffix(".tmp")
@@ -471,8 +628,83 @@ class InteractiveWorld3D:
             os.fsync(fh.fileno())
         os.chmod(tmp_a, 0o600)
         os.replace(tmp_a, aliases_path)
+        if self.ecological_v45:
+            eco_path = self.checkpoint_dir / "ecological_world_state.json"
+            eco_payload = {
+                "tick": int(self._tick),
+                "sim_time_s": float(self.weather_sim.sim_time_s),
+                "day_index": int(self.weather_sim.day_index),
+                "switch_latched": bool(self._switch_latched),
+                "switches_triggered": int(self.switches_triggered),
+                "tree_climbs": int(self.tree_climbs),
+                "drinks_count": int(self.drinks_count),
+                "falls_count": int(self.falls_count),
+                "acoustic_calls_emitted": int(self.acoustic_calls_emitted),
+                "acoustic_coop_hits": int(self.acoustic_coop_hits),
+                "daily_fruits_meta": list(self._daily_fruits_meta),
+                "marmosets": [
+                    {
+                        "name": m.name,
+                        "pos": [float(c) for c in m.pos],
+                        "body_yaw": float(m.body_yaw),
+                        "head_yaw": float(m.head_yaw),
+                        "head_pitch": float(m.head_pitch),
+                    }
+                    for m in self.marmosets
+                ],
+            }
+            tmp_e = eco_path.with_suffix(".tmp")
+            with open(tmp_e, "w", encoding="utf-8") as fh:
+                json.dump(eco_payload, fh, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp_e, 0o600)
+            os.replace(tmp_e, eco_path)
         self.brain_world.save_checkpoint()
         return {"ok": True, "dir": str(self.checkpoint_dir), "moram_facts": int(self.moram.fact_count)}
+
+    def load_ecological_world_state(self) -> bool:
+        """Restore ecological sanctuary state (weather clock, positions, daily fruits, counters)."""
+        if self.checkpoint_dir is None or not self.ecological_v45:
+            return False
+        eco_path = self.checkpoint_dir / "ecological_world_state.json"
+        if not eco_path.exists():
+            return False
+        data = json.loads(eco_path.read_text(encoding="utf-8"))
+        self._tick = int(data.get("tick", self._tick))
+        self.weather_sim.sim_time_s = float(data.get("sim_time_s", self.weather_sim.sim_time_s))
+        self.weather_sim._recompute()
+        self._last_day_index = int(self.weather_sim.day_index)
+        self._switch_latched = bool(data.get("switch_latched", False))
+        self.switches_triggered = int(data.get("switches_triggered", 0))
+        self.tree_climbs = int(data.get("tree_climbs", 0))
+        self.drinks_count = int(data.get("drinks_count", 0))
+        self.falls_count = int(data.get("falls_count", 0))
+        self.acoustic_calls_emitted = int(data.get("acoustic_calls_emitted", 0))
+        self.acoustic_coop_hits = int(data.get("acoustic_coop_hits", 0))
+        self._spawn_daily_fruits(self._last_day_index)
+        meta_loaded = data.get("daily_fruits_meta")
+        if isinstance(meta_loaded, list) and meta_loaded:
+            self._daily_fruits_meta = [dict(x) for x in meta_loaded]
+            for fm in self._daily_fruits_meta:
+                slot = int(fm.get("slot", -1))
+                if 0 <= slot < MAX_PRIMS:
+                    if bool(fm.get("eaten", False)):
+                        self.world.prim_data[0, slot, 11] = 0.0
+                    elif self._switch_latched and fm.get("tier") == "switch":
+                        self.world.prim_data[0, slot, 2] = 0.24
+        m_list = data.get("marmosets")
+        if isinstance(m_list, list):
+            for idx, md in enumerate(m_list[: len(self.marmosets)]):
+                if isinstance(md, dict) and isinstance(md.get("pos"), list) and len(md["pos"]) == 3:
+                    p = md["pos"]
+                    self.marmosets[idx].pos = (float(p[0]), float(p[1]), float(p[2]))
+                    self.marmosets[idx].body_yaw = float(md.get("body_yaw", self.marmosets[idx].body_yaw))
+                    self.marmosets[idx].head_yaw = float(md.get("head_yaw", 0.0))
+                    self.marmosets[idx].head_pitch = float(md.get("head_pitch", 0.0))
+        self._sync_avatars()
+        self._render_marmoset_eyes()
+        return True
 
     def _apply_motor(
         self,
@@ -488,18 +720,23 @@ class InteractiveWorld3D:
         head_dpitch = float(motor.get("head_dpitch", 0.0))
         reach = float(motor.get("hand_reach", 0.28))
 
+        old_yaw = float(marm.body_yaw)
         marm.body_yaw = (marm.body_yaw + body_dyaw * dt * 5.0 + math.pi) % (2.0 * math.pi) - math.pi
+        act_dyaw = _clamp_angle_diff(marm.body_yaw, old_yaw) / max(1e-4, dt)
         marm.head_yaw = max(-0.85, min(0.85, marm.head_yaw + head_dyaw * dt * 4.0))
         marm.head_pitch = max(-0.55, min(0.55, marm.head_pitch + head_dpitch * dt * 4.0))
         sy, cy = math.sin(marm.body_yaw), math.cos(marm.body_yaw)
         cmd_vx = fwd * sy + strafe * cy
         cmd_vz = fwd * cy - strafe * sy
-        old_x, old_z = marm.pos[0], marm.pos[2]
+        old_x, old_y, old_z = marm.pos[0], marm.pos[1], marm.pos[2]
         bx = self.world.room_half_w - 0.45
         bz = self.world.room_half_d - 0.45
         nx = max(-bx, min(bx, old_x + cmd_vx * dt))
         nz = max(-bz, min(bz, old_z + cmd_vz * dt))
         hit_obs = False
+        ny = 0.0
+        on_climb = False
+        fall_imp = 0.0
 
         # Collide gently against slatted fence (slot self.slot_objects + 2)
         f_row = self.world.prim_data[0, self.slot_objects + 2]
@@ -514,9 +751,22 @@ class InteractiveWorld3D:
                 else:
                     nz = fz + (ez if dz >= 0.0 else -ez)
 
+        if self.ecological_v45:
+            ny, on_climb, fall_imp = self._compute_surface_elevation(nx, nz, old_y)
+            # Collide against NE tree trunk cylinder when below canopy
+            if ny < 1.0:
+                tx, tz = nx - 1.85, nz - 3.05
+                td = math.hypot(tx, tz)
+                if 1e-4 < td < 0.44:
+                    hit_obs = True
+                    nx = 1.85 + tx * (0.44 / td)
+                    nz = 3.05 + tz * (0.44 / td)
+
         # Keep marmosets from clipping through each other
         for peer in self.marmosets:
             if peer is marm:
+                continue
+            if self.ecological_v45 and abs(ny - peer.pos[1]) >= 0.45:
                 continue
             pdx, pdz = nx - peer.pos[0], nz - peer.pos[2]
             pd = math.hypot(pdx, pdz)
@@ -527,19 +777,91 @@ class InteractiveWorld3D:
 
         nx = max(-bx, min(bx, nx))
         nz = max(-bz, min(bz, nz))
-        marm.pos = (nx, 0.0, nz)
+        marm.pos = (nx, ny, nz)
         marm.right_hand_reach = (reach, 0.31 + 0.03 * math.sin(self._tick * 0.4), 0.18)
         marm.left_hand_reach = (max(0.24, reach - 0.04), 0.30, -0.18)
 
         act_vx = (nx - old_x) / max(1e-4, dt)
+        act_vy = (ny - old_y) / max(1e-4, dt)
         act_vz = (nz - old_z) / max(1e-4, dt)
         cmd_spd = math.hypot(cmd_vx, cmd_vz)
         act_spd = math.hypot(act_vx, act_vz)
         bumped = bool(hit_obs or (cmd_spd > 0.05 and act_spd < 0.35 * cmd_spd))
-        return (act_vx, 0.0, act_vz, bumped)
+        if self.ecological_v45:
+            idx_m = self.marmosets.index(marm)
+            self._dyaws[idx_m] = act_dyaw
+            self._fall_impulses[idx_m] = fall_imp
+            self._on_climbables[idx_m] = on_climb
+            if fall_imp > 0.35:
+                self.falls_count += 1
+            if on_climb and old_y < 0.55 <= ny:
+                self.tree_climbs += 1
+        return (act_vx, act_vy, act_vz, bumped)
 
     def _check_consume_reward(self, marm: MarmosetAvatar3D, brain_3d: EmbodiedMarmoset3D) -> float:
         reward = 0.0
+        if self.ecological_v45:
+            so = self.slot_objects
+            idx_m = self.marmosets.index(marm)
+            hand_y = float(marm.pos[1]) + 0.36
+            self._event_tags[idx_m] = ""
+            # Switch check (SE lever drops high hanging fruit y=1.62 -> 0.24)
+            if not self._switch_latched:
+                sw = self.world.prim_data[0, so + 4]
+                d_sw = math.sqrt(
+                    (marm.pos[0] - float(sw[1].item())) ** 2
+                    + (hand_y - float(sw[2].item())) ** 2
+                    + (marm.pos[2] - float(sw[3].item())) ** 2
+                )
+                if d_sw < 0.68:
+                    self._switch_latched = True
+                    self.switches_triggered += 1
+                    reward += 0.25
+                    self._event_tags[idx_m] = "hit_switch"
+                    for fm in self._daily_fruits_meta:
+                        if fm.get("tier") == "switch" and not bool(fm.get("eaten", True)):
+                            self.world.prim_data[0, int(fm["slot"]), 2] = 0.24
+            # Scarce daily fruit check — true 3D Euclidean reach (0 mid-day respawns!)
+            for fm in self._daily_fruits_meta:
+                if bool(fm.get("eaten", True)):
+                    continue
+                slot = int(fm["slot"])
+                fr = self.world.prim_data[0, slot]
+                if (int(fr[11].item() + 0.5) & FLAG_VISIBLE) == 0:
+                    continue
+                d3 = math.sqrt(
+                    (marm.pos[0] - float(fr[1].item())) ** 2
+                    + (hand_y - float(fr[2].item())) ** 2
+                    + (marm.pos[2] - float(fr[3].item())) ** 2
+                )
+                if d3 < 0.66:
+                    h_prev = float(brain_3d.brain.drives.hunger)
+                    brain_3d.brain.drives.hunger = max(0.0, h_prev - 0.78)
+                    reward += 0.75 + 0.55 * (h_prev * h_prev)
+                    fr[11] = 0.0
+                    fm["eaten"] = True
+                    fm["eaten_by"] = marm.name
+                    fm["eaten_tick"] = int(self._tick)
+                    self._event_tags[idx_m] = "ate_food"
+                    self._credit_prosocial_call(idx_m, "food")
+                    break
+            # Permanent East water stream (never teleports!)
+            if self._drink_cooldowns[idx_m] > 0:
+                self._drink_cooldowns[idx_m] -= 1
+            elif marm.pos[1] < 0.35:
+                for seg in (so + 0, so + 1):
+                    dr = self.world.prim_data[0, seg]
+                    if math.hypot(marm.pos[0] - float(dr[1].item()), marm.pos[2] - float(dr[3].item())) < 0.68:
+                        t_prev = float(brain_3d.brain.drives.thirst)
+                        brain_3d.brain.drives.thirst = max(0.0, t_prev - 0.58)
+                        reward += 0.40 * max(0.25, t_prev)
+                        self._drink_cooldowns[idx_m] = 20
+                        self.drinks_count += 1
+                        if not self._event_tags[idx_m]:
+                            self._event_tags[idx_m] = "drank_water"
+                        self._credit_prosocial_call(idx_m, "drink")
+                        break
+            return reward
         # Fruit (slot 0)
         fr = self.world.prim_data[0, self.slot_objects + 0]
         if math.hypot(marm.pos[0] - float(fr[1].item()), marm.pos[2] - float(fr[3].item())) < 0.58:
@@ -555,6 +877,19 @@ class InteractiveWorld3D:
             dr[1] = self._spawn_rng.uniform(-1.6, 1.6)
             dr[3] = self._spawn_rng.uniform(0.35, 1.8)
         return reward
+
+    def _credit_prosocial_call(self, listener_idx: int, topic: str) -> None:
+        """Award oxytocin-VTA prosocial +RPE to both caller & listener on matching arrival."""
+        for c in list(self._recent_calls):
+            if int(c.get("caller_idx", -1)) == listener_idx:
+                continue
+            if str(c.get("topic", "")) == topic and (self._tick - int(c.get("tick", -999))) <= 55:
+                caller_idx = int(c["caller_idx"])
+                self._rewards[caller_idx] += 0.30
+                self._rewards[listener_idx] += 0.30
+                self.acoustic_coop_hits += 1
+                self._recent_calls.remove(c)
+                break
 
     def _record_dialogue_3d(
         self,
@@ -608,31 +943,77 @@ class InteractiveWorld3D:
         if len(self._attention_log) > 80:
             self._attention_log = self._attention_log[-80:]
 
-    def _emit_grounded_utterance(self, telem: Dict[str, object], word_cache: BitwiseXORInductionCache) -> None:
+    def _emit_grounded_utterance(
+        self,
+        telem: Dict[str, object],
+        word_cache: BitwiseXORInductionCache,
+        *,
+        speaker_idx: int = -1,
+    ) -> None:
         if self.bilateral_v4:
-            from holofield.recursive_language import SequentialResonatorSpeaker
-
             if not hasattr(self, "_res_speaker_3d"):
                 self._res_speaker_3d = SequentialResonatorSpeaker(codec=self.codec_3d)
+            if not hasattr(self, "_res_listener_3d"):
+                self._res_listener_3d = ResonatorListener(self.codec_3d)
             items: List[Tuple[str, str, float]] = [("WHO", "me", 0.7), ("ACT", "see", 0.9)]
+            topic_emit = ""
+            # Scarce lean-day competition: suppress food call when starving & <= 1 fruit left
+            suppress_food = (
+                self.ecological_v45
+                and float(telem.get("hunger", 0.0)) > 0.76
+                and self._active_fruits_remaining() <= 1
+            )
             top = telem.get("top_classes", [])
             if isinstance(top, list):
                 for d in top[:3]:
                     if isinstance(d, dict):
                         nm = str(d.get("name", ""))
                         prob = float(d.get("prob", 0.0))
-                        if nm == "food":
+                        if nm == "food" and not suppress_food:
                             items.append(("ATTR", "red", max(0.5, prob)))
                             items.append(("OBJ", "food", max(0.6, prob)))
+                            topic_emit = topic_emit or "food"
                         elif nm == "drink":
                             items.append(("ATTR", "blue", max(0.5, prob)))
                             items.append(("OBJ", "drink", max(0.6, prob)))
+                            topic_emit = topic_emit or "drink"
+                        elif nm == "switch":
+                            items.append(("OBJ", "switch", max(0.6, prob)))
+                            topic_emit = topic_emit or "switch"
                         elif nm == "door":
                             items.append(("ATTR", "locked", max(0.5, prob)))
                             items.append(("OBJ", "door", max(0.6, prob)))
                         elif nm == "partner":
                             items.append(("WHO", "you", max(0.6, prob)))
+            if self.ecological_v45 and float(telem.get("thermal_discomfort", 0.0)) > 0.25 and bool(telem.get("under_roof", False)):
+                items.append(("WHERE", "inside", 0.7))
+                items.append(("OBJ", "fire", 0.65))
+                topic_emit = topic_emit or "shelter"
             res = self._res_speaker_3d.speak(items, max_tokens=5, lambda_cost=0.10)
+            wave = res.get("wave")
+            if self.ecological_v45 and speaker_idx >= 0 and isinstance(wave, Tensor):
+                self.acoustic_calls_emitted += 1
+                sp_marm = self.marmosets[speaker_idx]
+                if topic_emit:
+                    self._recent_calls.append({"caller_idx": speaker_idx, "topic": topic_emit, "tick": self._tick})
+                    if len(self._recent_calls) > 24:
+                        self._recent_calls = self._recent_calls[-24:]
+                for p_idx, (peer_marm, peer_br) in enumerate(zip(self.marmosets, self.brains_3d)):
+                    if p_idx == speaker_idx or peer_br._is_sleeping:
+                        continue
+                    dx = sp_marm.pos[0] - peer_marm.pos[0]
+                    dz = sp_marm.pos[2] - peer_marm.pos[2]
+                    dist = math.hypot(dx, dz)
+                    aud = math.exp(-0.18 * dist)
+                    ang_to = math.atan2(dx, dz)
+                    rel_bx = math.sin(ang_to - peer_marm.body_yaw)
+                    peer_br.receive_peer_call(
+                        wave,
+                        speaker_name=sp_marm.name,
+                        rel_bearing_x=rel_bx,
+                        audibility=aud,
+                        listener=self._res_listener_3d,
+                    )
             self._record_dialogue_3d(
                 str(telem.get("name", "Marmoset")),
                 str(res["text"]),
@@ -842,6 +1223,13 @@ class InteractiveWorld3D:
         t = self._tick * dt
 
         ws = self.weather_sim.step(dt=dt)
+        if self.ecological_v45:
+            cur_day = self._dawn_day_index()
+            if cur_day != self._last_day_index:
+                self._last_day_index = cur_day
+                self._spawn_daily_fruits(max(0, cur_day))
+            if self._recent_calls:
+                self._recent_calls = [c for c in self._recent_calls if (self._tick - int(c.get("tick", -999))) <= 55]
         if not self._manual_cct:
             self.cct_kelvin = float(ws["cct_kelvin"])  # type: ignore[arg-type]
             sun_e = float(ws["sun_elev"])  # type: ignore[arg-type]
@@ -866,9 +1254,41 @@ class InteractiveWorld3D:
             telems: List[Dict[str, object]] = []
             logged_event = False
             for idx, (marm, br) in enumerate(zip(self.marmosets, self.brains_3d)):
-                under_roof = bool(marm.pos[0] < -0.4 and marm.pos[2] < -0.2)
+                if self.ecological_v45:
+                    under_roof = bool(marm.pos[0] < -1.5 and marm.pos[2] < -1.5)
+                    # Egocentric skin IR radiant warmth gradient from SW hearth (-3.10, -3.10)
+                    hx_d = -3.10 - marm.pos[0]
+                    hz_d = -3.10 - marm.pos[2]
+                    d2_h = hx_d * hx_d + hz_d * hz_d
+                    flux = 1.0 / (1.0 + 0.35 * d2_h)
+                    sy_m, cy_m = math.sin(marm.body_yaw), math.cos(marm.body_yaw)
+                    # Body-frame (right, fwd)
+                    ir_right = (hx_d * cy_m - hz_d * sy_m) * flux
+                    ir_fwd = (hx_d * sy_m + hz_d * cy_m) * flux
+                    huddle_n = sum(
+                        1
+                        for p_i, peer in enumerate(self.marmosets)
+                        if p_i != idx
+                        and (under_roof or br._is_sleeping)
+                        and math.sqrt(
+                            (marm.pos[0] - peer.pos[0]) ** 2
+                            + (marm.pos[1] - peer.pos[1]) ** 2
+                            + (marm.pos[2] - peer.pos[2]) ** 2
+                        )
+                        < 0.82
+                    )
+                    imp = max(0.45 if self._bumpeds[idx] else 0.0, float(self._fall_impulses[idx]))
+                    on_cl = bool(self._on_climbables[idx])
+                    ev_tag = str(self._event_tags[idx])
+                    th_grad = (ir_right, ir_fwd)
+                else:
+                    under_roof = bool(marm.pos[0] < -0.4 and marm.pos[2] < -0.2)
+                    imp = 0.45 if self._bumpeds[idx] else 0.0
+                    huddle_n = 0
+                    on_cl = False
+                    ev_tag = ""
+                    th_grad = (0.0, 0.0)
                 amb_t = self.weather_sim.ambient_temp_for(under_roof)
-                imp = 0.45 if self._bumpeds[idx] else 0.0
                 hint = self._query_schema_hint(br)
                 tx = br.perceive_and_act(
                     self._eyes_l[idx], self._eyes_r[idx], self._vels[idx],
@@ -882,6 +1302,12 @@ class InteractiveWorld3D:
                     under_roof=under_roof,
                     impact_impulse=imp,
                     day_length_sec=self.day_length_sec,
+                    thermo_grad_ego=th_grad,
+                    on_climbable=on_cl,
+                    vestibular_elev=float(marm.pos[1]),
+                    huddle_neighbors=huddle_n,
+                    event_tag=ev_tag,
+                    proprio_dyaw=float(self._dyaws[idx]),
                 )
                 telems.append(tx)
                 peer = self.marmosets[(idx + 1) % self.troop_size]
@@ -894,6 +1320,8 @@ class InteractiveWorld3D:
                     act_x = str(tx.get("action", "APPROACH_FOOD"))
                     goal_x = "drink" if "DRINK" in act_x else "food"
                     self.schema_compiler.compile_episode(goal_x, "center", False, "normal", act_x, True)
+                    if self.ecological_v45:
+                        br.personal_schemas.compile_episode(goal_x, "center", False, "normal", act_x, True)
                 act_s = str(tx.get("action", ""))
                 if act_s != self._last_actions[idx] or self._bumpeds[idx] or self._rewards[idx] > 0.1 or (self._tick % 6 == 0):
                     ev = "eat" if self._rewards[idx] > 0.1 else ("bump" if self._bumpeds[idx] else ("switch" if act_s != self._last_actions[idx] else ""))
@@ -906,7 +1334,7 @@ class InteractiveWorld3D:
                 slot_mod = self.troop_size * 12
                 for idx in range(self.troop_size):
                     if self._rewards[idx] > 0.1 or (self._tick % slot_mod == idx * 12 + 1):
-                        self._emit_grounded_utterance(telems[idx], self.word_caches[idx])
+                        self._emit_grounded_utterance(telems[idx], self.word_caches[idx], speaker_idx=idx)
                         emitted_utt = True
                         break
             if logged_event or emitted_utt:
@@ -1165,8 +1593,16 @@ class InteractiveWorld3D:
             "vision3d_trained": self.vision3d_weights_loaded,
             "motor3d_trained": self.motor3d_weights_loaded,
             "troop_size": self.troop_size,
+            "ecological_v45": self.ecological_v45,
             "eye_size": self.eye_size,
             "selected_eye_idx": self.selected_eye_idx,
+            "active_fruits_remaining": self._active_fruits_remaining(),
+            "switches_triggered": self.switches_triggered,
+            "tree_climbs": self.tree_climbs,
+            "drinks_count": self.drinks_count,
+            "falls_count": self.falls_count,
+            "acoustic_calls_emitted": self.acoustic_calls_emitted,
+            "acoustic_coop_hits": self.acoustic_coop_hits,
             "troop": troop_list,
             "weather": self.weather_sim.state_dict(),
             "brain_3d_a": self.brain_3d_a.last_telemetry,
@@ -1745,6 +2181,7 @@ def create_3d_portal_server(
     troop_size: int = 2,
     eye_size: int = 32,
     day_length_sec: float = 900.0,
+    ecological_v45: bool | None = None,
 ):
     """Create a zero-dependency private-LAN + CSRF-guarded 3D Observatory Portal server."""
     portal = InteractiveWorld3D(
@@ -1757,6 +2194,7 @@ def create_3d_portal_server(
         troop_size=troop_size,
         eye_size=eye_size,
         day_length_sec=day_length_sec,
+        ecological_v45=ecological_v45,
     )
     world_lock = threading.RLock()
     csrf_token = secrets.token_hex(16)

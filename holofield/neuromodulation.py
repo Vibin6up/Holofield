@@ -109,6 +109,31 @@ class HomeostaticDrives:
         self.hunger = min(1.0, self.hunger + dh)
         self.thirst = min(1.0, self.thirst + dt)
 
+    def step_ecological_metabolism(
+        self,
+        *,
+        dt: float,
+        day_length_sec: float,
+        exertion: float = 0.0,
+        resting: bool = False,
+    ) -> None:
+        """Day-normalized metabolism: each marmoset burns ~0.80 hunger/day (needs ~1 fruit/day)."""
+        d_phase = max(1e-5, float(dt)) / max(10.0, float(day_length_sec))
+        shiver = self.thermal_discomfort()
+        ex = max(0.0, min(1.5, float(exertion)))
+        rest_mult_h = 0.45 if resting else 1.0
+        rest_mult_t = 0.50 if resting else 1.0
+        self.hunger = min(1.0, float(self.hunger) + (0.78 + 0.18 * ex + 0.22 * shiver) * rest_mult_h * d_phase)
+        self.thirst = min(1.0, float(self.thirst) + (0.92 + 0.15 * ex) * rest_mult_t * d_phase)
+
+    def stamina_speed_factor(self) -> float:
+        """Stamina multiplier in [0.45, 1.0] penalizing starvation, thirst, fatigue & cold."""
+        pen_h = 0.22 * max(0.0, (float(self.hunger) - 0.78) / 0.22)
+        pen_t = 0.18 * max(0.0, (float(self.thirst) - 0.82) / 0.18)
+        pen_s = 0.22 * max(0.0, (float(self.sleep_pressure) - 0.80) / 0.20)
+        pen_c = 0.15 * self.thermal_discomfort()
+        return max(0.45, min(1.0, 1.0 - pen_h - pen_t - pen_s - pen_c))
+
     def step_environment(
         self,
         ambient_temp_c: float,
@@ -119,11 +144,16 @@ class HomeostaticDrives:
         impact_impulse: float = 0.0,
         dt: float = 0.08,
         day_length_sec: float = 900.0,
+        huddle_neighbors: int = 0,
+        exertion: float = 0.0,
+        resting: bool = False,
+        ecological_v45: bool = False,
     ) -> Dict[str, float]:
-        """Advance physical thermal, wetness, fall-pain & circadian interoception."""
+        """Advance physical thermal, wetness, fall-pain, fatigue & circadian interoception."""
         dt_f = max(1e-4, float(dt))
         cost_prev = self.extended_drive_cost()
-        self.circadian_phase = (float(self.circadian_phase) + dt_f / max(10.0, float(day_length_sec))) % 1.0
+        d_phase = dt_f / max(10.0, float(day_length_sec))
+        self.circadian_phase = (float(self.circadian_phase) + d_phase) % 1.0
         sun_elev = -math.cos(2.0 * math.pi * self.circadian_phase)
 
         # Wetness rises in open rain/snow and dries fastest under a warm roof (hearth)
@@ -134,20 +164,39 @@ class HomeostaticDrives:
             dry_base = 0.06 if (under_roof and float(ambient_temp_c) >= 22.0) else (0.03 if under_roof else 0.015)
             self.coat_wetness = max(0.0, float(self.coat_wetness) - dry_base * dt_f)
 
-        # Effective temperature feels colder when wet; buffered slightly by metabolic warmth
-        eff_temp = float(ambient_temp_c) - 5.0 * float(self.coat_wetness)
-        relax = 1.0 - math.exp(-0.08 * dt_f)
-        self.body_temp_c = float(self.body_temp_c) + relax * (eff_temp - float(self.body_temp_c))
+        if ecological_v45:
+            # Stronger wet-chill, faster outdoor loss/gain & Callithrix social huddling warmth capped near comfort
+            raw_amb = float(ambient_temp_c) - 7.5 * float(self.coat_wetness)
+            huddle_bonus = 2.8 * min(3, max(0, int(huddle_neighbors)))
+            eff_temp = min(max(raw_amb, float(self.temp_target_c) + 1.0), raw_amb + huddle_bonus)
+            relax = 1.0 - math.exp(-0.22 * dt_f)
+            self.body_temp_c = float(self.body_temp_c) + relax * (eff_temp - float(self.body_temp_c))
+            imp = max(0.0, float(impact_impulse))
+            pain_decay = math.exp((-1.1 if resting else -0.5) * dt_f)
+            self.pain_nociception = float(self.pain_nociception) * pain_decay
+            if imp > 0.35:
+                self.pain_nociception = min(1.0, self.pain_nociception + min(1.0, (imp - 0.35) * 0.72))
+            if resting:
+                clear_rate = 3.4 if under_roof else 2.3
+                self.sleep_pressure = max(0.0, float(self.sleep_pressure) - clear_rate * d_phase)
+            else:
+                ex = max(0.0, min(1.5, float(exertion)))
+                night_add = 0.38 if sun_elev < 0.0 else 0.0
+                gain_rate = 0.68 + 0.30 * ex + 0.22 * self.thermal_discomfort() + night_add
+                self.sleep_pressure = min(1.0, float(self.sleep_pressure) + gain_rate * d_phase)
+        else:
+            # Legacy v4.4 physics preserved identically for backward compatibility
+            eff_temp = float(ambient_temp_c) - 5.0 * float(self.coat_wetness)
+            relax = 1.0 - math.exp(-0.08 * dt_f)
+            self.body_temp_c = float(self.body_temp_c) + relax * (eff_temp - float(self.body_temp_c))
 
-        # Fall/collision nociception (real physical consequence for slips & hard bumps)
-        imp = max(0.0, float(impact_impulse))
-        self.pain_nociception = float(self.pain_nociception) * math.exp(-0.5 * dt_f)
-        if imp > 0.35:
-            self.pain_nociception = min(1.0, self.pain_nociception + min(1.0, (imp - 0.35) * 0.65))
+            imp = max(0.0, float(impact_impulse))
+            self.pain_nociception = float(self.pain_nociception) * math.exp(-0.5 * dt_f)
+            if imp > 0.35:
+                self.pain_nociception = min(1.0, self.pain_nociception + min(1.0, (imp - 0.35) * 0.65))
 
-        # Slightly higher sleep pressure accumulation at night
-        if sun_elev < 0.0:
-            self.sleep_pressure = min(1.0, float(self.sleep_pressure) + 0.0008 * dt_f)
+            if sun_elev < 0.0:
+                self.sleep_pressure = min(1.0, float(self.sleep_pressure) + 0.0008 * dt_f)
 
         cost_curr = self.extended_drive_cost()
         return {
@@ -159,6 +208,7 @@ class HomeostaticDrives:
             "pain_nociception": float(self.pain_nociception),
             "body_temp_c": float(self.body_temp_c),
             "circadian_phase": float(self.circadian_phase),
+            "sun_elev": float(sun_elev),
         }
 
     def as_sanctuary_dict(self) -> Dict[str, float]:
@@ -172,6 +222,13 @@ class HomeostaticDrives:
             "pain_nociception": round(float(self.pain_nociception), 4),
             "circadian_phase": round(float(self.circadian_phase), 4),
         }
+
+
+def convex_homeostatic_rpe(cost_prev: float, cost_curr: float, scale: float = 1.6) -> float:
+    """Convex homeostatic relief reward: scale * (cost_prev^2 - cost_curr^2)."""
+    cp = max(0.0, float(cost_prev))
+    cc = max(0.0, float(cost_curr))
+    return float(scale) * (cp * cp - cc * cc)
 
 
 def compute_vta_rpe(
@@ -257,6 +314,16 @@ class OpALStarGate:
         z = self.zeta if zeta_override is None else max(0.05, min(1.0, float(zeta_override)))
         self.eta_pos = z * self.eta_pos + (1.0 if da_rpe > 0.0 else 0.0)
         self.eta_neg = z * self.eta_neg + (1.0 if da_rpe <= 0.0 else 0.0)
+
+    def relax_toward_baseline(self, rate: float = 0.002) -> None:
+        """Gentle homeostatic elasticity decaying extreme Go/No-Go scars back toward 1.0."""
+        r = max(0.0, min(1.0, float(rate)))
+        if r <= 0.0:
+            return
+        self.go.mul_(1.0 - r).add_(r * 1.0)
+        self.nogo.mul_(1.0 - r).add_(r * 1.0)
+        self.eta_pos = (1.0 - r) * self.eta_pos + r * 2.0
+        self.eta_neg = (1.0 - r) * self.eta_neg + r * 2.0
 
     def apply_ne_reset(self, ne_level: float) -> None:
         """Contract Beta meta-critic & Go/No-Go inertia toward neutral prior on NE spike."""
@@ -773,6 +840,7 @@ class OptionEligibilityRing:
 __all__ = [
     "YagishitaEligibilityTrace",
     "HomeostaticDrives",
+    "convex_homeostatic_rpe",
     "compute_vta_rpe",
     "OpALStarGate",
     "tashiro_rem_survival",

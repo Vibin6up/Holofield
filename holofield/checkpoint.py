@@ -267,8 +267,11 @@ def _restore_brain(brain: MarmosetBrain, data: Dict[str, object]) -> None:
     brain.drives.sleep_pressure = float(dr["sleep_pressure"])  # type: ignore[index]
 
     op = data["opal"]  # type: ignore[assignment]
-    brain.opal.go = _tensor_from_json(op["go"])  # type: ignore[index]
-    brain.opal.nogo = _tensor_from_json(op["nogo"])  # type: ignore[index]
+    go_loaded = _tensor_from_json(op["go"])  # type: ignore[index]
+    nogo_loaded = _tensor_from_json(op["nogo"])  # type: ignore[index]
+    n_op = min(int(brain.opal.go.numel()), int(go_loaded.numel()))
+    brain.opal.go[:n_op].copy_(go_loaded[:n_op])
+    brain.opal.nogo[:n_op].copy_(nogo_loaded[:n_op])
     brain.opal.eta_pos = float(op["eta_pos"])  # type: ignore[index]
     brain.opal.eta_neg = float(op["eta_neg"])  # type: ignore[index]
 
@@ -320,7 +323,10 @@ def _restore_brain(brain: MarmosetBrain, data: Dict[str, object]) -> None:
         if g_name not in brain.ganglia:
             continue
         g = brain.ganglia[g_name]
-        g.state.copy_(_tensor_from_json(gd["state"]))
+        st_l = _tensor_from_json(gd["state"])
+        if st_l.shape != g.state.shape:
+            continue
+        g.state.copy_(st_l)
         g.last_anchor.copy_(_tensor_from_json(gd["last_anchor"]))
         g.slot_state.copy_(_tensor_from_json(gd["slot_state"]))
         g.slot_age.copy_(_tensor_from_json(gd["slot_age"]))
@@ -340,6 +346,24 @@ def _restore_brain(brain: MarmosetBrain, data: Dict[str, object]) -> None:
             g.grad_plasticity_boost.zero_()
         g.cp_state = gd["cp_state"]
         g.maturity = float(gd["maturity"])
+
+    gr_raw = data.get("ganglia_r")
+    if isinstance(gr_raw, dict):
+        for g_name, gd in gr_raw.items():
+            if g_name not in brain.ganglia_r or not isinstance(gd, dict):
+                continue
+            gr = brain.ganglia_r[g_name]
+            st_r = _tensor_from_json(gd["state"])
+            if st_r.shape != gr.state.shape:
+                continue
+            gr.state.copy_(st_r)
+            gr.last_anchor.copy_(_tensor_from_json(gd["last_anchor"]))
+            gr.slot_state.copy_(_tensor_from_json(gd["slot_state"]))
+            gr.slot_age.copy_(_tensor_from_json(gd["slot_age"]))
+            gr.nmda_survival.copy_(_tensor_from_json(gd["nmda_survival"]))
+            with torch.no_grad():
+                gr.j_sparse.copy_(_tensor_from_json(gd["j_sparse"]))
+                gr.w_out.copy_(_tensor_from_json(gd["w_out"]))
 
     from holofield.holon import HolonChannel
 
