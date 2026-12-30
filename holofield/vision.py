@@ -613,16 +613,18 @@ class S2iPCJFBAdapter(nn.Module):
       stage1 (d1, 6x6) --2x2 deconv-> stage0 (d0, 12x12)
     """
 
-    def __init__(self, d0: int = 12, d1: int = 15) -> None:
+    def __init__(self, d0: int = 12, d1: int = 15, seed: int = 91) -> None:
         super().__init__()
         self.d0 = int(d0)
         self.d1 = int(d1)
-        self.pred_2to1 = nn.Conv2d(self.d1, self.d1, kernel_size=1, bias=False)
-        self.pred_1to0 = nn.ConvTranspose2d(self.d1, self.d0, kernel_size=2, stride=2, bias=False)
-        with torch.no_grad():
-            nn.init.eye_(self.pred_2to1.weight.view(self.d1, self.d1))
-            self.pred_2to1.weight.mul_(0.5)
-            nn.init.normal_(self.pred_1to0.weight, mean=0.0, std=0.08)
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(int(seed))
+            self.pred_2to1 = nn.Conv2d(self.d1, self.d1, kernel_size=1, bias=False)
+            self.pred_1to0 = nn.ConvTranspose2d(self.d1, self.d0, kernel_size=2, stride=2, bias=False)
+            with torch.no_grad():
+                nn.init.eye_(self.pred_2to1.weight.view(self.d1, self.d1))
+                self.pred_2to1.weight.mul_(0.5)
+                nn.init.normal_(self.pred_1to0.weight, mean=0.0, std=0.08)
 
     @property
     def fp16_bytes(self) -> int:
@@ -734,33 +736,33 @@ class BinocularS2VisualCortex(nn.Module):
                 seed=seed + 37,
             )
 
-        # Antipodal S^2 readout [mean, amax, -amin] -> 3 * d1 = 45 dims default
-        feat_dim = 3 * d1
-        self.readout = nn.Linear(feat_dim, len(VISION_CLASSES), bias=True)
-        self.door_color_head = nn.Linear(feat_dim, 1, bias=True)
-        self.door_locked_head = nn.Linear(feat_dim, 1, bias=True)
-        self.switch_locked_head = nn.Linear(feat_dim, 1, bias=True)
-        # Unburied 1x1 linear vMF spatial attention readout (128p vs 496p global moment head)
-        self.loc_head = nn.Conv2d(d1, len(VISION_CLASSES), kernel_size=1, bias=True)
+            # Antipodal S^2 readout [mean, amax, -amin] -> 3 * d1 = 45 dims default
+            feat_dim = 3 * d1
+            self.readout = nn.Linear(feat_dim, len(VISION_CLASSES), bias=True)
+            self.door_color_head = nn.Linear(feat_dim, 1, bias=True)
+            self.door_locked_head = nn.Linear(feat_dim, 1, bias=True)
+            self.switch_locked_head = nn.Linear(feat_dim, 1, bias=True)
+            # Unburied 1x1 linear vMF spatial attention readout (128p vs 496p global moment head)
+            self.loc_head = nn.Conv2d(d1, len(VISION_CLASSES), kernel_size=1, bias=True)
 
-        g_lin = torch.linspace(-1.0, 1.0, 6, dtype=torch.float32)
-        gy, gx = torch.meshgrid(g_lin, g_lin, indexing="ij")
-        self.register_buffer("grid_x", gx.contiguous().view(1, 1, 36))
-        self.register_buffer("grid_y", gy.contiguous().view(1, 1, 36))
-        with torch.no_grad():
-            self.readout.weight.zero_()
-            self.readout.bias.fill_(-0.5)
-            self.door_color_head.weight.zero_()
-            self.door_color_head.bias.zero_()
-            self.door_locked_head.weight.zero_()
-            self.door_locked_head.bias.fill_(0.5)
-            self.switch_locked_head.weight.zero_()
-            self.switch_locked_head.bias.fill_(0.5)
-            self.loc_head.weight.normal_(0.0, 0.05)
-            self.loc_head.bias.zero_()
-        self.ipc_adapter: Optional[S2iPCJFBAdapter] = (
-            S2iPCJFBAdapter(d0=d0, d1=d1) if self.enable_ipc_jfb else None
-        )
+            g_lin = torch.linspace(-1.0, 1.0, 6, dtype=torch.float32)
+            gy, gx = torch.meshgrid(g_lin, g_lin, indexing="ij")
+            self.register_buffer("grid_x", gx.contiguous().view(1, 1, 36))
+            self.register_buffer("grid_y", gy.contiguous().view(1, 1, 36))
+            with torch.no_grad():
+                self.readout.weight.zero_()
+                self.readout.bias.fill_(-0.5)
+                self.door_color_head.weight.zero_()
+                self.door_color_head.bias.zero_()
+                self.door_locked_head.weight.zero_()
+                self.door_locked_head.bias.fill_(0.5)
+                self.switch_locked_head.weight.zero_()
+                self.switch_locked_head.bias.fill_(0.5)
+                self.loc_head.weight.normal_(0.0, 0.05)
+                self.loc_head.bias.zero_()
+            self.ipc_adapter: Optional[S2iPCJFBAdapter] = (
+                S2iPCJFBAdapter(d0=d0, d1=d1, seed=int(seed) + 53) if self.enable_ipc_jfb else None
+            )
 
     def infer_fast(
         self,

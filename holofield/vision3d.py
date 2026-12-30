@@ -333,39 +333,39 @@ class BinocularS2VisualCortex3D(nn.Module):
                 seed=seed + 37,
             )
 
-        feat_dim = 3 * d1  # 108 default
-        self.readout = nn.Linear(feat_dim, len(VISION_CLASSES), bias=True)
-        self.depth_head = nn.Linear(feat_dim, 1, bias=True)
-        self.door_color_head = nn.Linear(feat_dim, 1, bias=True)
-        self.door_locked_head = nn.Linear(feat_dim, 1, bias=True)
-        self.switch_locked_head = nn.Linear(feat_dim, 1, bias=True)
-        self.loc_head = nn.Conv2d(d1, len(VISION_CLASSES), kernel_size=1, bias=True)
-        if self.use_centered_born:
-            from holofield.frame_readout import CenteredBornValueReadout
+            feat_dim = 3 * d1  # 108 default
+            self.readout = nn.Linear(feat_dim, len(VISION_CLASSES), bias=True)
+            self.depth_head = nn.Linear(feat_dim, 1, bias=True)
+            self.door_color_head = nn.Linear(feat_dim, 1, bias=True)
+            self.door_locked_head = nn.Linear(feat_dim, 1, bias=True)
+            self.switch_locked_head = nn.Linear(feat_dim, 1, bias=True)
+            self.loc_head = nn.Conv2d(d1, len(VISION_CLASSES), kernel_size=1, bias=True)
+            if self.use_centered_born:
+                from holofield.frame_readout import CenteredBornValueReadout
 
-            self.born_value_head: Optional[CenteredBornValueReadout] = CenteredBornValueReadout(
-                d_in=d1, dtype=torch.float16
-            )
-        else:
-            self.born_value_head = None
+                self.born_value_head: Optional[CenteredBornValueReadout] = CenteredBornValueReadout(
+                    d_in=d1, dtype=torch.float16, seed=int(seed) + 59
+                )
+            else:
+                self.born_value_head = None
 
-        g_lin = torch.linspace(-1.0, 1.0, grid_side, dtype=torch.float32)
-        gy, gx = torch.meshgrid(g_lin, g_lin, indexing="ij")
-        self.register_buffer("grid_x", gx.contiguous().view(1, 1, n_cells))
-        self.register_buffer("grid_y", gy.contiguous().view(1, 1, n_cells))
-        with torch.no_grad():
-            self.readout.weight.normal_(0.0, 0.04)
-            self.readout.bias.fill_(-0.5)
-            self.depth_head.weight.zero_()
-            self.depth_head.bias.zero_()
-            self.door_color_head.weight.zero_()
-            self.door_color_head.bias.zero_()
-            self.door_locked_head.weight.zero_()
-            self.door_locked_head.bias.fill_(0.5)
-            self.switch_locked_head.weight.zero_()
-            self.switch_locked_head.bias.fill_(0.5)
-            self.loc_head.weight.normal_(0.0, 0.05)
-            self.loc_head.bias.zero_()
+            g_lin = torch.linspace(-1.0, 1.0, grid_side, dtype=torch.float32)
+            gy, gx = torch.meshgrid(g_lin, g_lin, indexing="ij")
+            self.register_buffer("grid_x", gx.contiguous().view(1, 1, n_cells))
+            self.register_buffer("grid_y", gy.contiguous().view(1, 1, n_cells))
+            with torch.no_grad():
+                self.readout.weight.normal_(0.0, 0.04)
+                self.readout.bias.fill_(-0.5)
+                self.depth_head.weight.zero_()
+                self.depth_head.bias.zero_()
+                self.door_color_head.weight.zero_()
+                self.door_color_head.bias.zero_()
+                self.door_locked_head.weight.zero_()
+                self.door_locked_head.bias.fill_(0.5)
+                self.switch_locked_head.weight.zero_()
+                self.switch_locked_head.bias.fill_(0.5)
+                self.loc_head.weight.normal_(0.0, 0.05)
+                self.loc_head.bias.zero_()
 
     def fold_triplet_scale_gauge(self) -> None:
         with torch.no_grad():

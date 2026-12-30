@@ -79,22 +79,24 @@ def build_ego_feature_vec(
 class MarmosetMotorPolicy3D(nn.Module):
     """Compact (`909` params = `3,636 B <= 4 KiB`, `0` BN/LN) 3D locomotion actor-critic."""
 
-    def __init__(self, in_dim: int = 18, hidden_dim: int = 28, n_actions: int = 8) -> None:
+    def __init__(self, in_dim: int = 18, hidden_dim: int = 28, n_actions: int = 8, seed: int = 303) -> None:
         super().__init__()
         self.in_dim = int(in_dim)
         self.hidden_dim = int(hidden_dim)
         self.n_actions = int(n_actions)
-        self.fc1 = nn.Linear(self.in_dim, self.hidden_dim, bias=True)
-        self.act_head = nn.Linear(self.hidden_dim, self.n_actions, bias=True)
-        self.motor_head = nn.Linear(self.hidden_dim, 4, bias=True)
-        self.val_head = nn.Linear(self.hidden_dim, 1, bias=True)
-        self.log_std = nn.Parameter(torch.full((4,), -1.15, dtype=torch.float32))
-        with torch.no_grad():
-            self.act_head.weight.mul_(0.15)
-            self.motor_head.weight.mul_(0.15)
-            self.motor_head.bias.zero_()
-            self.val_head.weight.mul_(0.15)
-            self.val_head.bias.zero_()
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(int(seed))
+            self.fc1 = nn.Linear(self.in_dim, self.hidden_dim, bias=True)
+            self.act_head = nn.Linear(self.hidden_dim, self.n_actions, bias=True)
+            self.motor_head = nn.Linear(self.hidden_dim, 4, bias=True)
+            self.val_head = nn.Linear(self.hidden_dim, 1, bias=True)
+            self.log_std = nn.Parameter(torch.full((4,), -1.15, dtype=torch.float32))
+            with torch.no_grad():
+                self.act_head.weight.mul_(0.15)
+                self.motor_head.weight.mul_(0.15)
+                self.motor_head.bias.zero_()
+                self.val_head.weight.mul_(0.15)
+                self.val_head.bias.zero_()
 
     @property
     def param_count(self) -> int:

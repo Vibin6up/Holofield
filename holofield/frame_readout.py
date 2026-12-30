@@ -24,7 +24,7 @@ Addresses:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -189,10 +189,15 @@ def dual_uniform_centered_born_pool(x: Tensor, phi: Tensor) -> Tuple[Tensor, Ten
 class CenteredBornValueReadout(nn.Module):
     """Compact (< 256 B in FP16 for D <= 63) dual uniform + centered-Born value/EFE readout."""
 
-    def __init__(self, d_in: int = 36, dtype: torch.dtype = torch.float16) -> None:
+    def __init__(self, d_in: int = 36, dtype: torch.dtype = torch.float16, seed: Optional[int] = None) -> None:
         super().__init__()
         self.d_in = int(d_in)
-        self.proj = nn.Linear(2 * self.d_in, 1, bias=True).to(dtype=dtype)
+        if seed is not None:
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(int(seed))
+                self.proj = nn.Linear(2 * self.d_in, 1, bias=True).to(dtype=dtype)
+        else:
+            self.proj = nn.Linear(2 * self.d_in, 1, bias=True).to(dtype=dtype)
         with torch.no_grad():
             self.proj.weight.zero_()
             self.proj.bias.zero_()

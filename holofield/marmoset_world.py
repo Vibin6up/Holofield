@@ -1327,24 +1327,25 @@ class DualMarmosetWorld:
                 event = "NEW_FORAGE_CYCLE"
 
         # Optional frozen LLM / Qwen advisor wake gate (MDL-gated, quarantined as LLM_PROPOSAL)
-        if event in ("DOOR_UNLOCKED_COOP", "COOP_BARTER") or "ACTIVATED COOP SWITCH" in (
-            self.milestones[-1]["text"] if self.milestones else ""
-        ):
+        if event in ("DOOR_UNLOCKED_COOP", "COOP_BARTER", "COOP_SWITCH_OPEN"):
             self._ticks_since_progress = 0
             if self.llm_bridge.cfg.enabled:
-                lex_h = br.holons.get("LexicalSemanticHolon")
-                if lex_h is not None:
-                    cert_res = self.llm_bridge.verify_and_certify_latest(
-                        lex_h,
-                        delta_surprise=0.85,
-                        step=t,
-                        ledger=br.evidence_ledger,
-                        agent_name=br.name,
-                    )
-                    if cert_res.get("certified"):
-                        self.milestones.append({"step": t, "text": f"{br.name} ADVISOR PROPOSAL CERTIFIED -> MATURE_ANCHOR"})
-                        if len(self.milestones) > 100:
-                            self.milestones = self.milestones[-100:]
+                for cert_br in (self.brain_a, self.brain_b):
+                    lex_h = cert_br.holons.get("LexicalSemanticHolon")
+                    if lex_h is not None:
+                        cert_res = self.llm_bridge.verify_and_certify_latest(
+                            lex_h,
+                            delta_surprise=0.85,
+                            step=t,
+                            ledger=cert_br.evidence_ledger,
+                            agent_name=cert_br.name,
+                        )
+                        if cert_res.get("certified"):
+                            self.milestones.append(
+                                {"step": t, "text": f"{cert_br.name} ADVISOR PROPOSAL CERTIFIED -> MATURE_ANCHOR"}
+                            )
+                            if len(self.milestones) > 100:
+                                self.milestones = self.milestones[-100:]
         else:
             self._ticks_since_progress += 1
         if self.llm_bridge.cfg.enabled:
