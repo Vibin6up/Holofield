@@ -25,7 +25,7 @@ All code here is implemented clean-room from first principles in pure PyTorch (C
 from __future__ import annotations
 
 import math
-from typing import Iterable, Literal, Optional
+from typing import Iterable, Literal, Optional, Sequence
 
 import torch
 import torch.nn as nn
@@ -34,6 +34,16 @@ from torch import Tensor
 _NS5_A = 3.4445
 _NS5_B = -4.7750
 _NS5_C = 2.0315
+
+# Amsel et al. (ICLR 2026) 6-step BF16-safe Polar Express minimax quintic coefficients
+POLAR_EXPRESS_6STEP_COEFFS: tuple[tuple[float, float, float], ...] = (
+    (8.28721201814563, -23.595886519098837, 17.300387312530933),
+    (4.107059111542203, -2.9478499167379106, 0.5448431082926601),
+    (3.9486908534822946, -2.908902115962949, 0.5518191394370137),
+    (3.3184196573706015, -2.488488024314874, 0.51004894012372),
+    (2.300652019954817, -1.6689039845747493, 0.4188073119525673),
+    (1.891301407787398, -1.2679958271945868, 0.37680408948524835),
+)
 
 
 def pack_to_dense_unitary(xy: Tensor) -> Tensor:
@@ -101,6 +111,223 @@ def zp_ns5_packed(a_xy: Tensor, steps: int = 5, eps: float = 1e-7) -> Tensor:
         poly = _NS5_B * xxt + _NS5_C * xxt2
         x = _NS5_A * x + complex_mm_packed(poly, x)
     return _skew_hermitian_proj_packed(x)
+
+
+def zp_polar_express_packed(
+    a_xy: Tensor,
+    coeffs: Sequence[tuple[float, float, float]] = POLAR_EXPRESS_6STEP_COEFFS,
+    safety_scale: float = 1.01,
+    eps: float = 1e-7,
+) -> Tensor:
+    """6-step Polar Express Horner minimax polar normalization on skew-Hermitian packed A."""
+    frob = torch.sqrt(2.0 * (a_xy * a_xy).sum(dim=(1, 2, 3), keepdim=True)).clamp_min(eps)
+    s_fac = float(safety_scale)
+    x = a_xy / (s_fac * frob)
+    for step_idx, (a_c, b_c, c_c) in enumerate(coeffs):
+        s = (1.0 / s_fac) if step_idx > 0 else 1.0
+        a_e = float(a_c) * s
+        b_e = float(b_c) * (s ** 3)
+        c_e = float(c_c) * (s ** 5)
+        xxt = complex_mm_packed(x, complex_conj_t_packed(x))
+        xxt2 = complex_mm_packed(xxt, xxt)
+        poly = b_e * xxt + c_e * xxt2
+        x = a_e * x + complex_mm_packed(poly, x)
+    return _skew_hermitian_proj_packed(x)
+
+
+def philox4x32_10_u32(
+    numel: int,
+    *,
+    seed: int = 20261230,
+    step: int = 0,
+    offset: int = 0,
+    device: torch.device | str = "cpu",
+) -> Tensor:
+    """Vectorized counter-based 10-round Philox-4x32 PRNG returning uint32 values stored in int64."""
+    n = max(0, int(numel))
+    if n == 0:
+        return torch.empty((0,), dtype=torch.int64, device=device)
+    n_quads = (n + 3) // 4
+    mask32 = 0xFFFFFFFF
+    c0 = torch.arange(n_quads, dtype=torch.int64, device=device) & mask32
+    c1 = torch.full((n_quads,), int(step) & mask32, dtype=torch.int64, device=device)
+    c2 = torch.full((n_quads,), int(offset) & mask32, dtype=torch.int64, device=device)
+    c3 = torch.full((n_quads,), 0x12345678, dtype=torch.int64, device=device)
+    k0 = int(seed) & mask32
+    k1 = (int(seed) >> 32) & mask32
+    for _ in range(10):
+        p0 = c0 * 0xD2511F53
+        p1 = c2 * 0xCD9E8D57
+        lo0 = p0 & mask32
+        hi0 = (p0 >> 32) & mask32
+        lo1 = p1 & mask32
+        hi1 = (p1 >> 32) & mask32
+        c0, c1, c2, c3 = (hi1 ^ c1 ^ k0) & mask32, lo1, (hi0 ^ c3 ^ k1) & mask32, lo0
+        k0 = (k0 + 0x9E3779B9) & mask32
+        k1 = (k1 + 0xBB67AE85) & mask32
+    return torch.stack((c0, c1, c2, c3), dim=-1).reshape(-1)[:n]
+
+
+def philox_stochastic_round_bf16(
+    x: Tensor,
+    *,
+    seed: int = 20261230,
+    step: int = 0,
+    offset: int = 0,
+) -> Tensor:
+    """Unbiased Philox-4x32-10 stochastic rounding FP32 -> BF16 (Theorem 2.3)."""
+    xf = x.to(dtype=torch.float32).contiguous()
+    r32 = philox4x32_10_u32(
+        xf.numel(), seed=seed, step=step, offset=offset, device=xf.device
+    ).reshape(xf.shape)
+    r16 = (r32 >> 16) & 0xFFFF
+    bits = xf.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    sign = bits & 0x80000000
+    mag = bits & 0x7FFFFFFF
+    is_finite_nz = (mag < 0x7F800000) & (mag > 0)
+    # Round finite magnitude probabilistically and clamp below Inf (0x7F7F0000)
+    sr_mag = ((mag + r16) & 0x7FFF0000).clamp_max(0x7F7F0000)
+    out_bits = torch.where(is_finite_nz, sign | sr_mag, bits & 0xFFFF0000)
+    return out_bits.to(torch.int32).view(torch.float32).to(torch.bfloat16)
+
+
+def bf16_fma_spinor_norm_polish(q: Tensor) -> Tensor:
+    """Single-pass zero-SFU FMA unit-sphere Newton polish: q <- q * (1.5 - 0.5 * ||q||^2)."""
+    qf = q.to(dtype=torch.float32)
+    nsq = (qf * qf).sum(dim=-1, keepdim=True)
+    scale = torch.addcmul(torch.full_like(nsq, 1.5), nsq, torch.full_like(nsq, -0.5))
+    return (qf * scale).to(dtype=q.dtype)
+
+
+def audit_bf16_spinor_loop_polish(
+    n_spinors: int = 4096,
+    loops: int = 64,
+    bias_step: float = 1.008,
+    seed: int = 20261230,
+    device: torch.device | str = "cpu",
+) -> dict[str, float]:
+    """Run R-loop BF16 Cayley rotation drift test comparing raw vs. 1-pass FMA norm polish."""
+    from holofield.spinor_math import cayley_su2, quat_mul
+
+    dev = torch.device(device)
+    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+    q0 = torch.randn((int(n_spinors), 4), generator=gen, dtype=torch.float32).to(dev)
+    q0 = q0 / q0.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+    w_rot = torch.tensor([0.08, -0.06, 0.05], dtype=torch.float32, device=dev)
+    r_bf16 = cayley_su2(w_rot).to(torch.bfloat16).expand(int(n_spinors), 4)
+    s_raw = q0.to(torch.bfloat16)
+    s_pol = q0.to(torch.bfloat16)
+    bs = float(bias_step)
+    with torch.no_grad():
+        for _ in range(int(loops)):
+            s_raw = (quat_mul(r_bf16.float(), s_raw.float()) * bs).to(torch.bfloat16)
+            s_step = (quat_mul(r_bf16.float(), s_pol.float()) * bs).to(torch.bfloat16)
+            s_pol = bf16_fma_spinor_norm_polish(s_step)
+    err_raw = float((s_raw.float().norm(dim=-1) - 1.0).abs().max().item())
+    err_pol = float((s_pol.float().norm(dim=-1) - 1.0).abs().max().item())
+    return {
+        "err_raw": err_raw,
+        "err_polished": err_pol,
+        "loops": float(loops),
+        "n_spinors": float(n_spinors),
+        "passed": 1.0 if (err_raw > 0.25 and err_pol < 0.015) else 0.0,
+    }
+
+
+def self_correcting_bf16_inv_sqrt(
+    a_spd: Tensor,
+    steps: int = 4,
+    eps: float = 1e-12,
+) -> Tensor:
+    """BF16-safe self-correcting symmetric residual inverse-sqrt A^{-1/2} (G = Z^T A Z).
+
+    Uses quintic inverse-root polynomial p(G) = (15 I - 10 G + 3 G^2) / 8 obeying
+    64 - g*(15 - 10g + 3g^2)^2 = (1 - g)^3 * (64 - 33g + 9g^2) with exact re-anchored symmetry.
+    """
+    orig_dtype = a_spd.dtype
+    af = a_spd.to(dtype=torch.float32)
+    a_sym = 0.5 * (af + af.transpose(-1, -2))
+    d = int(a_sym.shape[-1])
+    eye_f32 = torch.eye(d, dtype=torch.float32, device=a_sym.device)
+    frob = torch.linalg.norm(a_sym, ord="fro", dim=(-2, -1)).clamp_min(eps)
+    inf_ub = a_sym.abs().sum(dim=-1).max(dim=-1).values.clamp_min(eps)
+    safe_ub = torch.minimum(inf_ub, frob)
+    # 4-step deterministic SVD-free power iteration for tight spectral scaling
+    v0 = torch.linspace(0.5, 1.5, d, dtype=torch.float32, device=a_sym.device)
+    v = (v0 / v0.norm().clamp_min(eps)).expand(*a_sym.shape[:-2], d).unsqueeze(-1)
+    for _ in range(4):
+        av = torch.matmul(a_sym, v)
+        vn = torch.linalg.norm(av, dim=-2, keepdim=True).clamp_min(eps)
+        v = av / vn
+    lam_rayleigh = torch.matmul(v.transpose(-1, -2), torch.matmul(a_sym, v)).squeeze(-1).squeeze(-1)
+    lam_est = torch.maximum(lam_rayleigh, frob / math.sqrt(max(float(d), 1.0)))
+    alpha = torch.minimum(1.35 / lam_est.clamp_min(eps), 1.95 / safe_ub)
+    alpha_view = alpha.unsqueeze(-1).unsqueeze(-1)
+
+    a_bf = (alpha_view * a_sym).to(torch.bfloat16)
+    z_bf = eye_f32.expand_as(a_sym).to(torch.bfloat16)
+    for _ in range(max(1, int(steps))):
+        g_res = torch.matmul(z_bf.transpose(-1, -2), torch.matmul(a_bf, z_bf)).to(torch.float32)
+        g_sym = 0.5 * (g_res + g_res.transpose(-1, -2))
+        p_g = (15.0 * eye_f32 - 10.0 * g_sym + 3.0 * torch.matmul(g_sym, g_sym)) * 0.125
+        z_bf = torch.matmul(z_bf.to(torch.float32), p_g).to(torch.bfloat16)
+    zf = z_bf.to(dtype=torch.float32)
+    z_out = 0.5 * (zf + zf.transpose(-1, -2)) * torch.sqrt(alpha_view)
+    return z_out.to(dtype=orig_dtype)
+
+
+def polar_express_bf16(
+    mat: Tensor,
+    *,
+    coeffs: Sequence[tuple[float, float, float]] = POLAR_EXPRESS_6STEP_COEFFS,
+    mp_soft_floor: float = 0.0,
+    safety_scale: float = 1.01,
+    eps: float = 1e-7,
+) -> Tensor:
+    """6-step BF16 Polar Express Horner minimax polar factor with optional MP soft-polar floor."""
+    orig_dtype = mat.dtype
+    mf = mat.to(dtype=torch.float32)
+    transposed = int(mf.shape[-2]) > int(mf.shape[-1])
+    if transposed:
+        mf = mf.transpose(-1, -2)
+    m, n = int(mf.shape[-2]), int(mf.shape[-1])
+    eye_f32 = torch.eye(m, dtype=torch.float32, device=mf.device)
+    frob = torch.linalg.norm(mf, ord="fro", dim=(-2, -1), keepdim=True).clamp_min(eps)
+    s_fac = max(1.0, float(safety_scale))
+    mp_eta = max(0.0, float(mp_soft_floor))
+    if mp_eta <= 0.0:
+        xk = (mf / (s_fac * frob)).to(torch.bfloat16)
+        for step_idx, (a_c, b_c, c_c) in enumerate(coeffs):
+            # Per-step Amsel safety cushion (s_fac) prevents BF16 rounding overshoot across the polynomial shoulder;
+            # intermediate matmuls accumulate in FP32 (matching BF16 Tensor Core MMA) before rounding xk to BF16.
+            s = (1.0 / s_fac) if step_idx > 0 else 1.0
+            a_e = float(a_c) * s
+            b_e = float(b_c) * (s ** 3)
+            c_e = float(c_c) * (s ** 5)
+            xf = xk.to(dtype=torch.float32)
+            yk = torch.matmul(xf, xf.transpose(-1, -2))
+            hk = a_e * eye_f32 + torch.matmul(yk, b_e * eye_f32 + c_e * yk)
+            xk = torch.matmul(hk, xf).to(torch.bfloat16)
+    else:
+        gamma = float(m) / max(float(n), 1.0)
+        sigma_mp = mp_eta * 0.5 * (1.0 + math.sqrt(gamma)) * (frob / math.sqrt(max(float(m), 1.0)))
+        c_norm = s_fac * torch.sqrt(frob * frob + float(m) * sigma_mp * sigma_mp).clamp_min(eps)
+        xk = (mf / c_norm).to(torch.bfloat16)
+        sk = ((sigma_mp / c_norm) * eye_f32).to(torch.bfloat16)
+        for step_idx, (a_c, b_c, c_c) in enumerate(coeffs):
+            s = (1.0 / s_fac) if step_idx > 0 else 1.0
+            a_e = float(a_c) * s
+            b_e = float(b_c) * (s ** 3)
+            c_e = float(c_c) * (s ** 5)
+            xf = xk.to(dtype=torch.float32)
+            sf = sk.to(dtype=torch.float32)
+            yk = torch.matmul(xf, xf.transpose(-1, -2)) + torch.matmul(sf, sf.transpose(-1, -2))
+            hk = a_e * eye_f32 + torch.matmul(yk, b_e * eye_f32 + c_e * yk)
+            xk = torch.matmul(hk, xf).to(torch.bfloat16)
+            sk = torch.matmul(hk, sf).to(torch.bfloat16)
+    if transposed:
+        xk = xk.transpose(-1, -2)
+    return xk.to(dtype=orig_dtype)
 
 
 def _identity_packed(k: int, n: int, *, device: torch.device, dtype: torch.dtype) -> Tensor:
@@ -250,6 +477,9 @@ class SpinorMuon(torch.optim.Optimizer):
         reproject_every: int = 32,
         grad_scale: float = 0.5,
         ns_steps: int = 5,
+        use_polar_express: bool = False,
+        stochastic_round_bf16: bool = False,
+        philox_seed: int = 20261230,
     ) -> None:
         defaults = dict(
             lr=float(lr),
@@ -259,6 +489,9 @@ class SpinorMuon(torch.optim.Optimizer):
             reproject_every=int(reproject_every),
             grad_scale=float(grad_scale),
             ns_steps=int(ns_steps),
+            use_polar_express=bool(use_polar_express),
+            stochastic_round_bf16=bool(stochastic_round_bf16),
+            philox_seed=int(philox_seed),
         )
         super().__init__(params, defaults)
 
@@ -276,8 +509,11 @@ class SpinorMuon(torch.optim.Optimizer):
             rep_every = int(group["reproject_every"])
             g_scale = float(group["grad_scale"])
             ns_steps = int(group["ns_steps"])
+            use_pe = bool(group.get("use_polar_express", False))
+            sr_bf16 = bool(group.get("stochastic_round_bf16", False))
+            philox_seed = int(group.get("philox_seed", 20261230))
 
-            for p in group["params"]:
+            for p_idx, p in enumerate(group["params"]):
                 if p.grad is None:
                     continue
                 g = p.grad.detach()
@@ -299,7 +535,7 @@ class SpinorMuon(torch.optim.Optimizer):
 
                     w_fp32 = p.data.to(dtype=torch.float32)
                     a_tan = tangent_project_packed(m_eff, w_fp32, grad_scale=g_scale)
-                    a_hat = zp_ns5_packed(a_tan, steps=ns_steps)
+                    a_hat = zp_polar_express_packed(a_tan) if use_pe else zp_ns5_packed(a_tan, steps=ns_steps)
                     if retraction == "cayley":
                         w_new = cayley_retract_packed(a_hat, w_fp32, step_size=lr)
                     else:
@@ -307,28 +543,44 @@ class SpinorMuon(torch.optim.Optimizer):
                         w_new = complex_mm_packed(step_mat, w_fp32)
                     if rep_every > 0 and (step_idx % rep_every == 0):
                         w_new = reproject_cubic_ns_packed(w_new, steps=2)
-                    p.data.copy_(w_new.to(dtype=p.dtype))
+                    if sr_bf16 and p.dtype == torch.bfloat16:
+                        p.data.copy_(philox_stochastic_round_bf16(w_new, seed=philox_seed, step=step_idx, offset=p_idx))
+                    else:
+                        p.data.copy_(w_new.to(dtype=p.dtype))
                 else:
                     # Lightweight single-buffer momentum SGD fallback for non-unitary params
                     if len(state) == 0:
                         state["step"] = 0
                         state["momentum_fp16"] = torch.zeros_like(p, dtype=torch.float16)
-                    state["step"] = int(state["step"]) + 1
+                    step_idx = int(state["step"]) + 1
+                    state["step"] = step_idx
                     b_fp32 = state["momentum_fp16"].to(dtype=torch.float32)
                     g_fp32 = g.to(dtype=torch.float32)
                     b_fp32.mul_(beta).add_(g_fp32, alpha=1.0 - beta)
                     state["momentum_fp16"].copy_(b_fp32.to(dtype=torch.float16))
-                    p.data.add_(b_fp32.to(dtype=p.dtype), alpha=-lr)
+                    if sr_bf16 and p.dtype == torch.bfloat16:
+                        w_next = p.data.to(dtype=torch.float32) - lr * b_fp32
+                        p.data.copy_(philox_stochastic_round_bf16(w_next, seed=philox_seed, step=step_idx, offset=p_idx))
+                    else:
+                        p.data.add_(b_fp32.to(dtype=p.dtype), alpha=-lr)
         return loss
 
 
 __all__ = [
+    "POLAR_EXPRESS_6STEP_COEFFS",
     "pack_to_dense_unitary",
     "packed_unitary_matmul",
     "complex_mm_packed",
     "complex_conj_t_packed",
     "tangent_project_packed",
     "zp_ns5_packed",
+    "zp_polar_express_packed",
+    "philox4x32_10_u32",
+    "philox_stochastic_round_bf16",
+    "bf16_fma_spinor_norm_polish",
+    "audit_bf16_spinor_loop_polish",
+    "self_correcting_bf16_inv_sqrt",
+    "polar_express_bf16",
     "expm_paterson_stockmeyer_packed",
     "cayley_retract_packed",
     "reproject_cubic_ns_packed",
@@ -363,12 +615,47 @@ def mp2s_half_power_step(
     damp: float = 1e-2,
     soft_stiefel_wq: float = 0.0,
     is_wq: bool = False,
+    use_bf16_polar_express: bool = False,
+    mp_soft_floor: float = 0.0,
+    stochastic_round_bf16: bool = False,
+    philox_seed: int = 20261230,
+    philox_step: int = 0,
 ) -> Tensor:
     """Clean-room MP-2S(p=1/2) whitened matrix-polar step with Moonlight RMS scaling c_rms=0.45.
 
     Applies Soft-Stiefel orthogonality regularization strictly when is_wq=True.
+    Optionally uses BF16 self-correcting symmetric residual inverse-sqrt, 6-step
+    Polar Express Horner minimax coefficients with Marchenko-Pastur soft-polar noise
+    floor, and unbiased Philox-4x32-10 stochastic rounding.
     """
     orig_dtype = w.dtype
+    if use_bf16_polar_express:
+        wf = w.to(dtype=torch.float32)
+        gf = grad.to(dtype=torch.float32)
+        d_out, d_in = int(wf.shape[-2]), int(wf.shape[-1])
+        c_cov = (gf @ gf.transpose(-1, -2)) / max(float(d_in), 1.0) + float(damp) * torch.eye(
+            d_out, dtype=torch.float32, device=wf.device
+        )
+        l_cov = (gf.transpose(-1, -2) @ gf) / max(float(d_out), 1.0) + float(damp) * torch.eye(
+            d_in, dtype=torch.float32, device=wf.device
+        )
+        bf_steps = min(max(int(ns_steps), 1), 6)
+        p_l = self_correcting_bf16_inv_sqrt(c_cov, steps=bf_steps)
+        p_r = self_correcting_bf16_inv_sqrt(l_cov, steps=bf_steps)
+        m_wh = (p_l.to(torch.bfloat16) @ gf.to(torch.bfloat16) @ p_r.to(torch.bfloat16)).float()
+        x = polar_express_bf16(m_wh, mp_soft_floor=mp_soft_floor).float()
+        u_pol = p_l @ x @ p_r
+        u_rms = torch.sqrt((u_pol * u_pol).mean()).clamp_min(1e-12)
+        step_mat = (u_pol / u_rms) * float(c_rms)
+        w_next = wf - float(lr) * step_mat
+        if is_wq and float(soft_stiefel_wq) > 0.0:
+            eye_in = torch.eye(d_in, dtype=torch.float32, device=wf.device)
+            stiefel_grad = w_next @ (w_next.transpose(-1, -2) @ w_next - eye_in)
+            w_next = w_next - float(lr) * float(soft_stiefel_wq) * stiefel_grad
+        if stochastic_round_bf16:
+            return philox_stochastic_round_bf16(w_next, seed=philox_seed, step=philox_step)
+        return w_next.to(dtype=orig_dtype)
+
     wf = w.to(dtype=torch.float64)
     gf = grad.to(dtype=torch.float64)
     d_out, d_in = int(wf.shape[-2]), int(wf.shape[-1])
@@ -396,4 +683,6 @@ def mp2s_half_power_step(
         eye_in = torch.eye(d_in, dtype=torch.float64, device=wf.device)
         stiefel_grad = w_next @ (w_next.transpose(-1, -2) @ w_next - eye_in)
         w_next = w_next - float(lr) * float(soft_stiefel_wq) * stiefel_grad
+    if stochastic_round_bf16:
+        return philox_stochastic_round_bf16(w_next, seed=philox_seed, step=philox_step)
     return w_next.to(dtype=orig_dtype)

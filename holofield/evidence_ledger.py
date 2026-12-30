@@ -162,6 +162,7 @@ class EvidenceLedger:
         self._total_count: int = 0
         self._verified_len: int = 0
         self._verified_tip_hash: str = GENESIS_HASH
+        self._pre_tick_log_priors: Dict[str, Tuple[int, Tensor]] = {}
         if self.path is not None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             if self.path.exists():
@@ -486,6 +487,64 @@ class EvidenceLedger:
             collinear_eta=collinear_eta,
         )
 
+    def retain_pre_tick_log_prior(
+        self,
+        channel: str,
+        log_prior_pt: Tensor | Sequence[float] | float,
+        *,
+        step: int = 0,
+    ) -> Tensor:
+        """Retain pre-tick log-prior p_t so exact sensory surprise q_t - p_t stays identifiable."""
+        pt = torch.as_tensor(log_prior_pt, dtype=torch.float64).detach().clone()
+        self._pre_tick_log_priors[str(channel)] = (int(step), pt)
+        return pt
+
+    def get_retained_log_prior(self, channel: str) -> Optional[Tensor]:
+        entry = self._pre_tick_log_priors.get(str(channel))
+        return None if entry is None else entry[1].clone()
+
+    def evaluate_sensory_surprise(
+        self,
+        channel: str,
+        log_posterior_qt: Tensor | Sequence[float] | float,
+        *,
+        log_prior_pt: Optional[Tensor | Sequence[float] | float] = None,
+        record_observation: bool = False,
+        step: int = 0,
+        source_tag: str = "SELF_PERCEPT",
+        event_boundary_id: int | None = None,
+        rns_residue: Sequence[int] = (),
+        wave_phase: str = "ENCODE",
+    ) -> Dict[str, object]:
+        """Recover exact sensory surprise q_t - p_t using retained pre-tick log-prior p_t."""
+        key = str(channel)
+        if log_prior_pt is None:
+            entry = self._pre_tick_log_priors.get(key)
+            if entry is None:
+                raise KeyError(f"No retained pre-tick log-prior p_t for channel {key!r}")
+            pt = entry[1]
+        else:
+            pt = torch.as_tensor(log_prior_pt, dtype=torch.float64).detach()
+        res = compute_prior_likelihood_surprise(pt, log_posterior_qt)
+        if record_observation:
+            payload: Dict[str, object] = {
+                "channel": key,
+                "log_prior_pt": res["log_prior_pt"].reshape(-1).tolist(),  # type: ignore[union-attr]
+                "log_posterior_qt": res["log_posterior_qt"].reshape(-1).tolist(),  # type: ignore[union-attr]
+                "sensory_surprise": res["sensory_surprise"].reshape(-1).tolist(),  # type: ignore[union-attr]
+                "l2_surprise": res["l2_surprise"],
+            }
+            rec = self.append_observation(
+                step=step,
+                payload=payload,
+                source_tag=source_tag,
+                event_boundary_id=event_boundary_id,
+                rns_residue=rns_residue,
+                wave_phase=wave_phase,
+            )
+            res["record"] = rec
+        return res
+
 
 @dataclass(frozen=True)
 class WitnessLeverPoint:
@@ -594,4 +653,28 @@ __all__ = [
     "reward_orthogonal_witness_lock",
     "WitnessLeverPoint",
     "steiner_witness_lever_residual",
+    "compute_prior_likelihood_surprise",
 ]
+
+
+def compute_prior_likelihood_surprise(
+    log_prior_pt: Tensor | Sequence[float] | float,
+    log_posterior_qt: Tensor | Sequence[float] | float,
+) -> Dict[str, object]:
+    """Recover exact sensory surprise d_t = q_t - p_t from pre-tick log-prior p_t & posterior q_t.
+
+    Resolves COLLAPSE-IDENTIFIABILITY-001 non-identifiability where distinct (p, d) pairs
+    (e.g. (3, -1) and (1, +1)) overwrite into the identical collapsed posterior q = 2.
+    """
+    pt = torch.as_tensor(log_prior_pt, dtype=torch.float64).detach()
+    qt = torch.as_tensor(log_posterior_qt, dtype=torch.float64).detach()
+    if pt.shape != qt.shape:
+        raise ValueError(f"Shape mismatch: log_prior_pt {tuple(pt.shape)} != log_posterior_qt {tuple(qt.shape)}")
+    surp = qt - pt
+    return {
+        "log_prior_pt": pt,
+        "log_posterior_qt": qt,
+        "sensory_surprise": surp,
+        "l2_surprise": float(surp.reshape(-1).norm().item()),
+        "signed_mean_surprise": float(surp.mean().item()),
+    }

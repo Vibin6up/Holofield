@@ -73,8 +73,8 @@ class TestHolofieldLeanV4Invariants(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"lake build failed:\n{proc.stdout}\n{proc.stderr}")
         spec = verify_spec_lock(require_theorems=True, require_olean=True)
         self.assertTrue(spec["ok"], f"SPEC_LOCK failed: {spec}")
-        self.assertEqual(spec["files"], 21)
-        self.assertEqual(spec["theorems"], 133)
+        self.assertEqual(spec["files"], 22)
+        self.assertEqual(spec["theorems"], 141)
         self.assertEqual(spec["lean_version"], "4.14.0")
         self.assertIs(spec["mathlib"], False)
 
@@ -1915,6 +1915,175 @@ class TestHolofieldLeanV4Invariants(unittest.TestCase):
         self.assertLess(float(wl["q_xi_dot"].abs().item()), 1e-14)
         self.assertLess(float(wl["norm_lock_err"].item()), 1e-14)
         self.assertGreater(float(wl["collinear_inflated"].item()), float(wl["q_norm_sq"].item()))
+
+    def test_19_post_fp32_tiles_mp2s_bf16_moose_lifts_and_whole_brain_2pc(self) -> None:
+        """Module 22: 4,096B/1,536B tiles, BF16 self-correcting MP-2S/Polar Express, Sym^3/2O/2I, fig-8 moose, log-prime, Raychaudhuri/Spin(8) & 4-claw."""
+        from holofield.evidence_ledger import EvidenceLedger
+        from holofield.hemispheres import (
+            Figure8SU2Moose,
+            bifundamental_moose_gauge_transform,
+            moose_kaluza_klein_spectrum,
+        )
+        from holofield.spinor_math import (
+            cayley_su2,
+            galois_2i_conjugate_cancel,
+            monomial_2o_step,
+            oct8_triality_pairing_check,
+            sym3_character_trace,
+            sym3_lift_vec,
+        )
+        from holofield.spinor_muon import (
+            audit_bf16_spinor_loop_polish,
+            mp2s_half_power_step,
+            philox_stochastic_round_bf16,
+            polar_express_bf16,
+            self_correcting_bf16_inv_sqrt,
+        )
+        from holofield.wave_bus import (
+            PYTHAGOREAN_COMMA_DEN,
+            PYTHAGOREAN_COMMA_GAP,
+            PYTHAGOREAN_COMMA_NUM,
+            LogPrimeCarrierBank,
+            raychaudhuri_vorticity_diagnostic,
+        )
+
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        gen = torch.Generator(device="cpu").manual_seed(20261230)
+
+        # 1. Exact 2 MiB cold extent packing (1,536 B / 6 B/n), 2-PC 17.08B/86.06B fit, 4-claw & lossless 24-bit NF4
+        self.assertEqual(512 + 1365 * 1536, 2 * 1024 * 1024)
+        self.assertEqual(40 * (1 << 30) // 16 + 81 * (1 << 30) // 6, 17_179_869_184)
+        self.assertGreaterEqual(80 * (1 << 30) // 16 + 11_667_000_000 + 69_030_000_000, 86_060_000_000)
+        self.assertLessEqual(11_667_000_000 * 6 + 69_030_000_000 * 2, 216 * (1 << 30))
+        self.assertEqual(64 * 63 * 62 * 61 // 24, 635_376)
+        taps6 = torch.randint(0, 16, (256, 6), generator=gen, dtype=torch.int32)
+        packed24 = sum((taps6[:, j] << (4 * j)) for j in range(6))
+        unpacked6 = torch.stack([(packed24 >> (4 * j)) & 0xF for j in range(6)], dim=1)
+        self.assertTrue(torch.equal(taps6, unpacked6))
+
+        # 2. BF16 deep spinor loop (R=64) with 1-pass zero-SFU FMA norm polish vs. unpolished drift
+        pol_audit = audit_bf16_spinor_loop_polish(n_spinors=4096, loops=64, bias_step=1.008, seed=20261230, device=dev)
+        self.assertGreater(pol_audit["err_raw"], 0.25)
+        self.assertLess(pol_audit["err_polished"], 0.015)
+        self.assertEqual(pol_audit["passed"], 1.0)
+
+        # 3. Self-correcting BF16 residual inverse-sqrt, 6-step Polar Express (with MP soft floor) & Philox SR
+        d_mat = 16
+        eig_vals = torch.linspace(1.0, 25.0, d_mat, dtype=torch.float64)
+        u_q, _ = torch.linalg.qr(torch.randn((d_mat, d_mat), generator=gen, dtype=torch.float64))
+        a_spd = (u_q @ torch.diag(eig_vals) @ u_q.T).to(dev)
+        a_inv_sqrt_ref = (u_q @ torch.diag(eig_vals.rsqrt()) @ u_q.T).to(dev)
+        for n_st in (4, 6):
+            z_est = self_correcting_bf16_inv_sqrt(a_spd, steps=n_st)
+            rel_err = float((z_est - a_inv_sqrt_ref).norm() / a_inv_sqrt_ref.norm())
+            self.assertLess(rel_err, 0.025)
+
+        m_rand = torch.randn((16, 32), generator=gen, dtype=torch.float32).to(dev)
+        x_pe = polar_express_bf16(m_rand, mp_soft_floor=0.0)
+        sv_pe = torch.linalg.svdvals(x_pe.float())
+        self.assertGreater(float(sv_pe.min().item()), 0.90)
+        self.assertLess(float(sv_pe.max().item()), 1.05)
+
+        # Marchenko-Pastur soft-polar noise floor suppresses tiny modes while preserving signal modes
+        u_s, _ = torch.linalg.qr(torch.randn((16, 16), generator=gen, dtype=torch.float64))
+        v_s, _ = torch.linalg.qr(torch.randn((32, 32), generator=gen, dtype=torch.float64))
+        sv_sig_noise = torch.cat([torch.tensor([4.0, 3.0, 2.5, 2.0], dtype=torch.float64), torch.full((12,), 0.01, dtype=torch.float64)])
+        m_sn = (u_s @ torch.diag(sv_sig_noise) @ v_s[:, :16].T).to(device=dev, dtype=torch.float32)
+        x_mp = polar_express_bf16(m_sn, mp_soft_floor=0.20)
+        sv_mp = torch.linalg.svdvals(x_mp.float())
+        self.assertGreater(float(sv_mp[:4].min().item()), 0.95)
+        self.assertLess(float(sv_mp[4:].max().item()), 0.10)
+
+        # MP-2S BF16 Polar Express + Philox stochastic rounding path
+        w_init = torch.randn((16, 32), generator=gen, dtype=torch.bfloat16).to(dev)
+        g_step = torch.randn((16, 32), generator=gen, dtype=torch.float32).to(dev)
+        w_next = mp2s_half_power_step(
+            w_init,
+            g_step,
+            lr=1e-2,
+            c_rms=0.45,
+            ns_steps=4,
+            use_bf16_polar_express=True,
+            mp_soft_floor=0.05,
+            stochastic_round_bf16=True,
+            philox_step=3,
+        )
+        self.assertEqual(w_next.dtype, torch.bfloat16)
+        self.assertTrue(bool(torch.isfinite(w_next.float()).all().item()))
+
+        # Unbiased Philox-4x32-10 stochastic rounding vs. round-to-nearest stagnation
+        w_base = torch.ones((10_000,), dtype=torch.float32, device=dev)
+        delta_small = 1.0e-4
+        w_sr = philox_stochastic_round_bf16(w_base + delta_small, seed=20261230, step=1)
+        w_rn = (w_base + delta_small).to(torch.bfloat16)
+        self.assertEqual(float(w_rn.float().mean().item()), 1.0)
+        self.assertLess(abs(float(w_sr.float().mean().item()) - (1.0 + delta_small)), 4e-4)
+
+        # 4. Kim-Shahidi Sym^3 Z_2-faithful lift vs. Ad erasure, zero-multiply 2O & 2I Galois cancel
+        q_t = torch.tensor([0.6, -0.5, 0.4, 0.47958315233127197], dtype=torch.float64, device=dev)
+        self.assertLess(float((hopf_project_s2(-q_t) - hopf_project_s2(q_t)).abs().max().item()), 1e-13)
+        self.assertLess(float((sym3_lift_vec(-q_t) + sym3_lift_vec(q_t)).abs().max().item()), 1e-13)
+        self.assertLess(float((sym3_character_trace(-q_t) + sym3_character_trace(q_t)).abs().max().item()), 1e-13)
+        self.assertGreater(float(sym3_lift_vec(q_t).norm().item()), 0.1)
+
+        v4 = torch.randn((64, 4), generator=gen, dtype=torch.float64).to(dev)
+        v4_step = monomial_2o_step(v4, steps=1)
+        self.assertLess(float(((v4_step * v4_step).sum(dim=-1) - (v4 * v4).sum(dim=-1)).abs().max().item()), 1e-13)
+        self.assertLess(float((monomial_2o_step(v4, steps=2) + v4).abs().max().item()), 1e-13)
+
+        g2i = galois_2i_conjugate_cancel(torch.tensor([1.5, -2.0, 0.5], dtype=torch.float64), torch.tensor([0.5, 1.0, -1.5], dtype=torch.float64))
+        self.assertLess(g2i["sum_drift_err"], 1e-14)
+        self.assertLess(g2i["prod_drift_err"], 1e-14)
+        self.assertEqual(g2i["plancherel_2i_dim"], 120)
+
+        # 5. hep-th/0104005 8 B bi-fundamental SU(2) figure-8 moose gauge invariance & KK dispersion
+        moose = Figure8SU2Moose(f_s=0.5, seed=2026)
+        self.assertEqual(moose.bytes_per_link, 8)
+        self.assertEqual(moose.nbytes, 48)
+        g1 = cayley_su2(torch.tensor([0.2, -0.3, 0.1], dtype=torch.float64, device=dev))
+        g2 = cayley_su2(torch.tensor([-0.15, 0.25, 0.35], dtype=torch.float64, device=dev))
+        u12 = cayley_su2(torch.tensor([0.4, 0.1, -0.2], dtype=torch.float64, device=dev))
+        q_a = cayley_su2(torch.tensor([0.1, 0.2, 0.3], dtype=torch.float64, device=dev))
+        q_b = cayley_su2(torch.tensor([-0.3, 0.15, 0.05], dtype=torch.float64, device=dev))
+        u12_p = bifundamental_moose_gauge_transform(u12, g1, g2)
+        lhs_m = float((_qmul_quat(g1, q_a) * _qmul_quat(u12_p, _qmul_quat(g2, q_b))).sum().item())
+        rhs_m = float((q_a * _qmul_quat(u12, q_b)).sum().item())
+        self.assertLess(abs(lhs_m - rhs_m), 1e-13)
+        self.assertEqual(float(moose.figure8_energy(q_a, q_b, g1, g2, u12, f_s=0.0).item()), 0.0)
+        self.assertEqual(float(moose.figure8_energy(q_a, q_a, q_a, q_a, q_a, f_s=1.0).item()), 0.0)
+        self.assertGreater(float(moose.figure8_energy(q_a, q_b, g1, g2, u12, f_s=1.0).item()), 0.1)
+        kk = moose_kaluza_klein_spectrum(n_sites=8, f_s=1.0)
+        self.assertLess(kk["max_err"], 1e-12)
+
+        # 6. Log-prime carrier Pythagorean comma, Raychaudhuri vorticity, Spin(8) triality & prior surprise
+        bank = LogPrimeCarrierBank()
+        cm = bank.pythagorean_comma_lock_metric(t=1.0)
+        self.assertEqual(PYTHAGOREAN_COMMA_NUM - PYTHAGOREAN_COMMA_DEN, PYTHAGOREAN_COMMA_GAP)
+        self.assertEqual(PYTHAGOREAN_COMMA_GAP, 7153)
+        self.assertTrue(bool(cm["comma_factors_ok"]))
+        self.assertTrue(bool(cm["gersonides_pairs_ok"]))
+        self.assertTrue(bool(cm["lock_avoided"]))
+
+        rc_cf = raychaudhuri_vorticity_diagnostic(theta=0.5, sigma=0.4, omega=0.0)
+        rc_v = raychaudhuri_vorticity_diagnostic(theta=0.5, sigma=0.4, omega=1.2)
+        self.assertTrue(bool(rc_cf["curl_free_collapsing"]))
+        self.assertTrue(bool(rc_v["vorticity_anti_collapse"]))
+
+        ox = torch.randn((128, 8), generator=gen, dtype=torch.float64).to(dev)
+        oy = torch.randn((128, 8), generator=gen, dtype=torch.float64).to(dev)
+        oz = torch.randn((128, 8), generator=gen, dtype=torch.float64).to(dev)
+        tri = oct8_triality_pairing_check(ox, oy, oz)
+        self.assertTrue(bool(tri["triality_exact"]))
+        self.assertLess(tri["max_err"], 1e-11)
+
+        led = EvidenceLedger()
+        led.retain_pre_tick_log_prior("ch_a", [3.0], step=1)
+        s_a = led.evaluate_sensory_surprise("ch_a", [2.0], record_observation=True, step=1)
+        led.retain_pre_tick_log_prior("ch_b", [1.0], step=1)
+        s_b = led.evaluate_sensory_surprise("ch_b", [2.0], record_observation=True, step=1)
+        self.assertAlmostEqual(float(s_a["sensory_surprise"].item()), -1.0, places=14)
+        self.assertAlmostEqual(float(s_b["sensory_surprise"].item()), 1.0, places=14)
+        self.assertTrue(led.verify_chain()[0])
 
 
 if __name__ == "__main__":

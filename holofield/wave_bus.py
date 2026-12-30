@@ -378,8 +378,26 @@ class HolographicWaveBus(nn.Module):
             dt=0.1,
             dtype=torch.float64,
         )
+        self.log_prime_bank = LogPrimeCarrierBank()
         self.sleep_pressure_accum: float = 0.0
         self.last_echo_gain: float = 0.0
+
+    def log_prime_comma_telemetry(self, t: Optional[float] = None) -> Dict[str, object]:
+        """Return continuous log-prime carrier Pythagorean comma (531441/524288) lock metric."""
+        t_val = float(self.clock.step_count if t is None else t)
+        return self.log_prime_bank.pythagorean_comma_lock_metric(t=t_val)
+
+    def raychaudhuri_field_diagnostic(self) -> Dict[str, object]:
+        """Estimate expansion/shear/vorticity Raychaudhuri diagnostic on fast wave field."""
+        vec = self.field_fast.detach().to(dtype=torch.float64)[..., 1:4]
+        if vec.shape[0] < 3:
+            return raychaudhuri_vorticity_diagnostic(0.0, 0.0, 0.0)
+        dv = torch.roll(vec, shifts=-1, dims=0) - torch.roll(vec, shifts=1, dims=0)
+        v_centered = vec - vec.mean(dim=0, keepdim=True)
+        # Regress spatial Jacobian J ≈ (dv^T v) (v^T v + eps I)^{-1}
+        gram = v_centered.T @ v_centered + 1e-6 * torch.eye(3, dtype=torch.float64, device=vec.device)
+        jac = torch.linalg.solve(gram, v_centered.T @ dv).T
+        return raychaudhuri_vorticity_diagnostic(flow_jacobian=jac)
 
     def observe_prime_graph_energy(
         self,
@@ -1786,7 +1804,104 @@ __all__ = [
     "chartres_unicursal_orbit",
     "skew_pade_dissipation_quad",
     "ComovingNowSkewPadeBuffer",
+    "LOG_PRIME_PRIMES",
+    "PYTHAGOREAN_COMMA_NUM",
+    "PYTHAGOREAN_COMMA_DEN",
+    "PYTHAGOREAN_COMMA_GAP",
+    "PYTHAGOREAN_COMMA_RATIO",
+    "LogPrimeCarrierBank",
+    "raychaudhuri_vorticity_diagnostic",
 ]
+
+
+LOG_PRIME_PRIMES: Tuple[int, ...] = (2, 3, 5, 7, 11, 13, 17, 19)
+PYTHAGOREAN_COMMA_NUM: int = 531441   # 3^12
+PYTHAGOREAN_COMMA_DEN: int = 524288   # 2^19
+PYTHAGOREAN_COMMA_GAP: int = 7153     # 531441 - 524288 = 23 * 311
+PYTHAGOREAN_COMMA_RATIO: float = float(PYTHAGOREAN_COMMA_NUM) / float(PYTHAGOREAN_COMMA_DEN)
+
+
+class LogPrimeCarrierBank:
+    """Continuous log-prime carrier bank omega_l = omega_0 * ln(p_l) with Pythagorean comma lock metric.
+
+    By Baker (1966) / unique prime factorization (2^(a+1) != 3^b), log-prime frequencies are
+    Q-linearly independent, preventing rational harmonic cross-lock while tracking the
+    Pythagorean comma 3^12 / 2^19 = 531441 / 524288 (gap = 7153 = 23 * 311).
+    """
+
+    def __init__(
+        self,
+        primes: Sequence[int] = LOG_PRIME_PRIMES,
+        omega0: float = 1.0,
+        dtype: torch.dtype = torch.float64,
+    ) -> None:
+        self.primes: Tuple[int, ...] = tuple(int(p) for p in primes)
+        if not self.primes or len(set(self.primes)) != len(self.primes) or any(p < 2 for p in self.primes):
+            raise ValueError(f"Expected distinct prime bases >= 2, got {self.primes}")
+        self.omega0: float = float(omega0)
+        self.dtype = dtype
+        self.omegas: Tensor = torch.tensor(
+            [self.omega0 * math.log(float(p)) for p in self.primes],
+            dtype=dtype,
+        )
+
+    def phasors(self, t: Tensor | float) -> Tuple[Tensor, Tensor]:
+        t_t = torch.as_tensor(t, dtype=self.dtype)
+        ang = t_t.unsqueeze(-1) * self.omegas.to(device=t_t.device)
+        return torch.cos(ang), torch.sin(ang)
+
+    def pythagorean_comma_lock_metric(self, t: float = 1.0) -> Dict[str, object]:
+        t_val = float(t)
+        log_detune = self.omega0 * (12.0 * math.log(3.0) - 19.0 * math.log(2.0))
+        phase_slip = log_detune * t_val
+        lock_metric = abs(math.sin(0.5 * phase_slip))
+        return {
+            "comma_num": PYTHAGOREAN_COMMA_NUM,
+            "comma_den": PYTHAGOREAN_COMMA_DEN,
+            "comma_gap": PYTHAGOREAN_COMMA_GAP,
+            "comma_ratio": PYTHAGOREAN_COMMA_RATIO,
+            "comma_factors_ok": (23 * 311 == PYTHAGOREAN_COMMA_GAP) and (3**12 - 2**19 == PYTHAGOREAN_COMMA_GAP),
+            "gersonides_pairs_ok": (2**1 - 3**0 == 1) and (3**1 - 2**1 == 1) and (2**2 - 3**1 == 1) and (3**2 - 2**3 == 1),
+            "log_detune": log_detune,
+            "phase_slip_rad": phase_slip,
+            "lock_metric": lock_metric,
+            "lock_avoided": (lock_metric > 0.0) if t_val > 0.0 else False,
+        }
+
+
+def raychaudhuri_vorticity_diagnostic(
+    theta: Tensor | float = 0.0,
+    sigma: Tensor | float = 0.0,
+    omega: Tensor | float = 0.0,
+    *,
+    flow_jacobian: Optional[Tensor] = None,
+) -> Dict[str, object]:
+    """Raychaudhuri focusing rate -(theta^2) - 3*sigma^2 + 3*omega^2 (vorticity anti-collapse)."""
+    if flow_jacobian is not None:
+        j = flow_jacobian.to(dtype=torch.float64)
+        d = int(j.shape[-1])
+        sym = 0.5 * (j + j.transpose(-1, -2))
+        skew = 0.5 * (j - j.transpose(-1, -2))
+        th = torch.diagonal(sym, dim1=-2, dim2=-1).sum(dim=-1)
+        eye_d = torch.eye(d, dtype=torch.float64, device=j.device)
+        shear_mat = sym - (th.unsqueeze(-1).unsqueeze(-1) / max(float(d), 1.0)) * eye_d
+        sg = torch.sqrt((0.5 * (shear_mat * shear_mat).sum(dim=(-2, -1))).clamp_min(0.0))
+        om = torch.sqrt((0.5 * (skew * skew).sum(dim=(-2, -1))).clamp_min(0.0))
+    else:
+        th = torch.as_tensor(theta, dtype=torch.float64)
+        sg = torch.as_tensor(sigma, dtype=torch.float64)
+        om = torch.as_tensor(omega, dtype=torch.float64)
+    curl_free_rate = -(th * th) - 3.0 * (sg * sg)
+    rate = curl_free_rate + 3.0 * (om * om)
+    return {
+        "theta": float(th.mean().item()),
+        "sigma": float(sg.mean().item()),
+        "omega": float(om.mean().item()),
+        "curl_free_rate": float(curl_free_rate.mean().item()),
+        "rate": float(rate.mean().item()),
+        "curl_free_collapsing": bool((curl_free_rate < 0.0).all().item()),
+        "vorticity_anti_collapse": bool((rate > 0.0).all().item()),
+    }
 
 
 CHARTRES_12_SHELL_NEXT: Tuple[int, ...] = (5, 8, 1, 2, 3, 6, 7, 4, 9, 10, 11, 0)

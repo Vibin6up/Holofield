@@ -36,7 +36,14 @@ from torch import Tensor
 
 from holofield.evidence_ledger import EvidenceLedger
 from holofield.frame_readout import canonicalize_h3_two_sided
-from holofield.hemispheres import BilateralCallosalBridge, CoupledExactXAXBPool, DualHemisphereController
+from holofield.hemispheres import (
+    BilateralCallosalBridge,
+    CoupledExactXAXBPool,
+    DualHemisphereController,
+    Figure8SU2Moose,
+    bifundamental_moose_gauge_transform,
+    moose_kaluza_klein_spectrum,
+)
 from holofield.holon import Holon
 from holofield.holosphere import Holosphere, HolosphereConfig, ManifoldKind, Resonator2QCFA
 from holofield.neuromodulation import (
@@ -1049,6 +1056,30 @@ class MarmosetBrain:
             "event_boundary": bool(self.last_boundary_stamp and self.last_boundary_stamp.is_boundary),
         }
 
+    def set_moose_condensate(self, f_s: float) -> float:
+        """Set the hep-th/0104005 figure-8 SU(2) moose condensate coupling f_s."""
+        if self.callosal_bridge is None:
+            return 0.0
+        return self.callosal_bridge.moose.set_condensate_fs(f_s)
+
+    def evaluate_figure8_moose(self, f_s: Optional[float] = None) -> Dict[str, float]:
+        """Evaluate figure-8 bilateral SU(2) moose energy across live Witness & H_L/H_R sites."""
+        if self.callosal_bridge is None:
+            return {"f_s": 0.0, "energy": 0.0, "link_bytes": 8.0, "total_bytes": 0.0}
+
+        def _mean_q(g: Optional[Holosphere]) -> Tensor:
+            if g is None or g.cfg.manifold != "su2":
+                return torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float64)
+            q = g.state.detach().to(dtype=torch.float64).mean(dim=0)
+            return q / q.norm().clamp_min(1e-12)
+
+        w_q = _mean_q(self.ganglia.get("sensory_colliculus") or self.ganglia.get("basal_action_gate"))
+        l1_q = _mean_q(self.ganglia.get("ventral_what"))
+        l2_q = _mean_q(self.ganglia.get("vocal_text_production") or self.ganglia.get("dorsal_where"))
+        r1_q = _mean_q(self.ganglia_r.get("ventral_what"))
+        r2_q = _mean_q(self.ganglia_r.get("vocal_text_production") or self.ganglia_r.get("dorsal_where"))
+        return self.callosal_bridge.evaluate_figure8_moose(w_q, l1_q, l2_q, r1_q, r2_q, f_s=f_s)
+
     def _compute_aspa_ratio_fast(self) -> float:
         """Compute lightweight ASPA axial-core stability vs. H_L/H_R polar flux readout."""
         core = self.wave_bus.field_fast.detach().to(dtype=torch.float32)
@@ -1147,6 +1178,8 @@ class MarmosetBrain:
             "shtuka_net_charge": int(self.shtuka_tracker.net_leg_charge) if self.shtuka_tracker is not None else 0,
             "dmn_unicursal_shell": int(self.sleep.dmn_unicursal_shell),
             "now_buffer_energy": round(float(self.wave_bus.now_buffer.energy()), 6),
+            "moose_fs": round(float(self.callosal_bridge.moose.f_s), 4) if self.callosal_bridge is not None else 0.0,
+            "moose_fig8_energy": round(float(self.evaluate_figure8_moose()["energy"]), 6),
             "aspa_ratio": round(
                 float(
                     self._compute_aspa_ratio_fast()
@@ -1215,6 +1248,9 @@ __all__ = [
     "validate_zpd_dataset_license",
     "tarjan_scc_check",
     "ZPDDAGCurriculumScheduler",
+    "Figure8SU2Moose",
+    "bifundamental_moose_gauge_transform",
+    "moose_kaluza_klein_spectrum",
 ]
 
 

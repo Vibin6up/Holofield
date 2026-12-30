@@ -446,6 +446,7 @@ class BilateralCallosalBridge(nn.Module):
         chord_weights: Tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0),
         use_16d_syndrome: bool = False,
         theta_syn: float = 0.20,
+        moose_fs: float = 0.25,
         seed: int = 2026,
         dtype: torch.dtype = torch.float32,
     ) -> None:
@@ -488,6 +489,28 @@ class BilateralCallosalBridge(nn.Module):
         self.last_best_harmonic: int = 1
         self.last_sigma_bilat: float = 0.0
         self.last_epistemic_question: Optional[EpistemicQuestion] = None
+        self.moose = Figure8SU2Moose(f_s=moose_fs, seed=seed + 17)
+
+    def evaluate_figure8_moose(
+        self,
+        w: Tensor,
+        l1: Tensor,
+        l2: Tensor,
+        r1: Tensor,
+        r2: Tensor,
+        *,
+        f_s: Optional[float] = None,
+        use_links: bool = False,
+    ) -> Dict[str, float]:
+        """Evaluate hep-th/0104005 figure-8 bilateral SU(2) moose Laplacian energy."""
+        eff_fs = self.moose.f_s if f_s is None else float(f_s)
+        en = float(self.moose.figure8_energy(w, l1, l2, r1, r2, f_s=eff_fs, use_links=use_links).mean().item())
+        return {
+            "f_s": eff_fs,
+            "energy": en,
+            "link_bytes": float(self.moose.bytes_per_link),
+            "total_bytes": float(self.moose.nbytes),
+        }
 
     def check_ganglia_16d_syndrome(
         self,
@@ -811,6 +834,8 @@ class BilateralCallosalBridge(nn.Module):
                 self.last_epistemic_question.to_dict() if self.last_epistemic_question is not None else None
             ),
             "bridge_bytes": self.nbytes,
+            "moose_fs": round(float(self.moose.f_s), 4),
+            "moose_link_bytes": int(self.moose.bytes_per_link),
             "creative_breakthroughs": int(self.creative_breakthroughs),
             "logic_verifications": int(self.logic_verifications),
         }
@@ -1012,7 +1037,141 @@ __all__ = [
     "DualHemisphereController",
     "BilateralCallosalBridge",
     "CoupledExactXAXBPool",
+    "bifundamental_moose_gauge_transform",
+    "moose_kaluza_klein_spectrum",
+    "Figure8SU2Moose",
 ]
+
+
+def bifundamental_moose_gauge_transform(u_link: Tensor, g1: Tensor, g2: Tensor) -> Tensor:
+    """Bi-fundamental SU(2) link gauge transform U' = g_1 U g_2* (hep-th/0104005)."""
+    return quat_mul(quat_mul(g1, u_link), quat_conj(g2))
+
+
+def moose_kaluza_klein_spectrum(n_sites: int = 8, f_s: float = 1.0) -> Dict[str, object]:
+    """Compute N-site deconstructed 5D moose ring Laplacian eigenvalues vs. 4 f_s^2 sin^2(pi k / N)."""
+    import math
+
+    n = max(2, int(n_sites))
+    fs2 = float(f_s) * float(f_s)
+    eye = torch.eye(n, dtype=torch.float64)
+    lap = fs2 * (2.0 * eye - torch.roll(eye, 1, 0) - torch.roll(eye, -1, 0))
+    eigs = torch.linalg.eigvalsh(lap).sort().values
+    expected = torch.tensor(
+        sorted(4.0 * fs2 * (math.sin(math.pi * k / float(n)) ** 2) for k in range(n)),
+        dtype=torch.float64,
+    )
+    return {
+        "eigenvalues": eigs,
+        "expected": expected,
+        "max_err": float((eigs - expected).abs().max().item()),
+        "n_sites": n,
+        "f_s": float(f_s),
+    }
+
+
+class Figure8SU2Moose(nn.Module):
+    """5-site figure-8 bilateral SU(2) moose with 8 B (4 x FP16) bi-fundamental links.
+
+    Sites: W (central Witness/callosum hub), L1, L2 (left loop), R1, R2 (right loop).
+    Directed edges (6 links x 8 B = 48 B total):
+      0: (W, L1), 1: (L1, L2), 2: (L2, W),
+      3: (W, R1), 4: (R1, R2), 5: (R2, W).
+    """
+
+    EDGES: Tuple[Tuple[int, int], ...] = (
+        (0, 1),
+        (1, 2),
+        (2, 0),
+        (0, 3),
+        (3, 4),
+        (4, 0),
+    )
+
+    def __init__(self, f_s: float = 0.25, seed: int = 2026) -> None:
+        super().__init__()
+        self.f_s: float = float(f_s)
+        gen = torch.Generator(device="cpu").manual_seed(int(seed))
+        w_init = torch.randn((len(self.EDGES), 3), generator=gen, dtype=torch.float32) * 0.08
+        u_init = cayley_su2(w_init).to(dtype=torch.float16)
+        self.register_buffer("links_fp16", u_init)
+
+    @property
+    def bytes_per_link(self) -> int:
+        return int(4 * self.links_fp16.element_size())
+
+    @property
+    def nbytes(self) -> int:
+        return int(self.links_fp16.numel() * self.links_fp16.element_size())
+
+    def set_condensate_fs(self, f_s: float) -> float:
+        self.f_s = max(0.0, float(f_s))
+        return self.f_s
+
+    def unit_links(self, dtype: torch.dtype = torch.float64) -> Tensor:
+        u = self.links_fp16.to(dtype=dtype)
+        return u / u.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+
+    def covariant_transport(self, link_idx: int, q_src: Tensor) -> Tensor:
+        u = self.unit_links(dtype=q_src.dtype).to(device=q_src.device)[int(link_idx) % len(self.EDGES)]
+        return quat_mul(u, q_src)
+
+    def figure8_energy(
+        self,
+        w: Tensor,
+        l1: Tensor,
+        l2: Tensor,
+        r1: Tensor,
+        r2: Tensor,
+        *,
+        f_s: Optional[float] = None,
+        use_links: bool = False,
+    ) -> Tensor:
+        eff_fs = self.f_s if f_s is None else float(f_s)
+        if eff_fs == 0.0:
+            return torch.zeros(w.shape[:-1], dtype=torch.float64, device=w.device)
+        sites = [t.to(dtype=torch.float64) for t in (w, l1, l2, r1, r2)]
+        links = self.unit_links(dtype=torch.float64).to(device=w.device) if use_links else None
+        acc = torch.zeros(w.shape[:-1], dtype=torch.float64, device=w.device)
+        for idx, (a, b) in enumerate(self.EDGES):
+            qb = quat_mul(links[idx], sites[b]) if links is not None else sites[b]
+            diff = sites[a] - qb
+            acc = acc + (diff * diff).sum(dim=-1)
+        return (eff_fs * eff_fs) * acc
+
+    def step_consensus(
+        self,
+        w: Tensor,
+        l1: Tensor,
+        l2: Tensor,
+        r1: Tensor,
+        r2: Tensor,
+        *,
+        dt: float = 0.05,
+        f_s: Optional[float] = None,
+        use_links: bool = False,
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        eff_fs = self.f_s if f_s is None else float(f_s)
+        if eff_fs == 0.0:
+            return w, l1, l2, r1, r2
+        orig_dtype = w.dtype
+        sites = [t.to(dtype=torch.float64) for t in (w, l1, l2, r1, r2)]
+        grads = [torch.zeros_like(s) for s in sites]
+        links = self.unit_links(dtype=torch.float64).to(device=w.device) if use_links else None
+        for idx, (a, b) in enumerate(self.EDGES):
+            if links is not None:
+                u = links[idx]
+                qb = quat_mul(u, sites[b])
+                diff = sites[a] - qb
+                grads[a] = grads[a] + diff
+                grads[b] = grads[b] - quat_mul(quat_conj(u), diff)
+            else:
+                diff = sites[a] - sites[b]
+                grads[a] = grads[a] + diff
+                grads[b] = grads[b] - diff
+        step_k = float(dt) * (eff_fs * eff_fs)
+        out = tuple((s - step_k * g).to(dtype=orig_dtype) for s, g in zip(sites, grads))
+        return out  # type: ignore[return-value]
 
 
 def lee_yang_zero_mode_commitment_split(

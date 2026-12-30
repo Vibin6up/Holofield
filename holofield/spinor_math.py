@@ -811,6 +811,11 @@ __all__ = [
     "unsold_closed_shell_torque_audit",
     "cuboctahedral_d3_shell13",
     "verify_cuboctahedral_d3_isotropy",
+    "sym3_lift_vec",
+    "sym3_character_trace",
+    "monomial_2o_step",
+    "galois_2i_conjugate_cancel",
+    "oct8_triality_pairing_check",
 ]
 
 
@@ -1166,4 +1171,99 @@ def verify_cuboctahedral_d3_isotropy(
             and gram_err < 1e-12
             and quad_err < 1e-12
         ),
+    }
+
+
+def sym3_lift_vec(q: Tensor) -> Tensor:
+    """Zero-SFU Kim-Shahidi Sym^3 (GL_2 -> GL_4) Z_2-faithful spin-3/2 lift.
+
+    Satisfies sym3_lift_vec(-q) == -sym3_lift_vec(q), preserving double-cover spinor sign
+    (in contrast to quadratic Ad / hopf_project_s2 which erases -q -> q).
+    """
+    w, x, y, z = q.unbind(dim=-1)
+    return torch.stack(
+        (
+            w * (w * w - 3.0 * x * x),
+            x * (3.0 * w * w - x * x),
+            y * (3.0 * z * z - y * y),
+            z * (z * z - 3.0 * y * y),
+        ),
+        dim=-1,
+    )
+
+
+def sym3_character_trace(q: Tensor) -> Tensor:
+    """Exact Sym^3 character trace 4 w (2 w^2 - ||q||^2), odd under q -> -q."""
+    w = q[..., 0]
+    norm_sq = (q * q).sum(dim=-1)
+    return 4.0 * w * (2.0 * w * w - norm_sq)
+
+
+def monomial_2o_step(v: Tensor, steps: int = 1) -> Tensor:
+    """Zero-multiply binary octahedral 2O signed 4D permutation (v0,v1,v2,v3)->(-v1,v0,-v3,v2).
+
+    Exact Euclidean norm preservation with zero floating-point multiplies; order 4.
+    """
+    n_steps = int(steps) % 4
+    cur = v
+    for _ in range(n_steps):
+        v0, v1, v2, v3 = cur.unbind(dim=-1)
+        cur = torch.stack((-v1, v0, -v3, v2), dim=-1)
+    return cur
+
+
+def galois_2i_conjugate_cancel(a: Tensor | float, b: Tensor | float) -> Dict[str, object]:
+    """Icosahedral 2I ~= SL_2(F_5) golden Galois conjugation (a + b*sqrt(5)) <-> (a - b*sqrt(5)).
+
+    Cancels sqrt(5) drift identically in both trace sum (2a, 0) and tensor trace (a^2 - 5b^2, 0).
+    """
+    sqrt5 = math.sqrt(5.0)
+    a_t = torch.as_tensor(a, dtype=torch.float64)
+    b_t = torch.as_tensor(b, dtype=torch.float64)
+    z_plus = a_t + b_t * sqrt5
+    z_minus = a_t - b_t * sqrt5
+    trace_sum = z_plus + z_minus
+    exact_sum = 2.0 * a_t
+    norm_prod = z_plus * z_minus
+    exact_prod = a_t * a_t - 5.0 * b_t * b_t
+    sum_drift_err = float((trace_sum - exact_sum).abs().max().item())
+    prod_drift_err = float((norm_prod - exact_prod).abs().max().item())
+    return {
+        "trace_sum": trace_sum,
+        "exact_rational_sum": exact_sum,
+        "norm_prod": norm_prod,
+        "exact_rational_prod": exact_prod,
+        "irrat_sum_coeff": 0,
+        "irrat_prod_coeff": 0,
+        "sum_drift_err": sum_drift_err,
+        "prod_drift_err": prod_drift_err,
+        "plancherel_2i_dim": 120,
+    }
+
+
+def oct8_triality_pairing_check(
+    x: Tensor,
+    y: Tensor,
+    z: Tensor,
+    *,
+    tol: float = 1e-10,
+) -> Dict[str, object]:
+    """Verify Cartan Spin(8) octonionic triality pairing <x*y, z> = <y, x* * z> = <x, z * y*>."""
+    xd = x.to(dtype=torch.float64)
+    yd = y.to(dtype=torch.float64)
+    zd = z.to(dtype=torch.float64)
+    t_xyz = (octonion_mul(xd, yd) * zd).sum(dim=-1)
+    t_left = (yd * octonion_mul(octonion_conj(xd), zd)).sum(dim=-1)
+    t_right = (xd * octonion_mul(zd, octonion_conj(yd))).sum(dim=-1)
+    left_err = float((t_xyz - t_left).abs().max().item())
+    right_err = float((t_xyz - t_right).abs().max().item())
+    max_err = max(left_err, right_err)
+    return {
+        "t_xyz": t_xyz,
+        "t_left": t_left,
+        "t_right": t_right,
+        "left_err": left_err,
+        "right_err": right_err,
+        "max_err": max_err,
+        "triality_exact": max_err <= float(tol),
     }

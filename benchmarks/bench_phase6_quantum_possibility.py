@@ -1546,6 +1546,106 @@ def _eval_q16_ising_sheets_j_space_witness_shells_comoving_now_and_zpd(seed: int
     }
 
 
+def _eval_q17_post_fp32_bf16_polar_express_moose_lifts_log_prime_and_triality(seed: int) -> Dict[str, float]:
+    from holofield.hemispheres import (
+        Figure8SU2Moose,
+        bifundamental_moose_gauge_transform,
+        moose_kaluza_klein_spectrum,
+    )
+    from holofield.spinor_math import (
+        galois_2i_conjugate_cancel,
+        monomial_2o_step,
+        oct8_triality_pairing_check,
+        sym3_lift_vec,
+    )
+    from holofield.spinor_muon import (
+        audit_bf16_spinor_loop_polish,
+        philox_stochastic_round_bf16,
+        polar_express_bf16,
+        self_correcting_bf16_inv_sqrt,
+    )
+    from holofield.wave_bus import LogPrimeCarrierBank, raychaudhuri_vorticity_diagnostic
+
+    gen = torch.Generator(device="cpu").manual_seed(int(seed) + 1700)
+    pol = audit_bf16_spinor_loop_polish(n_spinors=1024, loops=64, bias_step=1.008, seed=int(seed) + 1701)
+
+    d_mat = 16
+    eig_vals = torch.linspace(1.0, 25.0, d_mat, dtype=torch.float64)
+    u_q, _ = torch.linalg.qr(torch.randn((d_mat, d_mat), generator=gen, dtype=torch.float64))
+    a_spd = u_q @ torch.diag(eig_vals) @ u_q.T
+    a_ref = u_q @ torch.diag(eig_vals.rsqrt()) @ u_q.T
+    z_est = self_correcting_bf16_inv_sqrt(a_spd, steps=6)
+    inv_sqrt_err = float((z_est - a_ref).norm() / a_ref.norm())
+
+    m_mat = torch.randn((16, 32), generator=gen, dtype=torch.float32)
+    sv_pe = torch.linalg.svdvals(polar_express_bf16(m_mat).float())
+    v_s, _ = torch.linalg.qr(torch.randn((32, 32), generator=gen, dtype=torch.float64))
+    sv_sn = torch.cat([torch.tensor([4.0, 3.0, 2.5, 2.0], dtype=torch.float64), torch.full((12,), 0.01, dtype=torch.float64)])
+    m_sn = (u_q @ torch.diag(sv_sn) @ v_s[:, :16].T).float()
+    sv_mp = torch.linalg.svdvals(polar_express_bf16(m_sn, mp_soft_floor=0.20).float())
+
+    w_base = torch.ones((10_000,), dtype=torch.float32)
+    w_sr = philox_stochastic_round_bf16(w_base + 1.0e-4, seed=int(seed) + 1702, step=1)
+    sr_bias = abs(float(w_sr.float().mean().item()) - 1.0001)
+
+    q_t = torch.randn((4,), generator=gen, dtype=torch.float64)
+    q_t = q_t / q_t.norm().clamp_min(1e-12)
+    sym3_err = float((sym3_lift_vec(-q_t) + sym3_lift_vec(q_t)).abs().max().item())
+    v4 = torch.randn((16, 4), generator=gen, dtype=torch.float64)
+    mon2o_err = float(((monomial_2o_step(v4) ** 2).sum(-1) - (v4 ** 2).sum(-1)).abs().max().item())
+    g2i = galois_2i_conjugate_cancel(1.5, 0.75)
+    g2i_err = max(float(g2i["sum_drift_err"]), float(g2i["prod_drift_err"]))
+
+    moose = Figure8SU2Moose(f_s=0.5, seed=int(seed))
+    g1 = cayley_su2(torch.randn((3,), generator=gen, dtype=torch.float64) * 0.25)
+    g2 = cayley_su2(torch.randn((3,), generator=gen, dtype=torch.float64) * 0.25)
+    u12 = cayley_su2(torch.randn((3,), generator=gen, dtype=torch.float64) * 0.25)
+    qa = cayley_su2(torch.randn((3,), generator=gen, dtype=torch.float64) * 0.25)
+    qb = cayley_su2(torch.randn((3,), generator=gen, dtype=torch.float64) * 0.25)
+    u12p = bifundamental_moose_gauge_transform(u12, g1, g2)
+    lhs_m = float((quat_mul(g1, qa) * quat_mul(u12p, quat_mul(g2, qb))).sum().item())
+    rhs_m = float((qa * quat_mul(u12, qb)).sum().item())
+    moose_gauge_err = abs(lhs_m - rhs_m) if moose.bytes_per_link == 8 else 1.0
+    kk = moose_kaluza_klein_spectrum(n_sites=8, f_s=1.0)
+
+    cm = LogPrimeCarrierBank().pythagorean_comma_lock_metric(t=1.0)
+    comma_ok = 1.0 if (bool(cm["comma_factors_ok"]) and bool(cm["lock_avoided"])) else 0.0
+    ray_ok = 1.0 if (
+        bool(raychaudhuri_vorticity_diagnostic(0.5, 0.4, 0.0)["curl_free_collapsing"])
+        and bool(raychaudhuri_vorticity_diagnostic(0.5, 0.4, 1.2)["vorticity_anti_collapse"])
+    ) else 0.0
+
+    ox = torch.randn((32, 8), generator=gen, dtype=torch.float64)
+    oy = torch.randn((32, 8), generator=gen, dtype=torch.float64)
+    oz = torch.randn((32, 8), generator=gen, dtype=torch.float64)
+    tri = oct8_triality_pairing_check(ox, oy, oz)
+
+    led = EvidenceLedger()
+    led.retain_pre_tick_log_prior("a", [3.0])
+    led.retain_pre_tick_log_prior("b", [1.0])
+    sa = float(led.evaluate_sensory_surprise("a", [2.0])["sensory_surprise"].item())
+    sb = float(led.evaluate_sensory_surprise("b", [2.0])["sensory_surprise"].item())
+    surp_err = max(abs(sa - (-1.0)), abs(sb - 1.0))
+
+    return {
+        "pol_ok": float(pol["passed"]),
+        "inv_sqrt_err": inv_sqrt_err,
+        "pe_sv_min": float(sv_pe.min().item()),
+        "pe_sv_max": float(sv_pe.max().item()),
+        "mp_noise_max": float(sv_mp[4:].max().item()),
+        "sr_bias": sr_bias,
+        "sym3_err": sym3_err,
+        "mon2o_err": mon2o_err,
+        "g2i_err": g2i_err,
+        "moose_gauge_err": moose_gauge_err,
+        "kk_err": float(kk["max_err"]),
+        "comma_ok": comma_ok,
+        "ray_ok": ray_ok,
+        "triality_err": float(tri["max_err"]),
+        "surp_err": surp_err,
+    }
+
+
 def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, object]:
     seeds = list(LOCKED_EVAL_SEEDS_10[: max(1, min(10, int(n_seeds)))])
     q1_a, q1_c = [], []
@@ -1563,6 +1663,7 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
     q14_res: List[Dict[str, float]] = []
     q15_res: List[Dict[str, float]] = []
     q16_res: List[Dict[str, float]] = []
+    q17_res: List[Dict[str, float]] = []
     q1_bytes = 24
 
     for sd in seeds:
@@ -1614,6 +1715,7 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
         q14_res.append(_eval_q14_genesis_shtuka_hadamard_phase_loop_and_branchial_rpn(sd))
         q15_res.append(_eval_q15_octonionic_agency_fano_nnt_debt_okham_and_portraits(sd))
         q16_res.append(_eval_q16_ising_sheets_j_space_witness_shells_comoving_now_and_zpd(sd))
+        q17_res.append(_eval_q17_post_fp32_bf16_polar_express_moose_lifts_log_prime_and_triality(sd))
 
     r8 = _eval_q08_hardware_and_lean()
 
@@ -1681,8 +1783,8 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
             and bool(r8["sm86_zero_stack"])
             and bool(r8["sm86_diwd_zero_sfu"])
             and bool(r8["lean_ok"])
-            and int(r8["lean_files"]) == 21
-            and int(r8["lean_theorems"]) == 133,
+            and int(r8["lean_files"]) == 22
+            and int(r8["lean_theorems"]) == 141,
             f"L2={int(r8['active_bytes']):,}B, out_r={float(r8['outlier_ratio']):.2f}, w8a8={float(r8['w8a8_drop_pp']):.2f}pp, spill=0, zero_sfu={r8['sm86_diwd_zero_sfu']}, lean={r8['lean_files']}/{r8['lean_theorems']}",
         ),
         "Q-09": (
@@ -1833,6 +1935,24 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
             and min(r["unicursal_ok"] for r in q16_res) == 1.0
             and max(r["witness_err"] for r in q16_res) < 1e-13,
             f"ising={max(r['ising_err'] for r in q16_res):.1e}, st111={max(r['stencil_err'] for r in q16_res):.1e}, d3=13/7, jshift={max(r['j_shift_err'] for r in q16_res):.1e}, wit={max(r['witness_err'] for r in q16_res):.1e}",
+        ),
+        "Q-17": (
+            min(r["pol_ok"] for r in q17_res) == 1.0
+            and max(r["inv_sqrt_err"] for r in q17_res) < 0.025
+            and min(r["pe_sv_min"] for r in q17_res) > 0.90
+            and max(r["pe_sv_max"] for r in q17_res) < 1.05
+            and max(r["mp_noise_max"] for r in q17_res) < 0.10
+            and max(r["sr_bias"] for r in q17_res) < 4e-4
+            and max(r["sym3_err"] for r in q17_res) < 1e-13
+            and max(r["mon2o_err"] for r in q17_res) < 1e-13
+            and max(r["g2i_err"] for r in q17_res) < 1e-13
+            and max(r["moose_gauge_err"] for r in q17_res) < 1e-13
+            and max(r["kk_err"] for r in q17_res) < 1e-12
+            and min(r["comma_ok"] for r in q17_res) == 1.0
+            and min(r["ray_ok"] for r in q17_res) == 1.0
+            and max(r["triality_err"] for r in q17_res) < 1e-11
+            and max(r["surp_err"] for r in q17_res) < 1e-13,
+            f"invsq={max(r['inv_sqrt_err'] for r in q17_res):.2e}, pe=[{min(r['pe_sv_min'] for r in q17_res):.2f},{max(r['pe_sv_max'] for r in q17_res):.2f}], mp_n={max(r['mp_noise_max'] for r in q17_res):.3f}, moose={max(r['moose_gauge_err'] for r in q17_res):.1e}, tri={max(r['triality_err'] for r in q17_res):.1e}",
         ),
     }
 

@@ -783,9 +783,75 @@ class TestHolofieldPhase6Possibility(unittest.TestCase):
         self.assertIn("now_buffer_energy", tel)
         self.assertGreaterEqual(int(tel["dmn_unicursal_shell"]), 0)
 
+    def test_q15_gate_q17_bf16_polar_express_moose_lifts_log_prime_triality_and_prior_surprise(self) -> None:
+        from holofield.connectome import MarmosetBrain
+        from holofield.evidence_ledger import EvidenceLedger
+        from holofield.hemispheres import BilateralCallosalBridge
+        from holofield.spinor_math import (
+            cayley_su2,
+            galois_2i_conjugate_cancel,
+            monomial_2o_step,
+            oct8_triality_pairing_check,
+            sym3_lift_vec,
+        )
+        from holofield.spinor_muon import SpinorMuon, mp2s_half_power_step, philox_stochastic_round_bf16
+        from holofield.wave_bus import HolographicWaveBus, raychaudhuri_vorticity_diagnostic
+
+        # 1. SpinorMuon polar-express & BF16 stochastic rounding option
+        w_p = torch.nn.Parameter(torch.eye(4, dtype=torch.bfloat16).unsqueeze(0).repeat(1, 2, 1, 1))
+        opt = SpinorMuon([w_p], lr=0.01, use_polar_express=True, stochastic_round_bf16=True)
+        w_p.grad = torch.randn_like(w_p)
+        opt.step()
+        self.assertTrue(bool(torch.isfinite(w_p.float()).all().item()))
+
+        w_mp = mp2s_half_power_step(
+            torch.randn((8, 16), dtype=torch.bfloat16),
+            torch.randn((8, 16), dtype=torch.float32),
+            use_bf16_polar_express=True,
+            mp_soft_floor=0.1,
+            stochastic_round_bf16=True,
+        )
+        self.assertEqual(w_mp.dtype, torch.bfloat16)
+        self.assertEqual(philox_stochastic_round_bf16(torch.zeros((4,))).dtype, torch.bfloat16)
+
+        # 2. Lifts, 2O/2I, triality
+        q = cayley_su2(torch.tensor([0.2, -0.3, 0.1], dtype=torch.float64))
+        self.assertLess(float((sym3_lift_vec(-q) + sym3_lift_vec(q)).abs().max().item()), 1e-13)
+        self.assertLess(float((monomial_2o_step(q, steps=4) - q).abs().max().item()), 1e-13)
+        self.assertLess(galois_2i_conjugate_cancel(2.0, 1.0)["prod_drift_err"], 1e-14)
+        e8 = torch.eye(8, dtype=torch.float64)
+        self.assertTrue(bool(oct8_triality_pairing_check(e8[1], e8[2], e8[4])["triality_exact"]))
+
+        # 3. Live MarmosetBrain figure-8 moose (8 B/link), WaveBus log-prime/Raychaudhuri & L2 budget
+        bridge = BilateralCallosalBridge()
+        self.assertEqual(bridge.snapshot()["moose_link_bytes"], 8)
+        wb = HolographicWaveBus()
+        self.assertEqual(wb.fast_bus_bytes, 512 * 4 * 4)
+        self.assertTrue(bool(wb.log_prime_comma_telemetry(t=1.0)["lock_avoided"]))
+        self.assertTrue(bool(raychaudhuri_vorticity_diagnostic(0.3, 0.2, 1.0)["vorticity_anti_collapse"]))
+        rf = wb.raychaudhuri_field_diagnostic()
+        self.assertIn("rate", rf)
+
+        brain = MarmosetBrain(name="Q15Tel", layer=3, seed=20261230, bilateral_v4=True)
+        self.assertLessEqual(brain.active_core_bytes, 4_456_448)
+        brain.set_moose_condensate(0.0)
+        self.assertEqual(brain.evaluate_figure8_moose()["energy"], 0.0)
+        brain.set_moose_condensate(0.5)
+        tel = brain.snapshot_telemetry(include_eyes=False)
+        self.assertIn("moose_fs", tel)
+        self.assertIn("moose_fig8_energy", tel)
+
+        # 4. EvidenceLedger pre-tick log-prior retention
+        led = EvidenceLedger()
+        led.retain_pre_tick_log_prior("sensor", [3.0, -0.5], step=7)
+        out = led.evaluate_sensory_surprise("sensor", [2.0, 1.5], record_observation=True, step=7)
+        self.assertAlmostEqual(float(out["sensory_surprise"][0].item()), -1.0, places=14)
+        self.assertAlmostEqual(float(out["sensory_surprise"][1].item()), 2.0, places=14)
+        self.assertTrue(led.verify_chain()[0])
+
     def test_q6_all_8_falsification_gates_pass(self) -> None:
         res = run_benchmark(n_seeds=10, dequant_audit=True)
-        self.assertEqual(len(res["gates"]), 16)
+        self.assertEqual(len(res["gates"]), 17)
         self.assertTrue(res["all_pass"], f"Failed gates: {[k for k, (ok, _) in res['gates'].items() if not ok]}")
 
 
