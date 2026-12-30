@@ -573,6 +573,21 @@ class HolographicWaveBus(nn.Module):
                 out[n] = random_unit_su2((self.n_blocks,), generator=gen, dtype=self.dtype, device=self.field_fast.device)
         return out
 
+    def okham_scale_telemetry(self, sigma: float = 0.5) -> Dict[str, float]:
+        """Return OKHAM d=2 reflected angular-momentum balance telemetry across fast/slow bus arms."""
+        x_fwd = float(self.field_fast.detach().norm().item())
+        y_bwd = float(self.field_slow.detach().norm().item())
+        emp = okham_balance_from_arms(x_fwd, y_bwd)
+        ref = okham_d2_angular_momentum_lock(sigma=sigma)
+        return {
+            "x_fwd": emp["x_fwd"],
+            "y_bwd": emp["y_bwd"],
+            "delta2_bus": emp["delta2"],
+            "delta2_ref": ref["delta2"],
+            "e2_ref": ref["e2"],
+            "identity_err_ref": ref["identity_err"],
+        }
+
 
 def mobius_strip_harmonics(band_amps: Tensor) -> Tensor:
     """Exact finite lower-triangular Mobius overtone stripping (I + T_div)^{-1} x.
@@ -1737,6 +1752,10 @@ __all__ = [
     "walsh_hadamard_4hub_mix",
     "multiprime_softw_subadditivity_audit",
     "JetFiltrationShtukaTracker",
+    "okham_d2_angular_momentum_lock",
+    "okham_balance_from_arms",
+    "euler_binomial_tail_weights",
+    "euler_binomial_damped_sum",
 ]
 
 
@@ -1938,3 +1957,82 @@ class JetFiltrationShtukaTracker:
         res = self.compute_barcode(d_mat)
         self.last_off_diag = int(res["off_diag_l1"])  # type: ignore[arg-type]
         return res
+
+
+def okham_d2_angular_momentum_lock(sigma: float = 0.5) -> Dict[str, float]:
+    """Unconditional OKHAM d=2 reflected angular-momentum scale-lock identity.
+
+    For dyadic arms x_2 = 2^{-sigma}, y_2 = 2^{sigma - 1} (2*x_2*y_2 == 1):
+    e_2 = x_2^2 + y_2^2, delta_2 = -ln(2)*(x_2^2 - y_2^2), and
+    delta_2^2 == ln(2)^2 * (e_2^2 - 1), vanishing iff sigma == 0.5 (x_2 == y_2).
+    """
+    sig = float(sigma)
+    ln2 = math.log(2.0)
+    x2 = 2.0 ** (-sig)
+    y2 = 2.0 ** (sig - 1.0)
+    e2 = x2 * x2 + y2 * y2
+    delta2 = -ln2 * (x2 * x2 - y2 * y2)
+    identity_err = abs(delta2 * delta2 - (ln2 * ln2) * (e2 * e2 - 1.0))
+    return {
+        "sigma": sig,
+        "x2": x2,
+        "y2": y2,
+        "e2": e2,
+        "delta2": delta2,
+        "identity_err": identity_err,
+        "balanced": identity_err < 1e-12 and abs(delta2) < 1e-12,
+    }
+
+
+def okham_balance_from_arms(x_fwd: Tensor | float, y_bwd: Tensor | float, eps: float = 1e-12) -> Dict[str, float]:
+    """Evaluate normalized OKHAM d=2 angular-momentum mismatch across empirical forward/backward arms."""
+    xf = float(x_fwd.detach().norm().item()) if isinstance(x_fwd, Tensor) else max(0.0, float(x_fwd))
+    yb = float(y_bwd.detach().norm().item()) if isinstance(y_bwd, Tensor) else max(0.0, float(y_bwd))
+    ln2 = math.log(2.0)
+    prod = 2.0 * xf * yb
+    if prod > float(eps):
+        scale = 1.0 / math.sqrt(prod)
+        xn = xf * scale
+        yn = yb * scale
+        e2 = xn * xn + yn * yn
+        delta2 = -ln2 * (xn * xn - yn * yn)
+        identity_err = abs(delta2 * delta2 - (ln2 * ln2) * (e2 * e2 - 1.0))
+    else:
+        e2 = 0.0
+        delta2 = -ln2 * (xf * xf - yb * yb)
+        identity_err = 0.0
+    return {
+        "x_fwd": xf,
+        "y_bwd": yb,
+        "e2": e2,
+        "delta2": delta2,
+        "identity_err": identity_err,
+    }
+
+
+def euler_binomial_tail_weights(
+    k_taps: int = 32,
+    *,
+    dtype: torch.dtype = torch.float64,
+    device: torch.device | str = "cpu",
+) -> Tensor:
+    """Order-K Euler-binomial tail damping weights w_r = (sum_{ell=r+1..K} C(K, ell)) / 2^K."""
+    k = max(1, int(k_taps))
+    denom = float(2 ** k)
+    vals = [sum(math.comb(k, ell) for ell in range(r + 1, k + 1)) / denom for r in range(k)]
+    return torch.tensor(vals, dtype=dtype, device=device)
+
+
+def euler_binomial_damped_sum(terms: Tensor, k_taps: int = 32) -> Tensor:
+    """Sum alternating series along last dim with K-tap Euler-binomial tail smoothing."""
+    n = int(terms.shape[-1])
+    k = min(max(1, int(k_taps)), n)
+    w_dtype = torch.float64 if terms.dtype in (torch.float64, torch.complex128) else torch.float32
+    w_tail = euler_binomial_tail_weights(k, dtype=w_dtype, device=terms.device)
+    if terms.is_complex():
+        w_tail = w_tail.to(dtype=terms.dtype)
+    if n <= k:
+        return (terms * w_tail).sum(dim=-1)
+    prefix = terms[..., :-k].sum(dim=-1)
+    tail = (terms[..., -k:] * w_tail).sum(dim=-1)
+    return prefix + tail

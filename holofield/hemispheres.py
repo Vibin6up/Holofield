@@ -32,11 +32,17 @@ import torch.nn as nn
 from torch import Tensor
 
 from holofield.evidence_ledger import EpistemicQuestion, EvidenceLedger
+from holofield.neuromodulation import transverse_born_steer, transverse_steering_cmi_bits
 from holofield.spinor_math import (
     cayley_fiber_rotor,
     cayley_su2,
     clamp_poincare_rational,
     hopf_project_s2,
+    octonion_associator,
+    octonion_conj,
+    octonion_cross7,
+    octonion_mul,
+    octonion_three_body_associator_cut,
     poincare_to_su2_cayley,
     quat_conj,
     quat_mul,
@@ -49,18 +55,60 @@ if TYPE_CHECKING:
 HemisphereMode = Literal["LOGIC", "CREATIVE", "BALANCED"]
 
 
-def octonion_conj(u: Tensor) -> Tensor:
-    """Cayley-Dickson conjugate on 8D octonion fibers (..., 8)."""
-    return torch.cat([quat_conj(u[..., :4]), -u[..., 4:]], dim=-1)
+def fano_reconstruct_7frame(e1: Tensor, e2: Tensor, e4: Tensor) -> Tensor:
+    """Deterministically reconstruct all 7 signed imaginary 8D axes from 3 orthogonal seeds.
+
+    Uses octonion_cross7: e3 = e1 x e2, e5 = e1 x e4, e6 = e2 x e4, e7 = (e1 x e2) x e4,
+    achieving 480x discrete hyperoctahedral reduction (645,120 -> 1,344).
+    """
+    e3 = octonion_cross7(e1, e2)
+    e5 = octonion_cross7(e1, e4)
+    e6 = octonion_cross7(e2, e4)
+    e7 = octonion_cross7(e3, e4)
+    return torch.stack((e1, e2, e3, e4, e5, e6, e7), dim=-2)
 
 
-def octonion_mul(u: Tensor, v: Tensor) -> Tensor:
-    """Hurwitz 8D octonion product via Cayley-Dickson doubling of quaternions."""
-    p, q = u[..., :4], u[..., 4:]
-    r, s = v[..., :4], v[..., 4:]
-    lo = quat_mul(p, r) - quat_mul(quat_conj(s), q)
-    hi = quat_mul(s, p) + quat_mul(q, quat_conj(r))
-    return torch.cat([lo, hi], dim=-1)
+def fano_killing_trace_check(
+    u: Tensor,
+    v: Tensor,
+    frame_7x8: Optional[Tensor] = None,
+    *,
+    tol: float = 1e-9,
+) -> Dict[str, object]:
+    """Verify 7D Lagrange identity, frame orthonormality & Killing trace -(1/6)Tr(C_u C_v) = <u, v>."""
+    u_d = u.to(dtype=torch.float64)
+    v_d = v.to(dtype=torch.float64)
+    if frame_7x8 is None:
+        eye8 = torch.eye(8, dtype=torch.float64, device=u_d.device)
+        frame = fano_reconstruct_7frame(eye8[1], eye8[2], eye8[4])
+    else:
+        frame = frame_7x8.to(dtype=torch.float64, device=u_d.device)
+    gram = frame @ frame.T
+    eye7 = torch.eye(7, dtype=torch.float64, device=u_d.device)
+    ortho_err = float((gram - eye7).abs().max().item())
+
+    ip = float((u_d * v_d).sum().item())
+    uv_cross = octonion_cross7(u_d, v_d)
+    lag_lhs = float((uv_cross * uv_cross).sum().item()) + ip * ip
+    lag_rhs = float((u_d * u_d).sum().item()) * float((v_d * v_d).sum().item())
+    lagrange_err = abs(lag_lhs - lag_rhs)
+
+    k_sum = 0.0
+    for k in range(7):
+        ek = frame[k]
+        k_sum += float((ek * octonion_cross7(u_d, octonion_cross7(v_d, ek))).sum().item())
+    k_trace = -(1.0 / 6.0) * k_sum
+    killing_err = abs(k_trace - ip)
+    healthy = ortho_err <= float(tol) and lagrange_err <= float(tol) and killing_err <= float(tol)
+    return {
+        "healthy": healthy,
+        "killing_trace": k_trace,
+        "inner_product": ip,
+        "killing_err": killing_err,
+        "lagrange_err": lagrange_err,
+        "ortho_err": ortho_err,
+        "reduction_factor": 480,
+    }
 
 
 def sedenion_partner(a: Tensor) -> Tensor:
@@ -202,6 +250,15 @@ class DualHemisphereController:
     curvature_c: float = 1.0
     last_k_l2c: float = 0.0
     last_k_c2l: float = 0.0
+
+    def steer_transverse_born(
+        self,
+        p_born: Tensor | float,
+        prior_bias: Optional[float] = None,
+    ) -> Dict[str, Tensor]:
+        """Marginal-preserving transverse Y-steering using executive alpha_logic prior."""
+        bias = (2.0 * float(self.alpha_logic) - 1.0) if prior_bias is None else float(prior_bias)
+        return transverse_born_steer(p_born, bias)
 
     def _clamp_alpha(self, val: float) -> float:
         return max(0.25, min(0.85, float(val)))
@@ -470,6 +527,24 @@ class BilateralCallosalBridge(nn.Module):
         self.last_epistemic_question = res["question"]  # type: ignore[assignment]
         return res
 
+    def verify_fano_frame_lock(
+        self,
+        e1: Optional[Tensor] = None,
+        e2: Optional[Tensor] = None,
+        e4: Optional[Tensor] = None,
+        *,
+        tol: float = 1e-9,
+    ) -> Dict[str, object]:
+        """Verify 3->7 Fano callosal frame reconstruction & Killing-trace metric health."""
+        eye8 = torch.eye(8, dtype=torch.float64)
+        s1 = eye8[1] if e1 is None else e1.to(dtype=torch.float64, device=eye8.device)
+        s2 = eye8[2] if e2 is None else e2.to(dtype=torch.float64, device=eye8.device)
+        s4 = eye8[4] if e4 is None else e4.to(dtype=torch.float64, device=eye8.device)
+        frame = fano_reconstruct_7frame(s1, s2, s4)
+        u = (frame[0] + 0.5 * frame[2] - 0.3 * frame[5]).to(dtype=torch.float64)
+        v = (0.4 * frame[1] + frame[3] + 0.7 * frame[6]).to(dtype=torch.float64)
+        return fano_killing_trace_check(u, v, frame_7x8=frame, tol=tol)
+
     @property
     def nbytes(self) -> int:
         total = 0
@@ -727,6 +802,24 @@ class CoupledExactXAXBPool:
     def __init__(self) -> None:
         self._pool: Dict[str, Tuple[Tensor, Tensor, Tensor]] = {}
 
+    def verify_fano_frame_lock(
+        self,
+        e1: Optional[Tensor] = None,
+        e2: Optional[Tensor] = None,
+        e4: Optional[Tensor] = None,
+        *,
+        tol: float = 1e-9,
+    ) -> Dict[str, object]:
+        """Verify 3->7 Fano callosal frame reconstruction & Killing-trace metric health."""
+        eye8 = torch.eye(8, dtype=torch.float64)
+        s1 = eye8[1] if e1 is None else e1.to(dtype=torch.float64, device=eye8.device)
+        s2 = eye8[2] if e2 is None else e2.to(dtype=torch.float64, device=eye8.device)
+        s4 = eye8[4] if e4 is None else e4.to(dtype=torch.float64, device=eye8.device)
+        frame = fano_reconstruct_7frame(s1, s2, s4)
+        u = (frame[0] + 0.5 * frame[2] - 0.3 * frame[5]).to(dtype=torch.float64)
+        v = (0.4 * frame[1] + frame[3] + 0.7 * frame[6]).to(dtype=torch.float64)
+        return fano_killing_trace_check(u, v, frame_7x8=frame, tol=tol)
+
     @property
     def nbytes(self) -> int:
         total = 0
@@ -863,6 +956,13 @@ __all__ = [
     "HemisphereMode",
     "octonion_conj",
     "octonion_mul",
+    "octonion_cross7",
+    "octonion_associator",
+    "octonion_three_body_associator_cut",
+    "fano_reconstruct_7frame",
+    "fano_killing_trace_check",
+    "transverse_born_steer",
+    "transverse_steering_cmi_bits",
     "sedenion_partner",
     "sedenion_mul",
     "bilateral_16d_fold_observe",

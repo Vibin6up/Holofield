@@ -1311,6 +1311,119 @@ def _eval_q14_genesis_shtuka_hadamard_phase_loop_and_branchial_rpn(seed: int) ->
     }
 
 
+def _eval_q15_octonionic_agency_fano_nnt_debt_okham_and_portraits(seed: int) -> Dict[str, float]:
+    from holofield.connectome import (
+        SharedOperatorCommunicatingGrid,
+        affine_shift_stretch_commutator,
+        cayley_midpoint_portrait_step,
+        classify_trace_det_portrait,
+    )
+    from holofield.evidence_ledger import compute_astra_epistemic_debt
+    from holofield.hemispheres import (
+        BilateralCallosalBridge,
+        DualHemisphereController,
+        fano_killing_trace_check,
+        fano_reconstruct_7frame,
+    )
+    from holofield.neuromodulation import transverse_steering_cmi_bits
+    from holofield.observatory import compute_aspa_stability_flux
+    from holofield.recursive_language import J3OctQutritState
+    from holofield.spinor_math import octonion_mul, octonion_three_body_associator_cut
+    from holofield.wave_bus import euler_binomial_damped_sum, okham_d2_angular_momentum_lock
+
+    gen = torch.Generator(device="cpu").manual_seed(int(seed) + 1500)
+    ctrl = DualHemisphereController(alpha_logic=0.75)
+    p_grid = torch.linspace(0.0, 1.0, 21, dtype=torch.float64)
+    st = ctrl.steer_transverse_born(p_grid)
+    steer_err = float((st["marginal"] - p_grid).abs().max().item())
+    pole_slack = max(float(st["slack"][0].item()), float(st["slack"][-1].item()))
+    eq_slack = float(st["slack"][10].item())
+    cmi_eq = transverse_steering_cmi_bits(0.75, 0.25)
+
+    u_o = torch.randn((256, 8), generator=gen, dtype=torch.float64)
+    v_o = torch.randn((256, 8), generator=gen, dtype=torch.float64)
+    degen_err = float(((octonion_mul(u_o, v_o) ** 2).sum(-1) - (u_o ** 2).sum(-1) * (v_o ** 2).sum(-1)).abs().max().item())
+    eye8 = torch.eye(8, dtype=torch.float64)
+    cut_2b = octonion_three_body_associator_cut(eye8[1], eye8[2], eye8[3])
+    cut_3b = octonion_three_body_associator_cut(eye8[1], eye8[2], eye8[4])
+    assoc_ok = 1.0 if (float(cut_2b["associator_norm"].item()) < 1e-12 and abs(float(cut_3b["associator_norm"].item()) - 2.0) < 1e-12) else 0.0
+
+    x12 = torch.randn((8,), generator=gen, dtype=torch.float64)
+    qs = J3OctQutritState(
+        diag=torch.tensor([0.5, 0.3, 0.2], dtype=torch.float64),
+        x12=x12,
+        x23=torch.randn((8,), generator=gen, dtype=torch.float64),
+        x13=torch.randn((8,), generator=gen, dtype=torch.float64),
+    )
+    qutrit_ok = 1.0 if (
+        float((qs.negate_rank2(2).x12 - x12).abs().max().item()) < 1e-14
+        and qs.project_rank1(0).coherence_norm_sq() == 0.0
+    ) else 0.0
+
+    frame = fano_reconstruct_7frame(eye8[1], eye8[2], eye8[4])
+    u7 = u_o[0].clone()
+    v7 = v_o[0].clone()
+    u7[0] = 0.0
+    v7[0] = 0.0
+    kc = fano_killing_trace_check(u7, v7, frame_7x8=frame)
+    bridge_ok = 1.0 if (bool(kc["healthy"]) and bool(BilateralCallosalBridge().verify_fano_frame_lock()["healthy"])) else 0.0
+
+    pc = SharedOperatorCommunicatingGrid.parameter_counts(64, 256, 256)
+    s_pair = torch.randn((64, 16), generator=gen, dtype=torch.float64)
+    s_pair[32:] = -s_pair[:32]
+    pool_zero = float(SharedOperatorCommunicatingGrid.pooled_hyperloop_mean(s_pair).abs().max().item())
+    nnt_out = SharedOperatorCommunicatingGrid(64, 16, seed=seed).step_ring_tract(s_pair, steps=16)
+    nnt_sep = float((nnt_out[:32] - nnt_out[32:]).norm().item())
+
+    debt_pure = compute_astra_epistemic_debt([1.0, 0.0, 0.0], tie2=False)
+    debt_tie = compute_astra_epistemic_debt([0.5, 0.5, 0.0], tie2=True)
+
+    ok_err = max(okham_d2_angular_momentum_lock(s)["identity_err"] for s in (0.25, 0.5, 0.75))
+    ns = torch.arange(1, 224, dtype=torch.float64)
+    sgn = torch.where((ns.to(torch.int64) - 1) % 2 == 0, 1.0, -1.0).to(torch.complex128)
+    terms = sgn * (ns.to(torch.complex128) ** (-(0.5 + 14.134725141734693j)))
+    euler_abs = float(euler_binomial_damped_sum(terms, k_taps=32).abs().item())
+
+    x_t = torch.randn((64,), generator=gen, dtype=torch.float64)
+    comm_err = float((affine_shift_stretch_commutator(x_t, 1.5, 0.7) - 0.35).abs().max().item())
+    _, mc = cayley_midpoint_portrait_step(torch.tensor([1.0, 0.0], dtype=torch.float64), 0.0, 4.0, steps=120)
+    regimes_ok = 1.0 if (
+        classify_trace_det_portrait(0.0, 4.0) == "CENTER"
+        and classify_trace_det_portrait(0.0, -2.0) == "SADDLE"
+        and classify_trace_det_portrait(-1.0, 4.0) == "ATTRACTING_SPIRAL"
+        and classify_trace_det_portrait(-3.0, 1.0) == "ATTRACTING_NODE"
+        and classify_trace_det_portrait(0.8, 4.0) == "REPELLING_SPIRAL"
+        and classify_trace_det_portrait(3.0, 1.0) == "REPELLING_NODE"
+    ) else 0.0
+    aspa = compute_aspa_stability_flux(
+        torch.ones((8, 4), dtype=torch.float64),
+        torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float64),
+        torch.tensor([0.0, 1.0, 0.0, 0.0], dtype=torch.float64),
+    )
+
+    return {
+        "steer_err": steer_err,
+        "pole_slack": pole_slack,
+        "eq_slack": eq_slack,
+        "cmi_eq": cmi_eq,
+        "degen_err": degen_err,
+        "assoc_ok": assoc_ok,
+        "qutrit_ok": qutrit_ok,
+        "bridge_ok": bridge_ok,
+        "nnt_comp": pc["compression_ratio"],
+        "pool_zero": pool_zero,
+        "nnt_sep": nnt_sep,
+        "debt_pure": debt_pure,
+        "debt_tie": debt_tie,
+        "ok_err": ok_err,
+        "euler_abs": euler_abs,
+        "comm_err": comm_err,
+        "center_drift": mc["energy_drift"],
+        "regimes_ok": regimes_ok,
+        "aspa_ratio": aspa["aspa_ratio"],
+    }
+
+
 def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, object]:
     seeds = list(LOCKED_EVAL_SEEDS_10[: max(1, min(10, int(n_seeds)))])
     q1_a, q1_c = [], []
@@ -1326,6 +1439,7 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
     q12_res: List[Dict[str, float]] = []
     q13_res: List[Dict[str, float]] = []
     q14_res: List[Dict[str, float]] = []
+    q15_res: List[Dict[str, float]] = []
     q1_bytes = 24
 
     for sd in seeds:
@@ -1375,6 +1489,7 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
         q12_res.append(_eval_q12_vortex_swizzle_spivak_and_dual_prime_graph(sd))
         q13_res.append(_eval_q13_spinor_looped_loxorel_llb_and_mp2s(sd))
         q14_res.append(_eval_q14_genesis_shtuka_hadamard_phase_loop_and_branchial_rpn(sd))
+        q15_res.append(_eval_q15_octonionic_agency_fano_nnt_debt_okham_and_portraits(sd))
 
     r8 = _eval_q08_hardware_and_lean()
 
@@ -1442,8 +1557,8 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
             and bool(r8["sm86_zero_stack"])
             and bool(r8["sm86_diwd_zero_sfu"])
             and bool(r8["lean_ok"])
-            and int(r8["lean_files"]) == 19
-            and int(r8["lean_theorems"]) == 116,
+            and int(r8["lean_files"]) == 20
+            and int(r8["lean_theorems"]) == 124,
             f"L2={int(r8['active_bytes']):,}B, out_r={float(r8['outlier_ratio']):.2f}, w8a8={float(r8['w8a8_drop_pp']):.2f}pp, spill=0, zero_sfu={r8['sm86_diwd_zero_sfu']}, lean={r8['lean_files']}/{r8['lean_theorems']}",
         ),
         "Q-09": (
@@ -1554,6 +1669,28 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
             and min(r["loop_ok"] for r in q14_res) == 1.0
             and min(r["rpn_ok"] for r in q14_res) == 1.0,
             f"recip={max(r['recip_err'] for r in q14_res):.1e}, piv={max(r['piv_err'] for r in q14_res):.1e}, h4={max(r['h4_err'] for r in q14_res):.1e}, loop=ok, rpn=ok",
+        ),
+        "Q-15": (
+            max(r["steer_err"] for r in q15_res) < 1e-13
+            and max(r["pole_slack"] for r in q15_res) == 0.0
+            and min(r["eq_slack"] for r in q15_res) == 0.5
+            and min(r["cmi_eq"] for r in q15_res) > 0.10
+            and max(r["degen_err"] for r in q15_res) < 1e-10
+            and min(r["assoc_ok"] for r in q15_res) == 1.0
+            and min(r["qutrit_ok"] for r in q15_res) == 1.0
+            and min(r["bridge_ok"] for r in q15_res) == 1.0
+            and min(r["nnt_comp"] for r in q15_res) > 20.0
+            and max(r["pool_zero"] for r in q15_res) < 1e-13
+            and min(r["nnt_sep"] for r in q15_res) > 0.5
+            and max(r["debt_pure"] for r in q15_res) == 0.0
+            and max(abs(r["debt_tie"] - 0.96) for r in q15_res) < 1e-12
+            and max(r["ok_err"] for r in q15_res) < 1e-13
+            and max(r["euler_abs"] for r in q15_res) < 1e-7
+            and max(r["comm_err"] for r in q15_res) < 1e-13
+            and max(r["center_drift"] for r in q15_res) < 1e-12
+            and min(r["regimes_ok"] for r in q15_res) == 1.0
+            and min(r["aspa_ratio"] for r in q15_res) > 0.5,
+            f"degen={max(r['degen_err'] for r in q15_res):.1e}, nnt={min(r['nnt_comp'] for r in q15_res):.1f}x, okham={max(r['ok_err'] for r in q15_res):.1e}, euler={max(r['euler_abs'] for r in q15_res):.1e}, ctr={max(r['center_drift'] for r in q15_res):.1e}",
         ),
     }
 

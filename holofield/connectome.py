@@ -1040,6 +1040,26 @@ class MarmosetBrain:
             "event_boundary": bool(self.last_boundary_stamp and self.last_boundary_stamp.is_boundary),
         }
 
+    def _compute_aspa_ratio_fast(self) -> float:
+        """Compute lightweight ASPA axial-core stability vs. H_L/H_R polar flux readout."""
+        core = self.wave_bus.field_fast.detach().to(dtype=torch.float32)
+        c_norms = core.norm(dim=-1)
+        ax_var = float(c_norms.var(unbiased=False).item()) if c_norms.numel() > 1 else 0.0
+        axial_stab = 1.0 / (1.0 + ax_var)
+        g_l = self.ganglia.get("ventral_what")
+        if g_l is None:
+            return 0.0
+        p_n = g_l.state.detach().to(dtype=torch.float32).reshape(-1)
+        g_r = self.ganglia_r.get("ventral_what")
+        if g_r is not None:
+            p_s = g_r.state.detach().to(dtype=torch.float32).reshape(-1)
+        else:
+            p_s = g_l.last_anchor.detach().to(dtype=torch.float32).reshape(-1)
+        n_m = min(p_n.numel(), p_s.numel())
+        pn, ps = p_n[:n_m], p_s[:n_m]
+        p_flux = float((pn - ps).norm().item() / (pn.norm().item() + ps.norm().item() + 1e-8))
+        return axial_stab * p_flux
+
     def snapshot_telemetry(self, include_eyes: bool = True) -> Dict[str, object]:
         """Compact JSON-serializable state snapshot for Observatory TUI/Web/PNG."""
         ganglia_out = []
@@ -1116,6 +1136,16 @@ class MarmosetBrain:
             "sigma_bilat": round(float(getattr(self.callosal_bridge, "last_sigma_bilat", 0.0)), 6),
             "orthant_coverage": int(self.wave_bus.clifford_tracker.visited_orthants),
             "shtuka_net_charge": int(self.shtuka_tracker.net_leg_charge) if self.shtuka_tracker is not None else 0,
+            "aspa_ratio": round(
+                float(
+                    self._compute_aspa_ratio_fast()
+                ),
+                6,
+            ),
+            "portrait_regime": classify_trace_det_portrait(
+                float(-max(0.05, self.neuromod.ne)),
+                float(max(0.1, self.last_order_r * self.last_order_r + 0.25)),
+            ),
             "sleep_kappa": round(self.sleep.drift_tracker.last_kappa, 3),
             "vision": (
                 {
@@ -1150,4 +1180,157 @@ __all__ = [
     "murray_chaudhuri_params",
     "ToroidalGridAttractor",
     "MarmosetBrain",
+    "SharedOperatorCommunicatingGrid",
+    "classify_trace_det_portrait",
+    "cayley_midpoint_portrait_step",
+    "affine_shift_stretch_commutator",
 ]
+
+
+class SharedOperatorCommunicatingGrid(torch.nn.Module):
+    """Shared-operator communicating-cell grid linked by fixed rank-1 white-matter tracts.
+
+    Shares one d_cell x d_cell core operator across n_cells persistent cell states linked
+    by scalar self-retention + rank-1 tracts (u_{ba} v_{ba}^T), yielding >20x parameter
+    compression vs. separate blocks while preserving antisymmetric (x, -x) registers
+    that pooled Hyperloop averaging annihilates identically.
+    """
+
+    def __init__(
+        self,
+        n_cells: int = 64,
+        d_cell: int = 16,
+        n_tracts: int = 256,
+        keep: float = 0.90,
+        gain: float = 0.08,
+        dtype: torch.dtype = torch.float64,
+        seed: int = 20261230,
+    ) -> None:
+        super().__init__()
+        self.n_cells = int(n_cells)
+        self.d_cell = int(d_cell)
+        self.n_tracts = int(n_tracts)
+        self.keep = float(keep)
+        self.gain = float(gain)
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        self.shared_core = torch.nn.Parameter(torch.eye(self.d_cell, dtype=dtype))
+        u_raw = torch.randn((self.d_cell,), generator=gen, dtype=dtype)
+        v_raw = torch.randn((self.d_cell,), generator=gen, dtype=dtype)
+        self.register_buffer("tract_u", u_raw / u_raw.norm().clamp_min(1e-12))
+        self.register_buffer("tract_v", v_raw / v_raw.norm().clamp_min(1e-12))
+
+    @staticmethod
+    def parameter_counts(n_cells: int = 64, d_cell: int = 256, n_tracts: int = 256) -> Dict[str, float]:
+        shared_params = float(d_cell * d_cell + n_tracts * (2 * d_cell + 1))
+        separate_params = float(n_cells * d_cell * d_cell)
+        return {
+            "shared_params": shared_params,
+            "separate_params": separate_params,
+            "compression_ratio": separate_params / max(shared_params, 1.0),
+        }
+
+    @staticmethod
+    def pooled_hyperloop_mean(states: Tensor) -> Tensor:
+        return states.mean(dim=0)
+
+    def step_ring_tract(
+        self,
+        states: Tensor,
+        *,
+        u_vec: Tensor | None = None,
+        v_vec: Tensor | None = None,
+        keep: float | None = None,
+        gain: float | None = None,
+        steps: int = 1,
+    ) -> Tensor:
+        """Advance persistent cell states via scalar retention + shifted rank-1 tract message."""
+        u_r = self.tract_u.to(device=states.device, dtype=states.dtype) if u_vec is None else u_vec
+        v_r = self.tract_v.to(device=states.device, dtype=states.dtype) if v_vec is None else v_vec
+        u_r = u_r / u_r.norm().clamp_min(1e-12)
+        v_r = v_r / v_r.norm().clamp_min(1e-12)
+        k_s = self.keep if keep is None else float(keep)
+        g_s = self.gain if gain is None else float(gain)
+        cur = states
+        for _ in range(max(1, int(steps))):
+            msg = (cur @ v_r).unsqueeze(-1) * u_r
+            cur = k_s * cur + g_s * torch.roll(msg, shifts=1, dims=0)
+        return cur
+
+
+def classify_trace_det_portrait(tr: float, det: float, eps: float = 1e-9) -> str:
+    """Classify a 2-float (tr, det) neuromodulatory switch into the 6 canonical linear regimes."""
+    t = float(tr)
+    d = float(det)
+    e = float(eps)
+    if d < -e:
+        return "SADDLE"
+    if abs(t) <= e and d > e:
+        return "CENTER"
+    disc = t * t - 4.0 * d
+    if t < -e:
+        return "ATTRACTING_SPIRAL" if disc < -e else "ATTRACTING_NODE"
+    if t > e:
+        return "REPELLING_SPIRAL" if disc < -e else "REPELLING_NODE"
+    return "CENTER"
+
+
+def cayley_midpoint_portrait_step(
+    x2: Tensor,
+    tr: float,
+    det: float,
+    *,
+    dt: float = 0.05,
+    steps: int = 1,
+    nonlinear_cap: bool = False,
+) -> Tuple[Tensor, Dict[str, float]]:
+    """Step companion system A=[[0,1],[-det,tr]] via exact 2x2 Cayley midpoint.
+
+    Conserves Center energy |det|*x_0^2 + x_1^2 exactly when tr == 0 and det > 0.
+    """
+    t = float(tr)
+    d = float(det)
+    h = 0.5 * float(dt)
+    # Closed-form (I - h A)^{-1} (I + h A) for A = [[0, 1], [-d, t]]
+    denom = 1.0 - h * t + h * h * d
+    if abs(denom) < 1e-12:
+        raise ValueError("Singular Cayley midpoint step for given (tr, det, dt)")
+    # I - h A = [[1, -h], [h*d, 1 - h*t]]; inv = [[1-h*t, h], [-h*d, 1]] / denom
+    # I + h A = [[1,  h], [-h*d, 1 + h*t]]
+    c00 = ((1.0 - h * t) * 1.0 + h * (-h * d)) / denom
+    c01 = ((1.0 - h * t) * h + h * (1.0 + h * t)) / denom
+    c10 = ((-h * d) * 1.0 + 1.0 * (-h * d)) / denom
+    c11 = ((-h * d) * h + 1.0 * (1.0 + h * t)) / denom
+    cay = torch.tensor([[c00, c01], [c10, c11]], dtype=x2.dtype, device=x2.device)
+
+    xv = x2.clone()
+    e0 = float((abs(d) * xv[..., 0] ** 2 + xv[..., 1] ** 2).mean().item())
+    sign_flips = 0
+    prev_s = float(xv[..., 0].reshape(-1)[0].item())
+    for _ in range(max(1, int(steps))):
+        xv = xv @ cay.T
+        if nonlinear_cap:
+            r2 = (xv * xv).sum(dim=-1, keepdim=True)
+            xv = xv / (1.0 + 0.5 * r2)
+        cur_s = float(xv[..., 0].reshape(-1)[0].item())
+        if cur_s * prev_s < 0.0:
+            sign_flips += 1
+        if cur_s != 0.0:
+            prev_s = cur_s
+    e_end = float((abs(d) * xv[..., 0] ** 2 + xv[..., 1] ** 2).mean().item())
+    return xv, {
+        "regime": classify_trace_det_portrait(t, d),  # type: ignore[dict-item]
+        "energy_start": e0,
+        "energy_end": e_end,
+        "energy_drift": abs(e_end - e0),
+        "sign_flips": float(sign_flips),
+    }
+
+
+def affine_shift_stretch_commutator(
+    x: Tensor,
+    stretch_p: float,
+    shift_b: float | Tensor,
+) -> Tensor:
+    """Affine ax+b shift-stretch plasticity commutator: p*(x + b) - (p*x + b) = (p - 1)*b."""
+    p = float(stretch_p)
+    return p * (x + shift_b) - (p * x + shift_b)

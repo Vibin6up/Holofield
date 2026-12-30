@@ -851,7 +851,55 @@ __all__ = [
     "BeliefSuccessorFeatures",
     "OptionEligibilityRing",
     "branchial_cluster_efe_select",
+    "transverse_born_steer",
+    "transverse_steering_cmi_bits",
 ]
+
+
+def transverse_born_steer(
+    p_born: Tensor | float,
+    steer_bias: Tensor | float,
+) -> Dict[str, Tensor]:
+    """Born-marginal-preserving transverse Y-steering with equator slack peak at p = 0.5.
+
+    Biases conditional outcomes P(X=1 | S, Y) = p +/- delta subject to
+    |delta| <= min(p, 1 - p), preserving exact unconditioned marginal p and
+    locking reflex poles p in {0, 1} to delta == 0.
+    """
+    if isinstance(p_born, Tensor):
+        p = p_born.clamp(0.0, 1.0)
+    else:
+        p = torch.tensor(float(p_born), dtype=torch.float64).clamp(0.0, 1.0)
+    slack = torch.minimum(p, 1.0 - p)
+    bias = torch.clamp(torch.as_tensor(steer_bias, dtype=p.dtype, device=p.device), -1.0, 1.0)
+    delta = bias * slack
+    p_y1 = p + delta
+    p_y0 = p - delta
+    return {
+        "p_born": p,
+        "slack": slack,
+        "delta": delta,
+        "p_y1": p_y1,
+        "p_y0": p_y0,
+        "marginal": 0.5 * (p_y1 + p_y0),
+    }
+
+
+def transverse_steering_cmi_bits(p_y1: float, p_y0: float) -> float:
+    """Binary conditional mutual information I(X : Y | S) in bits under uniform prior Y."""
+    a = max(0.0, min(1.0, float(p_y1)))
+    b = max(0.0, min(1.0, float(p_y0)))
+    if a == b:
+        return 0.0
+    px1 = 0.5 * (a + b)
+    px0 = 1.0 - px1
+    terms = [
+        (0.5 * a, a / px1 if px1 > 0.0 else 0.0),
+        (0.5 * (1.0 - a), (1.0 - a) / px0 if px0 > 0.0 else 0.0),
+        (0.5 * b, b / px1 if px1 > 0.0 else 0.0),
+        (0.5 * (1.0 - b), (1.0 - b) / px0 if px0 > 0.0 else 0.0),
+    ]
+    return float(sum(p * math.log2(r) for p, r in terms if p > 0.0 and r > 0.0))
 
 
 def branchial_cluster_efe_select(

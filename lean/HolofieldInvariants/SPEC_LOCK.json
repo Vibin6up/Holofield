@@ -156,6 +156,16 @@
       "nonsingular_su2_phase_loop_holonomy_gate_and_focus_current_alignment",
       "branchial_clone_invariance_and_multi_cluster_superposition_separation",
       "su2_rpn_lifo_push_operator_pop_depth_zero_closure"
+    ],
+    "OctonionicAgencyAndCommunicatingCells.lean": [
+      "born_marginal_preserving_transverse_steering_and_equator_slack_peak",
+      "octonion_degen_norm_artin_two_body_vs_three_body_associator_cut",
+      "qutrit_rank2_coherent_negation_preserves_face_vs_rank1_erasure",
+      "fano_three_seed_logarithmic_seven_frame_lock_and_killing_metric",
+      "shared_operator_communicating_cells_rank1_tract_vs_pooled_bottleneck",
+      "zero_sfu_future_obligation_potential_epistemic_debt_monotonicity",
+      "okham_reflected_second_arm_angular_momentum_scale_lock_and_binomial_tail",
+      "affine_shift_stretch_plasticity_commutator_and_trace_det_phase_portraits"
     ]
   },
   "files": {
@@ -177,6 +187,7 @@
     "BilateralZeroDivisorAndCliffordErgodicity.lean": "fd7a777e1595d82ee6a88111fbdee943104ea9a8d8c1b085904beffaf0179b58",
     "VortexDipoleSwizzleAndDualPrimeGraph.lean": "e6f7812550e16dca82a6b2ba4d970ffdf9f21388126a6a0be7ca59884e99d375",
     "SpinorLoopedLoxoRelAndLLB.lean": "45ad8979d8d59f69ec618093c8e73c5438ea4b49b3332a38c77cf771e9078700",
-    "ShtukaJetAndPhaseLoopCollapse.lean": "a4bb4f1a57cf9763e74e085a2ab0baa425dfe388c4c88909f15b932a6d8c140a"
+    "ShtukaJetAndPhaseLoopCollapse.lean": "a4bb4f1a57cf9763e74e085a2ab0baa425dfe388c4c88909f15b932a6d8c140a",
+    "OctonionicAgencyAndCommunicatingCells.lean": "be07bc1b3dc343f9cda58a8657b595033eb638b88531cb8d42de2fe01d69a9e9"
   }
 }

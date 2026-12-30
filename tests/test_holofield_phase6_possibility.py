@@ -641,9 +641,79 @@ class TestHolofieldPhase6Possibility(unittest.TestCase):
         self.assertIn("prime_bias_alert", fr["learning"])  # type: ignore[operator]
         self.assertIn("prime_graph_gap", fr["brain_a"])  # type: ignore[operator]
 
+    def test_q13_gate_q15_octonionic_agency_fano_nnt_debt_okham_and_aspa(self) -> None:
+        from holofield.connectome import (
+            MarmosetBrain,
+            SharedOperatorCommunicatingGrid,
+            affine_shift_stretch_commutator,
+            cayley_midpoint_portrait_step,
+            classify_trace_det_portrait,
+        )
+        from holofield.evidence_ledger import EvidenceLedger, compute_astra_epistemic_debt
+        from holofield.hemispheres import (
+            BilateralCallosalBridge,
+            DualHemisphereController,
+            fano_killing_trace_check,
+            fano_reconstruct_7frame,
+        )
+        from holofield.neuromodulation import transverse_steering_cmi_bits
+        from holofield.observatory import compute_aspa_stability_flux
+        from holofield.recursive_language import J3OctQutritState
+        from holofield.spinor_math import octonion_three_body_associator_cut
+        from holofield.wave_bus import HolographicWaveBus, okham_d2_angular_momentum_lock
+
+        ctrl = DualHemisphereController(alpha_logic=0.7)
+        st = ctrl.steer_transverse_born(0.5)
+        self.assertAlmostEqual(float(st["marginal"].item()), 0.5, places=12)
+        self.assertAlmostEqual(float(st["slack"].item()), 0.5, places=12)
+        self.assertGreater(transverse_steering_cmi_bits(float(st["p_y1"].item()), float(st["p_y0"].item())), 0.05)
+        st_pole = ctrl.steer_transverse_born(1.0)
+        self.assertEqual(float(st_pole["delta"].item()), 0.0)
+
+        eye8 = torch.eye(8, dtype=torch.float64)
+        self.assertEqual(float(octonion_three_body_associator_cut(eye8[1], eye8[2], eye8[3])["associator_norm"].item()), 0.0)
+        c3 = octonion_three_body_associator_cut(eye8[1], eye8[2], eye8[4], ignition_threshold=1.0)
+        self.assertAlmostEqual(float(c3["associator_norm"].item()), 2.0, places=12)
+        self.assertTrue(bool(c3["gnw_ignited"].item()))
+
+        x12 = eye8[1].clone()
+        qs = J3OctQutritState(diag=torch.tensor([0.5, 0.3, 0.2], dtype=torch.float64), x12=x12, x23=eye8[2], x13=eye8[4])
+        self.assertGreater(qs.negate_rank2(2).coherence_norm_sq(), 0.5)
+        self.assertEqual(qs.project_rank1(0).coherence_norm_sq(), 0.0)
+
+        frame = fano_reconstruct_7frame(eye8[1], eye8[2], eye8[4])
+        self.assertEqual(tuple(frame.shape), (7, 8))
+        self.assertTrue(bool(fano_killing_trace_check(eye8[1] + eye8[3], eye8[2] + eye8[3], frame_7x8=frame)["healthy"]))
+        self.assertTrue(bool(BilateralCallosalBridge().verify_fano_frame_lock()["healthy"]))
+
+        led = EvidenceLedger()
+        self.assertEqual(led.evaluate_epistemic_debt([1.0, 0.0, 0.0]), 0.0)
+        self.assertAlmostEqual(led.evaluate_epistemic_debt([0.5, 0.5, 0.0]), 0.96, places=12)
+        self.assertEqual(compute_astra_epistemic_debt([0.5, 0.5, 0.0], tie2=False), 0.75)
+
+        wb = HolographicWaveBus()
+        ot = wb.okham_scale_telemetry(0.5)
+        self.assertLess(ot["identity_err_ref"], 1e-13)
+        self.assertTrue(okham_d2_angular_momentum_lock(0.5)["balanced"])
+
+        grid = SharedOperatorCommunicatingGrid(n_cells=64, d_cell=16, seed=11)
+        self.assertGreater(grid.parameter_counts(64, 256, 256)["compression_ratio"], 20.0)
+        self.assertEqual(classify_trace_det_portrait(0.0, 1.0), "CENTER")
+        _, mc = cayley_midpoint_portrait_step(torch.tensor([1.0, 0.0], dtype=torch.float64), 0.0, 4.0, steps=60)
+        self.assertLess(mc["energy_drift"], 1e-12)
+        self.assertLess(float((affine_shift_stretch_commutator(torch.ones(4, dtype=torch.float64), 1.5, 0.4) - 0.2).abs().max().item()), 1e-12)
+
+        brain = MarmosetBrain(name="Q13Tel", layer=3, seed=20261230, bilateral_v4=True)
+        self.assertLessEqual(brain.active_core_bytes, 4_456_448)
+        tel = brain.snapshot_telemetry(include_eyes=False)
+        self.assertIn("aspa_ratio", tel)
+        self.assertIn("portrait_regime", tel)
+        aspa = compute_aspa_stability_flux(torch.ones((4, 4)), torch.tensor([1.0, 0.0]), torch.tensor([0.0, 1.0]))
+        self.assertGreater(aspa["aspa_ratio"], 0.5)
+
     def test_q6_all_8_falsification_gates_pass(self) -> None:
         res = run_benchmark(n_seeds=10, dequant_audit=True)
-        self.assertEqual(len(res["gates"]), 14)
+        self.assertEqual(len(res["gates"]), 15)
         self.assertTrue(res["all_pass"], f"Failed gates: {[k for k, (ok, _) in res['gates'].items() if not ok]}")
 
 

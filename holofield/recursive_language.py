@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import math
 import time
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -926,6 +927,7 @@ __all__ = [
     "qud_co_rsa_select",
     "ground_3d_telemetry_to_utterance",
     "SU2RPNStackValidator",
+    "J3OctQutritState",
 ]
 
 
@@ -984,3 +986,55 @@ class SU2RPNStackValidator:
             else:
                 return False
         return depth == 1
+
+
+@dataclass
+class J3OctQutritState:
+    """Hermitian 3x3 octonionic qutrit state J_3(O) over (Accept=0, Reject=1, Abstain=2).
+
+    Rank-2 coherent negation (I_3 - Pi_k) zeroes branch k and its two incident
+    off-diagonal 8D coherences while preserving the opposite octonionic face intact;
+    rank-1 projection collapses all three off-diagonal 8D coherences simultaneously.
+    """
+
+    diag: Tensor
+    x12: Tensor
+    x23: Tensor
+    x13: Tensor
+
+    def __post_init__(self) -> None:
+        self.diag = self.diag.reshape(3)
+        self.x12 = self.x12.reshape(8)
+        self.x23 = self.x23.reshape(8)
+        self.x13 = self.x13.reshape(8)
+
+    def negate_rank2(self, ruled_out_idx: int) -> "J3OctQutritState":
+        """Apply idempotent rank-2 coherent negation I_3 - Pi_k preserving opposite 8D face."""
+        k = int(ruled_out_idx)
+        if k not in (0, 1, 2):
+            raise ValueError(f"ruled_out_idx must be in {{0, 1, 2}}, got {k}")
+        d = self.diag.clone()
+        d[k] = 0.0
+        z8 = torch.zeros_like(self.x12)
+        if k == 0:
+            return J3OctQutritState(diag=d, x12=z8, x23=self.x23.clone(), x13=torch.zeros_like(self.x13))
+        if k == 1:
+            return J3OctQutritState(diag=d, x12=z8, x23=torch.zeros_like(self.x23), x13=self.x13.clone())
+        return J3OctQutritState(diag=d, x12=self.x12.clone(), x23=torch.zeros_like(self.x23), x13=torch.zeros_like(self.x13))
+
+    def project_rank1(self, keep_idx: int) -> "J3OctQutritState":
+        """Apply sharp rank-1 projection erasing all three off-diagonal 8D coherences."""
+        k = int(keep_idx)
+        if k not in (0, 1, 2):
+            raise ValueError(f"keep_idx must be in {{0, 1, 2}}, got {k}")
+        d = torch.zeros_like(self.diag)
+        d[k] = self.diag[k]
+        return J3OctQutritState(
+            diag=d,
+            x12=torch.zeros_like(self.x12),
+            x23=torch.zeros_like(self.x23),
+            x13=torch.zeros_like(self.x13),
+        )
+
+    def coherence_norm_sq(self) -> float:
+        return float(((self.x12 * self.x12).sum() + (self.x23 * self.x23).sum() + (self.x13 * self.x13).sum()).item())

@@ -38,6 +38,38 @@ from urllib.parse import parse_qs, urlparse
 from holofield.marmoset_world import DualMarmosetWorld
 
 
+def compute_aspa_stability_flux(
+    axial_core: object,
+    polar_north: object,
+    polar_south: object,
+    eps: float = 1e-8,
+) -> Dict[str, float]:
+    """ASPA axial-core stability vs. polar-boundary flux diagnostic readout.
+
+    Measures axial_stability = 1 / (1 + var(||axial_core||)) against normalized
+    north-south polar flux asymmetry ||N - S|| / (||N|| + ||S|| + eps).
+    """
+    import torch
+
+    core = torch.as_tensor(axial_core, dtype=torch.float64)
+    p_n = torch.as_tensor(polar_north, dtype=torch.float64).reshape(-1)
+    p_s = torch.as_tensor(polar_south, dtype=torch.float64).reshape(-1)
+    c_norms = core.norm(dim=-1) if core.dim() >= 2 else core.abs()
+    axial_var = float(c_norms.var(unbiased=False).item()) if c_norms.numel() > 1 else 0.0
+    axial_stability = 1.0 / (1.0 + axial_var)
+    n_use = min(p_n.numel(), p_s.numel())
+    if n_use == 0:
+        polar_flux = 0.0
+    else:
+        pn, ps = p_n[:n_use], p_s[:n_use]
+        polar_flux = float((pn - ps).norm().item() / (pn.norm().item() + ps.norm().item() + float(eps)))
+    return {
+        "axial_stability": axial_stability,
+        "polar_flux": polar_flux,
+        "aspa_ratio": axial_stability * polar_flux,
+    }
+
+
 def detect_lan_ip() -> str:
     """Detect primary LAN IPv4 address dynamically without sending network packets."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

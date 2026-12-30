@@ -29,7 +29,10 @@ import os
 import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, List, Literal, Sequence, Tuple
+from typing import Dict, List, Literal, Optional, Sequence, Tuple
+
+import torch
+from torch import Tensor
 
 RecordType = Literal["OBSERVATION", "EVENT_BOUNDARY", "BELIEF_REVISION", "FORGET", "EPISTEMIC_QUESTION"]
 
@@ -442,10 +445,60 @@ class EvidenceLedger:
         }
 
 
+    def evaluate_epistemic_debt(
+        self,
+        probs: Tensor | Sequence[float],
+        *,
+        tie2: Optional[bool] = None,
+        tie_tol: float = 1e-3,
+    ) -> float:
+        """Evaluate zero-SFU Astra future-obligation epistemic debt on current belief probabilities."""
+        return compute_astra_epistemic_debt(probs, tie2=tie2, tie_tol=tie_tol)
+
+
+def compute_astra_epistemic_debt(
+    probs: Tensor | Sequence[float],
+    *,
+    tie2: Optional[bool] = None,
+    tie_tol: float = 1e-3,
+) -> float:
+    """Zero-SFU Astra future-obligation epistemic debt potential V(q_eff, m).
+
+    V(q_eff, m) = 1.5 * (1 - sum_i p_i^2) + 0.21 * 1_{m=2}
+    Equals 0.0 on pure resolved beliefs [1, 0, 0], rises strictly with Gini/Tsallis-2
+    impurity, and equals 0.96 on a binary tie [0.5, 0.5, 0.0] with m=2.
+    """
+    if isinstance(probs, Tensor):
+        vals = [max(0.0, float(v)) for v in probs.detach().reshape(-1).to(dtype=torch.float64).tolist()]
+    else:
+        vals = [max(0.0, float(v)) for v in probs]
+    if not vals:
+        return 0.0
+    total = sum(vals)
+    if total > 0.0:
+        normed = [v / total for v in vals]
+    else:
+        normed = [0.0 for _ in vals]
+    sum_sq = sum(v * v for v in normed)
+    if tie2 is None:
+        s_vals = sorted(normed, reverse=True)
+        tol = float(tie_tol)
+        is_tie2 = (
+            len(s_vals) >= 2
+            and s_vals[1] > tol
+            and abs(s_vals[0] - s_vals[1]) <= tol
+            and (len(s_vals) < 3 or (s_vals[1] - s_vals[2]) > tol)
+        )
+    else:
+        is_tie2 = bool(tie2)
+    return float(1.5 * (1.0 - sum_sq) + (0.21 if is_tie2 else 0.0))
+
+
 __all__ = [
     "GENESIS_HASH",
     "RecordType",
     "EpistemicQuestion",
     "EvidenceRecord",
     "EvidenceLedger",
+    "compute_astra_epistemic_debt",
 ]

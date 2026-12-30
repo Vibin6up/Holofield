@@ -793,6 +793,11 @@ __all__ = [
     "poincare_llb_relax_step",
     "su2_phase_loop_holonomy_potential",
     "variational_focus_vector",
+    "octonion_conj",
+    "octonion_mul",
+    "octonion_cross7",
+    "octonion_associator",
+    "octonion_three_body_associator_cut",
 ]
 
 
@@ -904,3 +909,50 @@ def variational_focus_vector(
         else grad_psi * psi[..., :1]
     )
     return (float(alpha) / (2.0 * max(float(beta), 1e-12))) * j_prob
+
+
+def octonion_conj(u: Tensor) -> Tensor:
+    """Cayley-Dickson conjugate on 8D octonion fibers (..., 8)."""
+    return torch.cat((quat_conj(u[..., :4]), -u[..., 4:]), dim=-1)
+
+
+def octonion_mul(u: Tensor, v: Tensor) -> Tensor:
+    """Hurwitz/Degen 8-square norm-preserving Cayley-Dickson octonion product (..., 8)."""
+    p, q = u[..., :4], u[..., 4:]
+    r, s = v[..., :4], v[..., 4:]
+    lo = quat_mul(p, r) - quat_mul(quat_conj(s), q)
+    hi = quat_mul(s, p) + quat_mul(q, quat_conj(r))
+    return torch.cat((lo, hi), dim=-1)
+
+
+def octonion_cross7(u: Tensor, v: Tensor) -> Tensor:
+    """7D imaginary octonion cross product Im(u * v) with scalar slot zeroed."""
+    prod = octonion_mul(u, v)
+    return torch.cat((torch.zeros_like(prod[..., :1]), prod[..., 1:]), dim=-1)
+
+
+def octonion_associator(a: Tensor, b: Tensor, c: Tensor) -> Tensor:
+    """Octonionic 3-body associator [a, b, c] = (a * b) * c - a * (b * c)."""
+    return octonion_mul(octonion_mul(a, b), c) - octonion_mul(a, octonion_mul(b, c))
+
+
+def octonion_three_body_associator_cut(
+    a: Tensor,
+    b: Tensor,
+    c: Tensor,
+    ignition_threshold: float = 0.25,
+) -> dict:
+    """Evaluate 3-body associator cut ||[a, b, c]|| for irreducible 3-party GNW ignition.
+
+    Vanishes identically on any 2-body or purely quaternionic (hi == 0) slice; on pure
+    imaginary inputs with a, b in Im(H_0), equals 2 |sin theta_ab| ||c_perp||.
+    """
+    assoc = octonion_associator(a, b, c)
+    assoc_norm = assoc.norm(dim=-1)
+    ignited = assoc_norm >= float(ignition_threshold)
+    return {
+        "associator": assoc,
+        "associator_norm": assoc_norm,
+        "gnw_ignited": ignited,
+        "threshold": float(ignition_threshold),
+    }
