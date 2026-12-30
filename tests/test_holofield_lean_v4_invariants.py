@@ -1418,6 +1418,113 @@ class TestHolofieldLeanV4Invariants(unittest.TestCase):
             1e-12,
         )
 
+    def test_16_diwd_outer_envelope_contraction_rabi_throat_and_4room_contradiction(self) -> None:
+        from holofield.connectome import MarmosetBrain
+        from holofield.cuda_kernels import su2_diwd_quadrature_loops
+        from holofield.developmental_agent import EntityBelief
+        from holofield.marmoset_world import DualMarmosetWorld
+        from holofield.spinor_math import diwd_quadrature_step_su2
+
+        # 1. Super-unit DIWD envelope contracts back inside <= 1.0 in 1 step (PyTorch + CUDA parity < 1e-6)
+        n_max, fan_in = 16, 4
+        gen = torch.Generator(device="cpu").manual_seed(20261230)
+        q_raw = torch.randn((1, n_max, 4), generator=gen, dtype=torch.float32)
+        q_unit = q_raw / q_raw.norm(dim=-1, keepdim=True)
+        psi_over = q_unit * math.sqrt(1.8)  # ||Psi||^2 == 1.8 > phi_max
+        anc = q_unit.clone()
+        src_idx = torch.stack([((torch.arange(n_max) + k + 1) % n_max) for k in range(fan_in)], dim=1).to(torch.int64)
+        j_sp = torch.full((n_max, fan_in), 0.05, dtype=torch.float32)
+        act = torch.ones((n_max,), dtype=torch.float32)
+        om_z = torch.linspace(-0.2, 0.2, n_max, dtype=torch.float32)
+        bus_ap = torch.zeros((1, n_max, 4), dtype=torch.float32)
+        eta_b = torch.zeros((1, n_max), dtype=torch.float32)
+
+        out_pt = diwd_quadrature_step_su2(
+            psi=psi_over,
+            anchor=anc,
+            src_idx=src_idx,
+            j_sparse=j_sp,
+            active_mask=act,
+            omega_z=om_z,
+            bus_apical=bus_ap,
+            eta_bus=eta_b,
+            dt=0.1,
+            gamma=0.25,
+            lambda_anc=0.65,
+            j_scale=1.0,
+            d_base=0.1,
+            phi_max=0.96,
+            include_fiber=True,
+        )
+        max_n2_pt = float((out_pt * out_pt).sum(dim=-1).max().item())
+        self.assertTrue(bool(torch.isfinite(out_pt).all().item()))
+        self.assertLess(max_n2_pt, 1.0)
+
+        if torch.cuda.is_available():
+            out_cu = su2_diwd_quadrature_loops(
+                psi_over.cuda(),
+                anc.cuda(),
+                src_idx.cuda(),
+                j_sp.cuda(),
+                act.cuda(),
+                om_z.cuda(),
+                bus_apical=bus_ap.cuda(),
+                eta_bus=eta_b.cuda(),
+                steps=1,
+                dt=0.1,
+                gamma=0.25,
+                lambda_anc=0.65,
+                j_scale=1.0,
+                d_base=0.1,
+                wk_kappa=0.0,
+                phi_max=0.96,
+                include_fiber=True,
+            ).cpu()
+            self.assertTrue(bool(torch.isfinite(out_cu).all().item()))
+            self.assertLess(float((out_cu - out_pt).abs().max().item()), 1e-6)
+            self.assertLess(float((out_cu * out_cu).sum(dim=-1).max().item()), 1.0)
+
+        # 2. 64-tick bilateral MarmosetBrain keeps all su2 state & last_anchor in [0.039, 0.961]
+        br = MarmosetBrain(name="RabiThroatTest", layer=3, seed=20261230, bilateral_v4=True)
+        # Seed an over-unit anchor (||anc||^2 = 4.0) to prove active BAC/callosal anchor contraction
+        g_seed = br.ganglia["ventral_what"]
+        g_seed.last_anchor.copy_(g_seed.last_anchor / g_seed.last_anchor.norm(dim=-1, keepdim=True).clamp_min(1e-8) * 2.0)
+        for _ in range(64):
+            br.step_brain(saliences={"sensory_colliculus": 0.7, "ventral_what": 0.8, "social_other_tracker": 0.6})
+        for g_all in list(br.ganglia.values()) + list(br.ganglia_r.values()):
+            if g_all.cfg.manifold != "su2":
+                continue
+            st = g_all.state
+            an = g_all.last_anchor
+            self.assertTrue(bool(torch.isfinite(st).all().item()))
+            self.assertTrue(bool(torch.isfinite(an).all().item()))
+            s_n2 = (st * st).sum(dim=-1)
+            a_n2 = (an * an).sum(dim=-1)
+            self.assertLessEqual(float(s_n2.max().item()), 0.961, g_all.cfg.name)
+            self.assertGreaterEqual(float(s_n2.min().item()), 0.0, g_all.cfg.name)
+            self.assertLessEqual(float(a_n2.max().item()), 0.961, g_all.cfg.name)
+            self.assertGreaterEqual(float(a_n2.min().item()), 0.039, g_all.cfg.name)
+        self.assertTrue(math.isfinite(br.mean_glial_tension))
+        self.assertGreater(br.mean_glial_tension, 0.0)
+        self.assertIsNotNone(br.cavity_ledger)
+        assert br.cavity_ledger is not None
+        self.assertGreater(br.cavity_ledger.e_damped, 0.0)
+
+        # 3. 4-room west_door human contradiction & trust recovery
+        w4 = DualMarmosetWorld(seed=777, stage="D6", layout="4room", bilateral_v4=True)
+        ag_a = w4.agent_a
+        ag_a.belief.entities["west_door"] = EntityBelief(
+            pos=(4.5, 6.5), uncertainty=0.15, color="blue", locked=True, last_src="SELF_PERCEPT"
+        )
+        t0 = ag_a.human_reliability.reliability
+        res_bad = w4.human_say("red door", target="A")
+        self.assertEqual(w4.contradictions_caught, 1)
+        self.assertEqual(len(res_bad["contradictions"]), 1)
+        self.assertLess(ag_a.human_reliability.reliability, t0)
+        t1 = ag_a.human_reliability.reliability
+        w4.human_say("blue door locked", target="A")
+        self.assertGreater(ag_a.human_reliability.reliability, t1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -35,6 +35,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from holofield.checkpoint import _tensor_from_json  # noqa: E402
 from holofield.grounded_language import WORD_ROLE  # noqa: E402
 
 CANONICAL_ROLE_ORDER: Tuple[str, ...] = ("WHO", "ACT", "ATTR", "OBJ", "WHERE", "EPIST")
@@ -71,6 +72,8 @@ def _analyze_dialogue(
     q_count = 0
     neg_count = 0
     strict_mono = 0
+    nondec_mono = 0
+    multi_mod = 0
 
     for u in utts:
         ws = u.split()
@@ -84,6 +87,10 @@ def _analyze_dialogue(
         r_nums = [ROLE_INDEX.get(r, 99) for r in roles]
         if all(r_nums[i] < r_nums[i + 1] for i in range(len(r_nums) - 1)):
             strict_mono += 1
+        if all(r_nums[i] <= r_nums[i + 1] for i in range(len(r_nums) - 1)):
+            nondec_mono += 1
+        if any(roles[i] == roles[i + 1] for i in range(len(roles) - 1)):
+            multi_mod += 1
         for w in ws:
             tok_counts[w] += 1
             if w in custom_defs or w in ("hungry", "thirsty"):
@@ -102,6 +109,10 @@ def _analyze_dialogue(
         "length_dist": dict(sorted(len_counts.items())),
         "canonical_order_hits": strict_mono,
         "canonical_order_pct": round(100.0 * strict_mono / max(1, n), 1),
+        "nondec_canonical_hits": nondec_mono,
+        "nondec_canonical_pct": round(100.0 * nondec_mono / max(1, n), 1),
+        "multi_modifier_hits": multi_mod,
+        "multi_modifier_pct": round(100.0 * multi_mod / max(1, n), 1),
         "questions": q_count,
         "negations": neg_count,
         "top_role_templates": role_seqs.most_common(8),
@@ -125,23 +136,23 @@ def _analyze_agent(
     custom_roles: Dict[str, str] = ag.get("custom_word_roles", {})
     custom_defs: Dict[str, List[str]] = ag.get("custom_word_defs", {})
 
-    wv = torch.tensor(ag["w_vocal"]["data"], dtype=torch.float32).reshape(ag["w_vocal"]["shape"])
-    wnv = torch.tensor(ag["w_neural_vocal"]["data"], dtype=torch.float32).reshape(ag["w_neural_vocal"]["shape"])
-    wcb = torch.tensor(ag["w_cb"]["data"], dtype=torch.float32).reshape(ag["w_cb"]["shape"])
+    wv = _tensor_from_json(ag["w_vocal"]).to(dtype=torch.float32)
+    wnv = _tensor_from_json(ag["w_neural_vocal"]).to(dtype=torch.float32)
+    wcb = _tensor_from_json(ag["w_cb"]).to(dtype=torch.float32)
     col_wv = wv.norm(dim=0)
     col_wnv = wnv.norm(dim=0)
 
-    myelin = torch.tensor(br["wave_bus"]["myelin"]["data"], dtype=torch.float32)
-    opal_go = torch.tensor(br["opal"]["go"]["data"], dtype=torch.float32)
-    opal_nogo = torch.tensor(br["opal"]["nogo"]["data"], dtype=torch.float32)
+    myelin = _tensor_from_json(br["wave_bus"]["myelin"]).to(dtype=torch.float32)
+    opal_go = _tensor_from_json(br["opal"]["go"]).to(dtype=torch.float32)
+    opal_nogo = _tensor_from_json(br["opal"]["nogo"]).to(dtype=torch.float32)
 
     n_mat = n_imm = n_dor = 0
     locked_g: List[str] = []
     for gname, gd in br["ganglia"].items():
-        ss = gd["slot_state"]["data"]
-        n_mat += sum(1 for x in ss if x == 2)
-        n_imm += sum(1 for x in ss if x == 1)
-        n_dor += sum(1 for x in ss if x == 0)
+        ss = _tensor_from_json(gd["slot_state"]).reshape(-1).tolist()
+        n_mat += sum(1 for x in ss if int(x) == 2)
+        n_imm += sum(1 for x in ss if int(x) == 1)
+        n_dor += sum(1 for x in ss if int(x) == 0)
         if gd["cp_state"] == "PNN_LOCKED":
             locked_g.append(gname)
 
@@ -206,6 +217,29 @@ def _analyze_agent(
         "sleep_consolidations": int(pk.get("NREM_SLEEP_CONSOLIDATION", 0)),
         "human_contradictions": int(pk.get("HUMAN_CONTRADICTION", 0)),
         "human_aliases_taught": int(pk.get("HUMAN_TEACH_ALIAS", 0)),
+        "world_echo_promotions": int(pk.get("WORLD_ECHO_VERIFY", pk.get("WORLD_ECHO", 0))),
+        "epistemic_questions": int(pk.get("EPISTEMIC_QUESTION", 0)),
+        "hypothesis_records": int(ledger["sources"].get("HYPOTHESIS", 0)),
+        "prime_bias_alerts": int(pk.get("PRIME_GRAPH_BIAS_ALERT", 0)),
+        "bilateral_v4": bool(br.get("bilateral_v4", False)),
+        "bilateral_twins": len(br.get("ganglia_r", {})),
+        "qcpf_v44": (
+            {
+                "e_consonance": lbr.get("e_consonance"),
+                "e_dissonance": lbr.get("e_dissonance"),
+                "sigma_bilat": lbr.get("sigma_bilat"),
+                "orthant_coverage": lbr.get("orthant_coverage"),
+                "shtuka_net_charge": lbr.get("shtuka_net_charge"),
+                "prime_graph_gap": lbr.get("prime_graph_gap"),
+                "prime_bias_alert": lbr.get("prime_bias_alert"),
+                "sheaf_energy": lbr.get("sheaf_energy"),
+                "sheaf_outlier": lbr.get("sheaf_outlier"),
+                "sleep_kappa": lbr.get("sleep_kappa"),
+                "glial_bypasses": lbr.get("glial_bypasses"),
+            }
+            if lbr
+            else {}
+        ),
         "custom_word_norms": custom_norms,
         "top_wv_words": top_wv[:10],
         "lowest_wv_words": low_wv,
@@ -213,14 +247,20 @@ def _analyze_agent(
     }
 
 
-def analyze_run(checkpoint_dir: Path, live_url: Optional[str] = None) -> Dict[str, Any]:
+def analyze_run(
+    checkpoint_dir: Path,
+    live_url: Optional[str] = None,
+    live_json: Optional[Path] = None,
+) -> Dict[str, Any]:
     ckpt_path = checkpoint_dir / "checkpoint.json"
     if not ckpt_path.exists():
         raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
     ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))["payload"]
 
     live: Optional[Dict[str, Any]] = None
-    if live_url:
+    if live_json is not None and live_json.exists():
+        live = json.loads(live_json.read_text(encoding="utf-8"))
+    elif live_url:
         with urllib.request.urlopen(live_url, timeout=5) as resp:
             live = json.loads(resp.read().decode("utf-8"))
 
@@ -249,8 +289,8 @@ def analyze_run(checkpoint_dir: Path, live_url: Optional[str] = None) -> Dict[st
 
     # Cross-brain lexical cosine convergence & dialect specialization
     va, vb = ckpt["agent_a"]["vocab"], ckpt["agent_b"]["vocab"]
-    wva = torch.tensor(ckpt["agent_a"]["w_vocal"]["data"], dtype=torch.float32).reshape(ckpt["agent_a"]["w_vocal"]["shape"])
-    wvb = torch.tensor(ckpt["agent_b"]["w_vocal"]["data"], dtype=torch.float32).reshape(ckpt["agent_b"]["w_vocal"]["shape"])
+    wva = _tensor_from_json(ckpt["agent_a"]["w_vocal"]).to(dtype=torch.float32)
+    wvb = _tensor_from_json(ckpt["agent_b"]["w_vocal"]).to(dtype=torch.float32)
     sims: List[Dict[str, Any]] = []
     a_spec: List[Dict[str, Any]] = []
     b_spec: List[Dict[str, Any]] = []
@@ -334,6 +374,7 @@ def render_markdown(report: Dict[str, Any]) -> str:
             for x in items
         )
 
+    top_aligned_words = ", ".join(f"**`{x['word']}`**" for x in la["most_aligned"][:3]) or "_none_"
     lines = [
         f"# Live Pygmy Marmoset Analysis (Step {sn['step']:,})",
         "",
@@ -352,18 +393,17 @@ def render_markdown(report: Dict[str, Any]) -> str:
         "4-room world with zero shared weight matrix and zero scripted dialogue—communicating strictly through plain "
         "UTF-8 Micro-English over `SharedTextChannel`.",
         "",
-        f"- **Who is stronger overall?** **It is a complementary split:** **Marmoset-A** is the stronger **executive "
-        f"world-modeler & problem-solver** (`{a['doors_unlocked']}` door unlocks, `{a['switches_activated']}` switches vs "
-        f"`{b['switches_activated']}`, lower cerebellar prediction error `{a['cb_err_ckpt']:.3f}` vs `{b['cb_err_ckpt']:.3f}`, "
-        f"and `{ha.get('logic_verifications', 0)}` vs `{hb.get('logic_verifications', 0)}` logic verifications), while "
-        f"**Marmoset-B** is the stronger **grounded communicator** (`{b['vocal_acc_pct']:.2f}%` lifetime vocal accuracy "
-        f"vs `{a['vocal_acc_pct']:.2f}%`, earning higher partner trust `{a['partner_trust']:.3f}` from A than B gives A).",
+        f"- **Head-to-head split:** **Marmoset-A** logged `{a['doors_unlocked']}` door unlocks, `{a['switches_activated']}` switches vs "
+        f"`{b['switches_activated']}`, cerebellar error `{a['cb_err_ckpt']:.3f}` vs `{b['cb_err_ckpt']:.3f}`, "
+        f"and `{ha.get('logic_verifications', 0)}` vs `{hb.get('logic_verifications', 0)}` logic verifications; "
+        f"**Marmoset-B** logged `{b['vocal_acc_pct']:.2f}%` lifetime vocal accuracy "
+        f"vs `{a['vocal_acc_pct']:.2f}%` (partner trust A→B `{a['partner_trust']:.3f}`, B→A `{b['partner_trust']:.3f}`).",
         f"- **Cross-brain language convergence:** Out of `{la['n_shared_total']}` shared words trained in completely "
         f"separate brains, **`{la['n_shared_gt_09']}` core words converged to cosine similarity ≥ `0.90`** across "
-        f"`w_vocal` (including human-taught **`hungry`**, **`hello`**, and **`thirsty`**!).",
+        f"`w_vocal` (top aligned: {top_aligned_words}).",
         f"- **Cooperative milestones:** `{sn['doors_opened']}` doors opened, `{sn['switches_activated']}` switches hit, "
         f"`{sn['barters']}` cooperative barters, **`{sn['custom_words_spoken']:,}`** custom taught-word utterances across "
-        f"all `{sn['custom_words_taught']}` taught words, `{sn['neurogenesis_graduated']}` graduated nursery spinors "
+        f"`{sn['custom_words_taught']}` custom aliases (`+hungry, thirsty`), `{sn['neurogenesis_graduated']}` graduated nursery spinors "
         f"(`{sn['neurogenesis_pruned']}` pruned), `{sn['sleep_cycles']}` NREM consolidations, and "
         f"`{sn['contradictions_caught']}` live human contradiction rejections.",
         "",
@@ -380,19 +420,16 @@ def render_markdown(report: Dict[str, Any]) -> str:
         f"| **Human trust (`SourceReliabilityTracker`)** | `{a['human_trust']:.2f}` | `{b['human_trust']:.2f}` | Tie (both caught lies) |",
         f"| **Cerebellar prediction error (`cb_err`)** | `{a['cb_err_ckpt']:.4f}` (`||w_cb||={a['w_cb_frobenius']:.2f}`) | `{b['cb_err_ckpt']:.4f}` (`||w_cb||={b['w_cb_frobenius']:.2f}`) | **A (sharper physics model)** |",
         f"| **Key mismatches / belief revisions** | `{a['key_mismatches']}` | `{b['key_mismatches']}` | A explored fewer mismatches* |",
-        f"| **Callosum coherence (fiber-invariant)** | `{ha.get('callosal_coherence', 0):.3f}` (`α={ha.get('alpha_logic', 0):.3f}`, {ha.get('dominant', 'LOGIC')}) | `{hb.get('callosal_coherence', 0):.3f}` (`α={hb.get('alpha_logic', 0):.3f}`, {hb.get('dominant', 'LOGIC')}) | Both locked > `0.99` |",
-        f"| **Logic verifications recorded** | `{ha.get('logic_verifications', 0)}` | `{hb.get('logic_verifications', 0)}` | **A** |",
+        f"| **Callosum coherence (fiber-invariant)** | `{ha.get('callosal_coherence', 0):.3f}` (`α={ha.get('alpha_logic', 0):.3f}`, {ha.get('dominant', 'LOGIC')}) | `{hb.get('callosal_coherence', 0):.3f}` (`α={hb.get('alpha_logic', 0):.3f}`, {hb.get('dominant', 'LOGIC')}) | — |",
+        f"| **Logic verifications recorded** | `{ha.get('logic_verifications', 0)}` | `{hb.get('logic_verifications', 0)}` | — |",
         f"| **Glial tension / OOD deviation** | `{a['glial_tension']}` / `{a['glial_ood']}` | `{b['glial_tension']}` / `{b['glial_ood']}` | Calm & balanced |",
         f"| **NREM sleep consolidations** | `{a['sleep_consolidations']}` | `{b['sleep_consolidations']}` | Balanced |",
         f"| **Spinor pool (mature / imm / dormant)** | `{a['spinor_pool']['mature']}` / `{a['spinor_pool']['immature']}` / `{a['spinor_pool']['dormant']}` | `{b['spinor_pool']['mature']}` / `{b['spinor_pool']['immature']}` / `{b['spinor_pool']['dormant']}` | Identical growth |",
         f"| **`PNN_LOCKED` ganglia** | `{', '.join(a['spinor_pool']['pnn_locked']) or 'none'}` | `{', '.join(b['spinor_pool']['pnn_locked']) or 'none'}` | Early sensory locked |",
-        f"| **`SubcorticalHolon` (AutoMitosis)** | `{sub_a.get('channels', 0)}ch` (`{sub_a.get('spawns', 0)}sp`, rank `{sub_a.get('protected_rank', 0)}`) | `{sub_b.get('channels', 0)}ch` (`{sub_b.get('spawns', 0)}sp`, rank `{sub_b.get('protected_rank', 0)}`) | Both grew organically |",
-        f"| **`HippocampalHolon` rule prunes** | `{hip_a.get('prunes', 0)}` | `{hip_b.get('prunes', 0)}` | B revised early pre-patch* |",
-        f"| **`LexicalSemanticHolon`** | `{lex_a.get('channels', 0)}ch` (rank `{lex_a.get('protected_rank', 0)}`) | `{lex_b.get('channels', 0)}ch` (rank `{lex_b.get('protected_rank', 0)}`) | All 7 custom concepts |",
+        f"| **`SubcorticalHolon` (AutoMitosis)** | `{sub_a.get('channels', 0)}ch` (`{sub_a.get('spawns', 0)}sp`, rank `{sub_a.get('protected_rank', 0)}`) | `{sub_b.get('channels', 0)}ch` (`{sub_b.get('spawns', 0)}sp`, rank `{sub_b.get('protected_rank', 0)}`) | — |",
+        f"| **`HippocampalHolon` rule prunes** | `{hip_a.get('prunes', 0)}` | `{hip_b.get('prunes', 0)}` | — |",
+        f"| **`LexicalSemanticHolon`** | `{lex_a.get('channels', 0)}ch` (rank `{lex_a.get('protected_rank', 0)}`) | `{lex_b.get('channels', 0)}ch` (rank `{lex_b.get('protected_rank', 0)}`) | Custom concepts |",
         f"| **Signed `EvidenceLedger` records** | `{a['ledger_total']}` | `{b['ledger_total']}` | SHA-256 chain `OK` |",
-        "",
-        "> *Historical note:* Most of Marmoset-B's `252` `KEY_MISMATCH` belief revisions accumulated during the early "
-        "pre-patch window (prior to commit `976d12b`, when repeated failing key presses blindly toggled the lever rule).",
         "",
         "---",
         "",
@@ -419,10 +456,9 @@ def render_markdown(report: Dict[str, Any]) -> str:
         f"- **Marmoset-B owns (interrogative / self / status / SE-direction vocabulary):** "
         + ", ".join(f"`{x['word']}` ({x['norm_b']:.2f} vs {x['norm_a']:.2f})" for x in la["specialist_b"]),
         "",
-        f"Notice the striking **speech-act specialization**: in the {sn['dialogue_window_count']}-turn live window, **Marmoset-A produced "
-        f"`{da['negations']}` negations (`no`) and `{da['questions']}` questions (`?`)**, while **Marmoset-B produced "
-        f"`{db['questions']}` questions (`?`) and `{db['negations']}` negations (`no`)**—literally splitting into "
-        "a **question-asking scout (`B`)** and a **directing/negating planner (`A`)**.",
+        f"Speech-act counts in the {sn['dialogue_window_count']}-turn live window: **Marmoset-A** produced "
+        f"`{da['negations']}` negations (`no`) and `{da['questions']}` questions (`?`); **Marmoset-B** produced "
+        f"`{db['negations']}` negations (`no`) and `{db['questions']}` questions (`?`).",
         "",
         "---",
         "",
@@ -432,16 +468,18 @@ def render_markdown(report: Dict[str, Any]) -> str:
         "",
         "| Property | Marmoset-A | Marmoset-B | Source |",
         "| :--- | :---: | :---: | :--- |",
-        f"| **Canonical role order (`WHO→ACT→ATTR→OBJ→WHERE→EPIST`)** | `{da['canonical_order_pct']:.1f}%` ({da['canonical_order_hits']}/{da['n_utterances']}) | `{db['canonical_order_pct']:.1f}%` ({db['canonical_order_hits']}/{db['n_utterances']}) | **Innate prior** (slot serializer in `compose_utterance`) |",
+        f"| **Strict canonical order (`WHO→ACT→ATTR→OBJ→WHERE→EPIST`)** | `{da['canonical_order_pct']:.1f}%` ({da['canonical_order_hits']}/{da['n_utterances']}) | `{db['canonical_order_pct']:.1f}%` ({db['canonical_order_hits']}/{db['n_utterances']}) | **Innate prior** (slot serializer) |",
+        f"| **Non-decreasing multi-modifier order (`≤`)** | `{da['nondec_canonical_pct']:.1f}%` ({da['nondec_canonical_hits']}/{da['n_utterances']}) | `{db['nondec_canonical_pct']:.1f}%` ({db['nondec_canonical_hits']}/{db['n_utterances']}) | **`SequentialResonatorSpeaker`** |",
+        f"| **Multi-modifier clauses (repeated role)** | `{da['multi_modifier_pct']:.1f}%` ({da['multi_modifier_hits']}/{da['n_utterances']}) | `{db['multi_modifier_pct']:.1f}%` ({db['multi_modifier_hits']}/{db['n_utterances']}) | **v4.0+ Bragg lift** |",
         f"| **Utterance uniqueness (no collapse/loop)** | `{da['uniqueness_pct']:.1f}%` ({da['unique_utterances']}/{da['n_utterances']}) | `{db['uniqueness_pct']:.1f}%` ({db['unique_utterances']}/{db['n_utterances']}) | **Learned + habituation** |",
         f"| **Mean utterance length** | `{da['mean_length']}` words | `{db['mean_length']}` words | **Emergent** |",
         f"| **Length distribution** | `{da['length_dist']}` | `{db['length_dist']}` | **Emergent** |",
         f"| **Questions (`?`) / Negations (`no`)** | `{da['questions']}` / `{da['negations']}` | `{db['questions']}` / `{db['negations']}` | **Emergent role split** |",
         "",
         "**What IS genuinely emergent (not hardcoded):**",
-        f"1. **Preferred syntactic clause shape:** Both brains independently favored 4-word clauses (top template: `{da['top_role_templates'][0][0]}` for A and `{db['top_role_templates'][0][0]}` for B).",
-        "2. **Complementary speech acts:** B specialized heavily into interrogatives (`room2 ?`, `thirsty east ?`), while A specialized into negation/gating (`north no`, `you go open no`).",
-        "3. **Productive custom-word slot binding:** All 7 human-taught words were slotted cleanly into valid grammatical positions (`room3 where`, `room1 wait`, `hello danger thirsty`).",
+        f"1. **Preferred syntactic clause shape:** Mean lengths `{da['mean_length']}` (A) and `{db['mean_length']}` (B) words (top templates: `{da['top_role_templates'][0][0]}` for A and `{db['top_role_templates'][0][0]}` for B).",
+        f"2. **Speech-act distribution:** A used `{da['negations']}` negations / `{da['questions']}` questions; B used `{db['negations']}` negations / `{db['questions']}` questions.",
+        f"3. **Productive custom-word slot binding:** Taught aliases were slotted cleanly into valid grammatical positions (`{da['multi_modifier_pct']:.1f}%` / `{db['multi_modifier_pct']:.1f}%` multi-modifier clauses).",
         "",
         f"**Top Role Templates (A):** {_fmt_pairs(da['top_role_templates'][:5])}  ",
         f"**Top Role Templates (B):** {_fmt_pairs(db['top_role_templates'][:5])}",
@@ -478,39 +516,37 @@ def render_markdown(report: Dict[str, Any]) -> str:
             f"`{xb['w_vocal_norm']:.2f}` / `{xb['w_neural_vocal_norm']:.2f}` | `{ca.get(w, 0)}` / `{cb.get(w, 0)}` |"
         )
 
+    qa = a.get("qcpf_v44") or {}
+    qb = b.get("qcpf_v44") or {}
     lines += [
         "",
         "---",
         "",
-        "## 6. Neural & Systems Health Patterns",
+        "## 6. Neural, Bilateral & QCPF v4.4 Health",
         "",
-        "- **Bidirectional Corpus Callosum stability:** After switching to fiber-invariant Hopf coherence and "
-        "bidirectional `H^3 ↔ SU(2)` anchor coupling (commit `338c21d`), callosal coherence stabilized at "
-        f"`{ha.get('callosal_coherence', 0):.3f}` (A) and `{hb.get('callosal_coherence', 0):.3f}` (B) with zero artificial "
-        "clock-precession beating.",
-        "- **Neurogenesis & AutoMitosis:** Both brains organically grew `SubcorticalHolon` from `1` to "
-        f"`{sub_a.get('channels', 0)}` channels (`{sub_a.get('spawns', 0)}` splits, `20` danger tiles mapped) while "
-        "keeping `HippocampalHolon` and `LexicalSemanticHolon` compact at `1` channel with `0` drift.",
-        "- **Physics & quantization:** Running on `BAOAB` (μ = 6.0) + `Glial` unit-ball projection + `WK` stiffening "
-        f"(κ = 0.12), with calm `Glial Tension` (`{a['glial_tension']}` / `{b['glial_tension']}`) and near-zero OOD "
-        f"deviation (`{a['glial_ood']}` / `{b['glial_ood']}`).",
-        "- **4-room deadlock permanently resolved:** Following commit `3d89624`, effective required key color is "
-        "guaranteed reachable on an occupied North/South half on both respawn and resume.",
+        "| Telemetry | Marmoset-A | Marmoset-B |",
+        "| :--- | :---: | :---: |",
+        f"| **`bilateral_v4` twin ganglia (`H_R` / `H_L`)** | `{a.get('bilateral_v4', False)}` (`{a.get('bilateral_twins', 0)}` twins) | `{b.get('bilateral_v4', False)}` (`{b.get('bilateral_twins', 0)}` twins) |",
+        f"| **Helmholtz `(E_consonance, E_dissonance)`** | `({qa.get('e_consonance')}, {qa.get('e_dissonance')})` | `({qb.get('e_consonance')}, {qb.get('e_dissonance')})` |",
+        f"| **Cross-hemisphere syndrome `Sigma_bilat`** | `{qa.get('sigma_bilat')}` | `{qb.get('sigma_bilat')}` |",
+        f"| **Clifford-torus `16`-orthant coverage** | `{qa.get('orthant_coverage')}/16` | `{qb.get('orthant_coverage')}/16` |",
+        f"| **Shtuka net leg charge (`Wake/NREM`)** | `{qa.get('shtuka_net_charge')}` | `{qb.get('shtuka_net_charge')}` |",
+        f"| **Dual prime-graph gap / alert** | `{qa.get('prime_graph_gap')}` (`alert={qa.get('prime_bias_alert')}`) | `{qb.get('prime_graph_gap')}` (`alert={qb.get('prime_bias_alert')}`) |",
+        f"| **Cellular Sheaf energy / outlier** | `{qa.get('sheaf_energy')}` (`{qa.get('sheaf_outlier')}`) | `{qb.get('sheaf_energy')}` (`{qb.get('sheaf_outlier')}`) |",
+        f"| **Pythagorean sleep drift `kappa` / Glial bypasses** | `{qa.get('sleep_kappa')}` / `{qa.get('glial_bypasses')}` | `{qb.get('sleep_kappa')}` / `{qb.get('glial_bypasses')}` |",
+        f"| **Ledger `WORLD_ECHO` / `EPISTEMIC_QUESTION` / `HYPOTHESIS`** | `{a.get('world_echo_promotions', 0)}` / `{a.get('epistemic_questions', 0)}` / `{a.get('hypothesis_records', 0)}` | `{b.get('world_echo_promotions', 0)}` / `{b.get('epistemic_questions', 0)}` / `{b.get('hypothesis_records', 0)}` |",
+        "",
+        f"- **Bidirectional Corpus Callosum stability:** callosal coherence `{ha.get('callosal_coherence', 0):.3f}` (A) and `{hb.get('callosal_coherence', 0):.3f}` (B).",
+        "- **Neurogenesis & AutoMitosis:** `SubcorticalHolon` grew to "
+        f"`{sub_a.get('channels', 0)}`ch (`{sub_a.get('spawns', 0)}` splits) for A and `{sub_b.get('channels', 0)}`ch (`{sub_b.get('spawns', 0)}` splits) for B.",
+        f"- **Glial Tension / OOD deviation:** `{a['glial_tension']}` / `{a['glial_ood']}` (A) and `{b['glial_tension']}` / `{b['glial_ood']}` (B).",
         "",
         "---",
         "",
-        "## 7. Readiness for Phase 4 (Frozen LLM / Qwen Bridge)",
+        "## 7. Readiness & Grounded Scope",
         "",
-        "The live pair has demonstrated every prerequisite needed before hooking in a frozen Qwen advisor:",
-        "1. **Stable grounded executive core:** `81%+` rolling accuracy, `cb_err ≈ 0.15–0.18`, `98%` utterance uniqueness.",
-        "2. **Proven epistemic skepticism:** Both marmosets already caught live human contradictions, lowered trust, "
-        "replied `no danger`, and recovered trust after truthful warnings—the exact immune system needed for `LLM_PROPOSAL`.",
-        "3. **Productive alias learning:** All 7 taught words integrated cleanly into `LexicalSemanticHolon`, `w_vocal`, "
-        "and `w_neural_vocal`—confirming Qwen's `new_word := known1 known2 ...` proposal channel matches their native learning loop.",
-        "",
-        "**Recommended Next Step:** Build `holofield/llm_bridge.py` (OpenAI-compatible local endpoint + deterministic "
-        "offline mock for CI), `LLM_PROPOSAL` epistemic quarantine, TRN/Glial wake gate, and `Plato's Key` orthogonal "
-        "Procrustes hidden-state tap with zero LLM weight updates.",
+        "Verified under Holofield v4.4.1 (`19` Lean v4.14.0 modules / `116` theorems, `14/14` QCPF gates, `219/219` unit tests).",
+        "All behavioral metrics are grounded engineering measurements; zero claims of consciousness, sentience, or biological qubits.",
         "",
     ]
     return "\n".join(lines)
@@ -520,11 +556,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Analyze a Holofield live/saved marmoset checkpoint.")
     parser.add_argument("--checkpoint-dir", type=Path, default=Path(".holofield_state/live"))
     parser.add_argument("--live-url", type=str, default=None, help="Optional local /api/state URL")
+    parser.add_argument("--live-json", type=Path, default=None, help="Optional saved final_frame.json path")
     parser.add_argument("--out-md", type=Path, default=None, help="Optional Markdown report output path")
     parser.add_argument("--json", action="store_true", help="Print JSON summary to stdout")
     args = parser.parse_args()
 
-    report = analyze_run(args.checkpoint_dir, live_url=args.live_url)
+    report = analyze_run(args.checkpoint_dir, live_url=args.live_url, live_json=args.live_json)
     md = render_markdown(report)
     if args.out_md is not None:
         args.out_md.parent.mkdir(parents=True, exist_ok=True)

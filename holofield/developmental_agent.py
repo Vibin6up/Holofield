@@ -1156,7 +1156,7 @@ class AutonomousMarmosetAgent:
             contradiction = "DANGER_LURE"
             pushback = "no danger"
         else:
-            door_eb = _fresh("door")
+            door_eb = next((eb for dn in ("door", "west_door", "east_door") if (eb := _fresh(dn)) is not None), None)
             if door_eb is not None and any(w in toks for w in ("door", "locked", "open")):
                 if "red" in toks and door_eb.color == "blue":
                     contradiction = "DOOR_COLOR_IS_BLUE"
@@ -1196,7 +1196,7 @@ class AutonomousMarmosetAgent:
             }
 
         # Check corroboration against fresh SELF_PERCEPT to let trust recover truthfully
-        door_eb = _fresh("door")
+        door_eb = next((eb for dn in ("door", "west_door", "east_door") if (eb := _fresh(dn)) is not None), None)
         if door_eb is not None and "door" in toks:
             color_ok = (door_eb.color in toks)
             lock_ok = (("locked" in toks and door_eb.locked) or ("open" in toks and not door_eb.locked))

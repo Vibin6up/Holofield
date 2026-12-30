@@ -760,13 +760,30 @@ class MarmosetBrain:
                     pi_n, pm_n, po_n = cayley_rabi_3shell_step(
                         g_in.state[:n_s], g_mid.state[:n_s], g_out.state[:n_s], tau=0.08
                     )
+                    e_pre = float(((pi_n * pi_n).sum() + (pm_n * pm_n).sum() + (po_n * po_n).sum()).item())
+                    phi_cap = 0.96 if self.harmonic_cognition_v41 else 1.0
+
+                    def _cap_throat_zero_sfu(p_t: Tensor) -> Tensor:
+                        for _ in range(2):
+                            r2 = (p_t * p_t).sum(dim=-1, keepdim=True).clamp_min(1e-6)
+                            sc = torch.where(
+                                r2 > phi_cap,
+                                (r2 + 3.0 * phi_cap) / (3.0 * r2 + phi_cap),
+                                torch.ones_like(r2),
+                            )
+                            p_t = p_t * sc
+                        return p_t
+
+                    pi_n = _cap_throat_zero_sfu(pi_n)
+                    pm_n = _cap_throat_zero_sfu(pm_n)
+                    po_n = _cap_throat_zero_sfu(po_n)
+                    e_post = float(((pi_n * pi_n).sum() + (pm_n * pm_n).sum() + (po_n * po_n).sum()).item())
                     g_in.state[:n_s].copy_(pi_n.detach())
                     g_mid.state[:n_s].copy_(pm_n.detach())
                     g_out.state[:n_s].copy_(po_n.detach())
                     if self.cavity_ledger is not None:
-                        self.cavity_ledger.e_active = float(
-                            ((pi_n * pi_n).sum() + (pm_n * pm_n).sum() + (po_n * po_n).sum()).item()
-                        )
+                        self.cavity_ledger.e_active = e_post
+                        self.cavity_ledger.e_damped += max(0.0, e_pre - e_post)
                 for g_ahp in self.ganglia.values():
                     if g_ahp.cfg.open_throat_v41 and g_ahp.cfg.manifold == "su2":
                         g_ahp.trigger_ahp_recirculation(bool(g_ahp.last_collapse.get("q_acc", 0.0) > 0.75))
@@ -932,14 +949,16 @@ class MarmosetBrain:
                             bac_vec = jia_clamp_cayley_vec(bac_delta[..., 1:4])
                             bac_eff = torch.cat([bac_delta[..., :1], bac_vec], dim=-1)
                             new_anc = 0.92 * anc + 0.08 * (anc + 0.15 * bac_eff)
-                            phi_na = (new_anc * new_anc).sum(dim=-1, keepdim=True).clamp(min=0.04, max=1.0)
+                            phi_na_raw = (new_anc * new_anc).sum(dim=-1, keepdim=True).clamp_min(1e-8)
                             if g_r.cfg.subunit_diwd:
-                                # Scale down cleanly into [0.04, 1.0] without unit clamping
-                                over = phi_na > 1.0
-                                if bool(over.any().item()):
-                                    new_anc = torch.where(over, new_anc / phi_na.sqrt(), new_anc)
+                                phi_cap_a = 0.96 if g_r.cfg.open_throat_v41 else 1.0
+                                new_anc = torch.where(
+                                    phi_na_raw > phi_cap_a,
+                                    new_anc * ((phi_cap_a / phi_na_raw).sqrt()),
+                                    torch.where(phi_na_raw < 0.04, new_anc * ((0.04 / phi_na_raw).sqrt()), new_anc),
+                                )
                             else:
-                                new_anc = new_anc / phi_na.sqrt()
+                                new_anc = new_anc / phi_na_raw.sqrt()
                             g_r.last_anchor.copy_(new_anc.detach())
                             p_abs_vals.append(float(g_r.last_collapse.get("p_abstain", 0.0)))
                         elif g_r.cfg.manifold == "s2":

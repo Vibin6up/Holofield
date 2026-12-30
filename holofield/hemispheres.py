@@ -565,17 +565,31 @@ class BilateralCallosalBridge(nn.Module):
             if allow_r2l_anchor and (not abstain_commit) and ganglion_l.cp_state != "PNN_LOCKED":
                 step_l = (strength * g_pv_r2l * act_l).unsqueeze(-1) * (tgt_l - pl)
                 anc_l = ganglion_l.last_anchor[:n].to(dtype=torch.float32) + 0.35 * step_l
-                phi_al = (anc_l * anc_l).sum(dim=-1, keepdim=True).clamp(min=0.04, max=1.0)
-                if not ganglion_l.cfg.subunit_diwd:
-                    anc_l = anc_l / phi_al.sqrt()
+                phi_al_raw = (anc_l * anc_l).sum(dim=-1, keepdim=True).clamp_min(1e-8)
+                if ganglion_l.cfg.subunit_diwd:
+                    phi_cap_l = 0.96 if ganglion_l.cfg.open_throat_v41 else 1.0
+                    anc_l = torch.where(
+                        phi_al_raw > phi_cap_l,
+                        anc_l * ((phi_cap_l / phi_al_raw).sqrt()),
+                        torch.where(phi_al_raw < 0.04, anc_l * ((0.04 / phi_al_raw).sqrt()), anc_l),
+                    )
+                else:
+                    anc_l = anc_l / phi_al_raw.sqrt()
                 ganglion_l.last_anchor[:n].copy_(anc_l.to(dtype=ganglion_l.last_anchor.dtype))
 
             if (not abstain_commit) and ganglion_r.cp_state != "PNN_LOCKED":
                 step_r = (strength * g_pv_l2r * act_r).unsqueeze(-1) * (tgt_r - pr)
                 anc_r = ganglion_r.last_anchor[:n].to(dtype=torch.float32) + 0.35 * step_r
-                phi_ar = (anc_r * anc_r).sum(dim=-1, keepdim=True).clamp(min=0.04, max=1.0)
-                if not ganglion_r.cfg.subunit_diwd:
-                    anc_r = anc_r / phi_ar.sqrt()
+                phi_ar_raw = (anc_r * anc_r).sum(dim=-1, keepdim=True).clamp_min(1e-8)
+                if ganglion_r.cfg.subunit_diwd:
+                    phi_cap_r = 0.96 if ganglion_r.cfg.open_throat_v41 else 1.0
+                    anc_r = torch.where(
+                        phi_ar_raw > phi_cap_r,
+                        anc_r * ((phi_cap_r / phi_ar_raw).sqrt()),
+                        torch.where(phi_ar_raw < 0.04, anc_r * ((0.04 / phi_ar_raw).sqrt()), anc_r),
+                    )
+                else:
+                    anc_r = anc_r / phi_ar_raw.sqrt()
                 ganglion_r.last_anchor[:n].copy_(anc_r.to(dtype=ganglion_r.last_anchor.dtype))
 
             mean_rho = float(0.5 * (rho_r2l.mean().item() + rho_l2r.mean().item()))

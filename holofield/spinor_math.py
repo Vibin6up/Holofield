@@ -706,12 +706,14 @@ def diwd_quadrature_step_su2(
 
     # Stage II: zero-SFU radial quadrature update (supports open toroidal throat [0.04, 0.96] + AHP)
     phi_hi = float(phi_max)
-    phi = (psi * psi).sum(dim=-1, keepdim=True).clamp(min=0.04, max=phi_hi)
+    phi_raw = (psi * psi).sum(dim=-1, keepdim=True).clamp_min(1e-6)
+    phi = phi_raw.clamp(min=0.04, max=phi_hi)
     if sc_popout:
+        phi_s = phi_raw
         for _ in range(3):
-            sc = (phi + 3.0 * phi_hi) / (3.0 * phi + phi_hi)
+            sc = (phi_s + 3.0 * phi_hi) / (3.0 * phi_s + phi_hi)
             psi = psi * sc
-            phi = phi * sc * sc
+            phi_s = phi_s * sc * sc
     else:
         if isinstance(post_burst, Tensor):
             pb_mask = post_burst.to(device=psi.device, dtype=psi.dtype)
@@ -739,7 +741,7 @@ def diwd_quadrature_step_su2(
         if gamma_ahp > 0.0 and has_pb:
             d_phi = d_phi - dt * float(gamma_ahp) * pb_mask * (phi - 0.5)
         phi_new = (phi + d_phi).clamp(min=0.04, max=phi_hi)
-        scale = (phi + 3.0 * phi_new) / (3.0 * phi + phi_new)
+        scale = (phi_raw + 3.0 * phi_new) / (3.0 * phi_raw + phi_new)
         psi = psi * scale
 
     return psi.squeeze(0) if squeeze else psi

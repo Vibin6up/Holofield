@@ -799,6 +799,8 @@ class Holosphere(nn.Module):
                 self.clifford_tracker.observe_spinors(next_psi)
             self.last_fp_loss = float(((next_psi - state) ** 2).sum(dim=-1).detach().mean().item())
             h_rec = self._gather_field(state, j_scale=j_scale)
+            _, glial_tens = glial_unit_ball_project(h_rec + lam * eff_anc)
+            self.last_glial_tension = float(glial_tens.detach().mean().item())
             energy = (
                 GenericLyapunovHalter.energy(state, eff_anc, h_rec, lam)
                 if compute_energy

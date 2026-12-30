@@ -834,16 +834,18 @@ void su2_diwd_quadrature_kernel(
 
             // Stage II: Zero-SFU cnoidal-WK-Anselmi radial quadrature & single-div Pade sqrt
             // Supports symmetric [0.04f, phi_max] open toroidal throat + post-burst AHP recirculation.
-            float phi = fmaf(
-                psi.x, psi.x, fmaf(psi.y, psi.y, fmaf(psi.z, psi.z, psi.w * psi.w))
+            const float phi_raw = fmaxf(
+                1e-6f,
+                fmaf(psi.x, psi.x, fmaf(psi.y, psi.y, fmaf(psi.z, psi.z, psi.w * psi.w)))
             );
-            phi = fminf(phi_max, fmaxf(0.04f, phi));
+            const float phi = fminf(phi_max, fmaxf(0.04f, phi_raw));
             if (sc_popout != 0) {
                 // 3 scalar Halley/Pade sub-steps for 1-tick exogenous SC reflex pop-out (0.04 -> phi_max)
+                float phi_s = phi_raw;
                 for (int sp = 0; sp < 3; ++sp) {
-                    const float sc = (phi + 3.0f * phi_max) * __frcp_rn(3.0f * phi + phi_max);
+                    const float sc = (phi_s + 3.0f * phi_max) * __frcp_rn(3.0f * phi_s + phi_max);
                     psi = make_float4(psi.x * sc, psi.y * sc, psi.z * sc, psi.w * sc);
-                    phi = phi * sc * sc;
+                    phi_s = phi_s * sc * sc;
                 }
             } else {
                 const float eta_eff = (post_burst != 0) ? 0.0f : eta_i;
@@ -858,7 +860,7 @@ void su2_diwd_quadrature_kernel(
                     d_phi -= dt * gamma_ahp * (phi - 0.5f);
                 }
                 const float phi_new = fminf(phi_max, fmaxf(0.04f, phi + d_phi));
-                const float scale = (phi + 3.0f * phi_new) * __frcp_rn(3.0f * phi + phi_new);
+                const float scale = (phi_raw + 3.0f * phi_new) * __frcp_rn(3.0f * phi_raw + phi_new);
                 psi = make_float4(psi.x * scale, psi.y * scale, psi.z * scale, psi.w * scale);
             }
 
