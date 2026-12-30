@@ -361,6 +361,45 @@ class CompetingHazardHalter:
         phi = float((psi * psi).sum(dim=-1).mean().item())
         return max(0.0, phi * (1.0 - s_val * s_val))
 
+    @staticmethod
+    def evaluate_phase_loop_gate(
+        q_loop: Tensor,
+        q_acc: float,
+        q_rej: float,
+        p_abstain: float,
+        *,
+        v_loop_max: float = 1.5,
+        ledger: object | None = None,
+    ) -> Dict[str, object]:
+        """Nonsingular SU(2) phase-loop holonomy collapse gate.
+
+        Permits collapse near resonant +I_2 closure (V_loop <= v_loop_max) and vetoes
+        premature collapse into p_abstain on frustrated -I_2 Mobius/Klein half-twists.
+        """
+        from holofield.spinor_math import su2_phase_loop_holonomy_potential
+
+        v_val = float(su2_phase_loop_holonomy_potential(q_loop).mean().item())
+        allowed = v_val <= float(v_loop_max)
+        if not allowed:
+            return {
+                "allowed": False,
+                "v_loop": v_val,
+                "q_acc": 0.0,
+                "q_rej": 0.0,
+                "p_abstain": 1.0,
+            }
+        w_col = max(0.0, float(q_acc) + float(q_rej)) * 0.05
+        if ledger is not None and hasattr(ledger, "book_collapse_work"):
+            ledger.book_collapse_work(w_col)  # type: ignore[attr-defined]
+        return {
+            "allowed": True,
+            "v_loop": v_val,
+            "q_acc": float(q_acc),
+            "q_rej": float(q_rej),
+            "p_abstain": float(p_abstain),
+            "collapse_work": w_col,
+        }
+
     def evaluate(
         self,
         psi: Tensor,

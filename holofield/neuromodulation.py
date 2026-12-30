@@ -782,4 +782,59 @@ __all__ = [
     "NeuromodulatorQuadrant",
     "BeliefSuccessorFeatures",
     "OptionEligibilityRing",
+    "branchial_cluster_efe_select",
 ]
+
+
+def branchial_cluster_efe_select(
+    branch_spinors: Tensor,
+    branch_scores: Tensor,
+    *,
+    overlap_thresh: float = 0.85,
+) -> Dict[str, object]:
+    """Clone-invariant branchial overlap clustering (k <= 8, <= 256 B overlap matrix).
+
+    Clusters redundant clones satisfying |<psi_a, psi_b>|^2 >= overlap_thresh via
+    connected components so duplicate clones cannot inflate weak branch scores.
+    Returns selected branch index, cluster count, and per-cluster pooled weights.
+    """
+    psi = branch_spinors.detach().to(dtype=torch.float64)
+    if psi.dim() == 1:
+        psi = psi.unsqueeze(0)
+    k_n = int(psi.shape[0])
+    sc = branch_scores.detach().to(dtype=torch.float64).reshape(-1)
+    if k_n == 0 or int(sc.numel()) != k_n:
+        raise ValueError("branch_spinors and branch_scores must be non-empty and match along dim 0")
+    norms = psi.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+    psi_u = psi / norms
+    overlap = (psi_u @ psi_u.T) ** 2
+    adj = overlap >= float(overlap_thresh)
+
+    visited = [False] * k_n
+    clusters: List[List[int]] = []
+    for i in range(k_n):
+        if visited[i]:
+            continue
+        stack = [i]
+        visited[i] = True
+        comp: List[int] = []
+        while stack:
+            u = stack.pop()
+            comp.append(u)
+            for v in range(k_n):
+                if not visited[v] and bool(adj[u, v].item()):
+                    visited[v] = True
+                    stack.append(v)
+        clusters.append(sorted(comp))
+
+    cluster_weights = [float(sc[c].mean().item()) for c in clusters]
+    best_cid = int(max(range(len(clusters)), key=lambda idx: cluster_weights[idx]))
+    best_idx = clusters[best_cid][0]
+    return {
+        "best_idx": best_idx,
+        "best_cluster": clusters[best_cid],
+        "n_clusters": len(clusters),
+        "clusters": clusters,
+        "cluster_weights": cluster_weights,
+        "overlap_matrix": overlap,
+    }

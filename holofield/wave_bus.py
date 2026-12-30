@@ -810,16 +810,23 @@ class ExecutiveEventBoundaryDetector:
 
 @dataclass
 class CavityEnergyLedger:
-    """Exact 4-bucket nested cavity energy conservation ledger (E_act+E_sto+E_tr+E_dmp = const)."""
+    """Exact 5-bucket nested cavity energy conservation ledger (+ collapse back-reaction work)."""
 
     e_active: float = 0.0
     e_stored: float = 0.0
     e_transferred: float = 0.0
     e_damped: float = 0.0
+    e_collapse_work: float = 0.0
 
     @property
     def total(self) -> float:
-        return float(self.e_active + self.e_stored + self.e_transferred + self.e_damped)
+        return float(
+            self.e_active
+            + self.e_stored
+            + self.e_transferred
+            + self.e_damped
+            + self.e_collapse_work
+        )
 
     def record_storage(self, delta: float) -> None:
         d = float(delta)
@@ -835,6 +842,11 @@ class CavityEnergyLedger:
         d = float(delta)
         self.e_active -= d
         self.e_damped += d
+
+    def book_collapse_work(self, work: float) -> None:
+        w = float(work)
+        self.e_active -= w
+        self.e_collapse_work += w
 
 
 def cayley_rabi_2shell_step(
@@ -1329,11 +1341,12 @@ class CliffordTorusOrthantTracker:
 
 
 def smem_swz256(slot: int | Tensor) -> int | Tensor:
-    """GF(2) disjoint-bit XOR shared-memory bank-conflict-free swizzle.
+    """2-tap cyclic GF(2) disjoint-bit XOR shared-memory bank-conflict-free swizzle.
 
-    Exact involution on both [0, 64) and [0, 256) matching holofield/cuda/su2_cayley_kernel.cu.
+    Exact involution on both [0, 64) (slot >> 6 == 0) and [0, 256) matching
+    holofield/cuda/su2_cayley_kernel.cu; 8/8 bank spread across {1, 2, 4, 8, 16, 32}.
     """
-    return slot ^ ((slot >> 3) & 7)
+    return slot ^ (((slot >> 3) ^ (slot >> 6)) & 7)
 
 
 def compute_vortex_dipole_and_aspect_drag(
@@ -1717,4 +1730,211 @@ __all__ = [
     "HolographicWaveBus",
     "EventBoundaryStamp",
     "ExecutiveEventBoundaryDetector",
+    "shifted_loxo_rel_32plane_kernel",
+    "CausalEwaldFarFieldAccumulator",
+    "huginn_detached_wave_loop",
+    "GenesisBipolarLeadLagFilter",
+    "walsh_hadamard_4hub_mix",
+    "multiprime_softw_subadditivity_audit",
+    "JetFiltrationShtukaTracker",
 ]
+
+
+def shifted_loxo_rel_32plane_kernel(
+    k_hat: Tensor,
+    lam_r: Tensor,
+    dt_lag: float,
+    eps_rel2: float = 1e-4,
+) -> Tensor:
+    """Overflow-free shifted 32-plane Gilbert-damped eps-Loxo-Rel survival kernel."""
+    m_pl = int(lam_r.numel())
+    k_pl2 = (k_hat.reshape(*k_hat.shape[:-1], m_pl, 2) ** 2).sum(dim=-1)
+    p_j = (k_pl2 + float(eps_rel2) / float(m_pl)) / (1.0 + float(eps_rel2))
+    dlam = lam_r - lam_r.min()
+    return (p_j * torch.exp(-dlam * float(dt_lag))).sum(dim=-1)
+
+
+class CausalEwaldFarFieldAccumulator:
+    """Compact 609-float/head (m_h=16) causal Ewald far-field accumulator with AM-GM positivity."""
+
+    def __init__(
+        self,
+        m_h: int = 16,
+        delta: float = 0.05,
+        eta: float = 0.12,
+        dtype: torch.dtype = torch.float64,
+    ) -> None:
+        self.m_h = int(m_h)
+        self.delta = float(delta)
+        self.eta = float(eta)
+        self.c_perp = 1.0 / (2.0 * math.sqrt(2.0))
+        self.dtype = dtype
+        self.state_floats: int = 2 * self.m_h * self.m_h + 6 * self.m_h + 1
+        self._buf = torch.zeros((self.state_floats,), dtype=dtype)
+
+    @property
+    def state_bytes(self) -> int:
+        return int(self._buf.numel() * self._buf.element_size())
+
+    def far_pair_weight(self, q_unit: Tensor, k_unit: Tensor, lag: float) -> Tensor:
+        """Exact non-negative AM-GM causal Ewald far-field kernel weight w_far >= 0."""
+        q_p, q_m = 0.5 * (1.0 + q_unit[..., 0]), 0.5 * (1.0 - q_unit[..., 0])
+        k_p, k_m = 0.5 * (1.0 + k_unit[..., 0]), 0.5 * (1.0 - k_unit[..., 0])
+        d_lag = float(lag)
+        e_p = math.exp(-self.delta * d_lag)
+        e_m = math.exp(-(self.delta + 2.0 * self.eta) * d_lag)
+        e_g = math.exp(-(self.delta + self.eta) * d_lag)
+        return (
+            q_p * k_p * e_p
+            + q_m * k_m * e_m
+            + self.c_perp * (q_unit[..., 1:] * k_unit[..., 1:]).sum(dim=-1) * e_g
+        )
+
+
+def huginn_detached_wave_loop(
+    state: Tensor,
+    step_fn,
+    *,
+    pre_steps: int = 4,
+    grad_steps: int = 2,
+) -> Tensor:
+    """Huginn-style detached fixed-point burn-in followed by fixed-depth differentiable unroll."""
+    h = state
+    with torch.no_grad():
+        for _ in range(max(0, int(pre_steps))):
+            h = step_fn(h)
+    h = h.detach().requires_grad_(bool(state.requires_grad))
+    for _ in range(max(1, int(grad_steps))):
+        h = step_fn(h)
+    return h
+
+
+class GenesisBipolarLeadLagFilter:
+    """Zero-SFU bilinear Tustin constant-phase Genesis lead-lag pivot filter.
+
+    Transfer: T_eta(s) = (w0 + eta * s) / (eta * w0 + s).
+    - eta < 1: H_R smoothing (gamma > 0)
+    - eta = 1: identity (gamma = 0)
+    - eta > 1: H_L dispersion-free predictive edge sharpening (gamma < 0)
+    Unit pivot gain |T_eta(i*w0)| == 1 and exact reciprocity T_eta(s)*T_{1/eta}(s) == 1.
+    """
+
+    def __init__(
+        self,
+        n_channels: int = 16,
+        eta: float = 0.5,
+        omega0: float = 1.0,
+        dt: float = 0.1,
+        dtype: torch.dtype = torch.float32,
+    ) -> None:
+        self.n_channels = int(n_channels)
+        self.eta = max(1e-4, float(eta))
+        self.omega0 = max(1e-4, float(omega0))
+        self.dt = max(1e-5, float(dt))
+        self.dtype = dtype
+        self.x_prev = torch.zeros((self.n_channels,), dtype=dtype)
+        self.y_prev = torch.zeros((self.n_channels,), dtype=dtype)
+        self._update_coeffs()
+
+    def _update_coeffs(self) -> None:
+        # Bilinear transform s = (2/dt) * (1 - z^-1)/(1 + z^-1)
+        k = 2.0 / self.dt
+        den = self.eta * self.omega0 + k
+        self.b0 = (self.omega0 + self.eta * k) / den
+        self.b1 = (self.omega0 - self.eta * k) / den
+        self.a1 = (self.eta * self.omega0 - k) / den
+
+    @property
+    def nbytes(self) -> int:
+        return int((self.x_prev.numel() + self.y_prev.numel()) * self.x_prev.element_size())
+
+    def reset(self) -> None:
+        self.x_prev.zero_()
+        self.y_prev.zero_()
+
+    def step(self, x: Tensor) -> Tensor:
+        xv = x.detach().to(dtype=self.dtype).reshape(-1)
+        if xv.numel() != self.n_channels:
+            buf = torch.zeros((self.n_channels,), dtype=self.dtype)
+            n = min(self.n_channels, xv.numel())
+            buf[:n] = xv[:n]
+            xv = buf
+        y = self.b0 * xv + self.b1 * self.x_prev - self.a1 * self.y_prev
+        self.x_prev = xv
+        self.y_prev = y
+        return y
+
+    @staticmethod
+    def eval_transfer(freqs: Tensor, eta: float = 0.5, omega0: float = 1.0) -> Tensor:
+        s = 1j * freqs.to(dtype=torch.float64)
+        e = float(eta)
+        w0 = float(omega0)
+        return (w0 + e * s) / (e * w0 + s)
+
+
+def walsh_hadamard_4hub_mix(x4: Tensor) -> Tensor:
+    """Zero-multiply 4-corner Walsh-Hadamard center-hub mixer (H_4^2 = 4 I_4)."""
+    a, b, c, d = x4[..., 0], x4[..., 1], x4[..., 2], x4[..., 3]
+    return torch.stack(
+        (a + b + c + d, a - b + c - d, a + b - c - d, a - b - c + d),
+        dim=-1,
+    )
+
+
+def multiprime_softw_subadditivity_audit(primes: Sequence[int] = RNS_MODULI) -> bool:
+    """Verify pairwise direct-sum subadditivity r1 + r2 < r1 * r2 across all active RNS primes."""
+    ps = [int(p) for p in primes]
+    return all((p1 + p2) < (p1 * p2) for p1 in ps for p2 in ps)
+
+
+class JetFiltrationShtukaTracker:
+    """Tracks 2D inclusion-exclusion jet-filtration barcodes & Wake/NREM leg charge balance."""
+
+    def __init__(self, max_depth: int = 3) -> None:
+        self.max_depth = int(max_depth)
+        self.birth_legs: int = 0
+        self.consolidation_legs: int = 0
+        self.last_off_diag: int = 0
+
+    @property
+    def net_leg_charge(self) -> int:
+        return int(self.birth_legs - self.consolidation_legs)
+
+    @property
+    def nbytes(self) -> int:
+        return 32
+
+    def record_birth_leg(self, count: int = 1) -> None:
+        self.birth_legs += int(count)
+
+    def record_consolidation_leg(self, count: int = 1) -> None:
+        self.consolidation_legs += int(count)
+
+    def balance_consolidation_legs(self) -> int:
+        pending = self.birth_legs - self.consolidation_legs
+        if pending > 0:
+            self.consolidation_legs += pending
+        return pending
+
+    @staticmethod
+    def compute_barcode(d_table: Tensor) -> Dict[str, object]:
+        """Compute m_{ij} = d_{ij} - d_{i+1,j} - d_{i,j+1} + d_{i+1,j+1} & verify rank conservation."""
+        k = int(d_table.shape[0]) - 1
+        m = d_table[:k, :k] - d_table[1 : k + 1, :k] - d_table[:k, 1 : k + 1] + d_table[1 : k + 1, 1 : k + 1]
+        off = m - torch.diag(torch.diag(m))
+        return {
+            "barcode": m,
+            "total_rank": int(m.sum().item()),
+            "d00": int(d_table[0, 0].item()),
+            "conserved": int(m.sum().item()) == int(d_table[0, 0].item()),
+            "off_diag_l1": int(off.abs().sum().item()),
+        }
+
+    def check_dilation_invariance(self, dims: Sequence[int]) -> Dict[str, object]:
+        """Pure tempo/scale dilation (P == Q) produces zero off-diagonal barcode entries."""
+        ns = list(int(x) for x in dims) + [0]
+        k1 = len(ns)
+        d_mat = torch.tensor([[ns[max(i, j)] for j in range(k1)] for i in range(k1)], dtype=torch.int64)
+        res = self.compute_barcode(d_mat)
+        self.last_off_diag = int(res["off_diag_l1"])  # type: ignore[arg-type]
+        return res

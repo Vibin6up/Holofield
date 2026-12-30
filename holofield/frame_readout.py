@@ -221,4 +221,50 @@ __all__ = [
     "EquivariantFrameReadout",
     "dual_uniform_centered_born_pool",
     "CenteredBornValueReadout",
+    "symplectic_j_apply",
+    "chiral_pair_2to1_gqa",
 ]
+
+
+def symplectic_j_apply(x: Tensor) -> Tensor:
+    """Canonical symplectic quarter-turn J(x_{2k}, x_{2k+1}) = (-x_{2k+1}, x_{2k})."""
+    xr = x.reshape(*x.shape[:-1], -1, 2)
+    return torch.stack((-xr[..., 1], xr[..., 0]), dim=-1).reshape_as(x)
+
+
+def chiral_pair_2to1_gqa(
+    q1: Tensor,
+    q2: Tensor,
+    keys: Tensor,
+    values: Tensor | None = None,
+) -> Dict[str, Tensor]:
+    """Chiral-Pair 2:1 GQA (k_2 = J k_1, v_2 = J v_1) restoring full rank-4 Pauli span.
+
+    Returns Pauli coordinates (h0, hx, hy, hz) and 2x2 Hermitian Born-Lowdin POVM matrices
+    satisfying sum_j A_j == I_2 at zero extra KV cache footprint.
+    """
+    j_keys = symplectic_j_apply(keys)
+    s11 = keys @ q1
+    c12 = j_keys @ q1
+    c21 = keys @ q2
+    s22 = j_keys @ q2
+    pauli = torch.stack(
+        (0.5 * (s11 + s22), 0.5 * (c12 + c21), 0.5 * (c12 - c21), 0.5 * (s11 - s22)),
+        dim=-1,
+    )
+    h0, hx, hy, hz = pauli[..., 0], pauli[..., 1], pauli[..., 2], pauli[..., 3]
+    row0 = torch.stack((h0 + hz, hx - 1j * hy), dim=-1)
+    row1 = torch.stack((hx + 1j * hy, h0 - hz), dim=-1)
+    h_mats = torch.stack((row0, row1), dim=-2).to(dtype=torch.complex128)
+    w_mats = torch.linalg.matrix_exp(h_mats)
+    z_mat = w_mats.sum(dim=0)
+    evals, evecs = torch.linalg.eigh(z_mat)
+    z_inv_sqrt = evecs @ torch.diag(evals.clamp_min(1e-12).rsqrt().to(torch.complex128)) @ evecs.conj().T
+    povm = z_inv_sqrt.unsqueeze(0) @ w_mats @ z_inv_sqrt.unsqueeze(0)
+    out: Dict[str, Tensor] = {"pauli": pauli, "povm": povm, "j_keys": j_keys}
+    if values is not None:
+        j_vals = symplectic_j_apply(values)
+        weights = torch.real(povm.diagonal(dim1=-2, dim2=-1)).mean(dim=-1).to(dtype=values.dtype)
+        out["pooled"] = (weights.unsqueeze(-1) * values).sum(dim=0)
+        out["j_values"] = j_vals
+    return out

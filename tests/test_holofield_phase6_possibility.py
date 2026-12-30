@@ -643,7 +643,7 @@ class TestHolofieldPhase6Possibility(unittest.TestCase):
 
     def test_q6_all_8_falsification_gates_pass(self) -> None:
         res = run_benchmark(n_seeds=10, dequant_audit=True)
-        self.assertEqual(len(res["gates"]), 12)
+        self.assertEqual(len(res["gates"]), 14)
         self.assertTrue(res["all_pass"], f"Failed gates: {[k for k, (ok, _) in res['gates'].items() if not ok]}")
 
 

@@ -22,11 +22,11 @@
 #include <torch/extension.h>
 #endif
 
-// Task Q10.2: GF(2) disjoint-bit XOR shared-memory bank-conflict-free swizzle.
-// Proven exact involution on both [0, 64) and [0, 256) with 0 B extra SMEM;
-// 8/8 bank spread on strides {1, 8} (and 4/8, 2/8 on {16, 32} vs. 1/8 raw).
+// Task Q10.2 / v4.4: 2-tap cyclic GF(2) disjoint-bit XOR shared-memory bank-conflict-free swizzle.
+// Proven exact involution on both [0, 64) (where slot >> 6 == 0) and [0, 256) with 0 B extra SMEM;
+// 8/8 conflict-free bank spread across all six dyadic strides {1, 2, 4, 8, 16, 32}.
 __device__ __forceinline__ int smem_swz256(int slot) {
-    return slot ^ ((slot >> 3) & 7);
+    return slot ^ ((slot >> 3) & 7) ^ ((slot >> 6) & 7);
 }
 
 __device__ __forceinline__ float4 qmul(float4 a, float4 b) {

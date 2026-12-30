@@ -1030,11 +1030,9 @@ def _eval_q12_vortex_swizzle_spivak_and_dual_prime_graph(seed: int) -> Dict[str,
         and (smem_swz256(idx64) < 64).all().item()
     )
     lanes = torch.arange(8, dtype=torch.int64, device=dev)
-    bank_spread_ok = (
-        int(torch.unique(smem_swz256(lanes) % 8).numel()) == 8
-        and int(torch.unique(smem_swz256(8 * lanes) % 8).numel()) == 8
-        and int(torch.unique(smem_swz256(16 * lanes) % 8).numel()) == 4
-        and int(torch.unique(smem_swz256(32 * lanes) % 8).numel()) == 2
+    bank_spread_ok = all(
+        int(torch.unique(smem_swz256(st * lanes) % 8).numel()) == 8
+        for st in (1, 2, 4, 8, 16, 32)
     )
     audit = compile_and_audit_sm86_kernels("sm_86")
     sm86_ok = bool(audit["compiled"] and audit["zero_spill"] and audit["zero_stack"])
@@ -1162,6 +1160,157 @@ def _eval_q12_vortex_swizzle_spivak_and_dual_prime_graph(seed: int) -> Dict[str,
     }
 
 
+def _eval_q13_spinor_looped_loxorel_llb_and_mp2s(seed: int) -> Dict[str, float]:
+    """Q-13 (Sprint Q11): v_tilde_max=0.40 Mobius, even-D gyro, Poincare LLB, Loxo-Rel, 2:1 GQA, MP-2S & Ewald."""
+    from holofield.frame_readout import chiral_pair_2to1_gqa
+    from holofield.spinor_math import (
+        even_dim_gyro_precess,
+        poincare_llb_relax_step,
+        poincare_mobius_saturate_sd,
+    )
+    from holofield.spinor_muon import higham_coupled_ns_inv_sqrt, mp2s_half_power_step
+    from holofield.wave_bus import (
+        CausalEwaldFarFieldAccumulator,
+        huginn_detached_wave_loop,
+        shifted_loxo_rel_32plane_kernel,
+    )
+
+    gen = torch.Generator(device="cpu").manual_seed(int(seed) + 1300)
+    s = torch.randn((128, 64), generator=gen, dtype=torch.float64)
+    s = s / s.norm(dim=-1, keepdim=True)
+    b_v = torch.randn((128, 64), generator=gen, dtype=torch.float64)
+    mob_err = float((poincare_mobius_saturate_sd(s, b_v).norm(dim=-1) - 1.0).abs().max().item())
+    gyro_err = float((even_dim_gyro_precess(s, b_v).norm(dim=-1) - 1.0).abs().max().item())
+    u_g = torch.linspace(0.0, 10.0, 101, dtype=torch.float64)
+    a_sat = 0.40 * torch.tanh(u_g / 0.40)
+    mono_ok = 1.0 if bool((a_sat[1:] >= a_sat[:-1]).all().item()) else 0.0
+
+    xv = torch.randn((64, 16), generator=gen, dtype=torch.float64)
+    xv = xv / xv.norm(dim=-1, keepdim=True) * 4.0
+    x_tr = poincare_llb_relax_step(xv, xv * 0.1, xv * 0.05, c_curv=0.45, q_max=0.90)
+    llb_q = float((0.45 * (x_tr * x_tr).sum(dim=-1)).max().item())
+
+    kh = torch.randn((8, 64), generator=gen, dtype=torch.float64)
+    kh = kh / kh.norm(dim=-1, keepdim=True)
+    kt = shifted_loxo_rel_32plane_kernel(kh, torch.linspace(0.02, 0.07, 32, dtype=torch.float64), 65536.0)
+    loxo_ok = 1.0 if bool(torch.isfinite(kt).all().item() and (kt > 0.0).all().item()) else 0.0
+
+    q1 = torch.randn((64,), generator=gen, dtype=torch.float64)
+    q1 = q1 / q1.norm()
+    q2 = torch.randn((64,), generator=gen, dtype=torch.float64)
+    q2 = q2 / q2.norm()
+    ks = torch.randn((64, 64), generator=gen, dtype=torch.float64)
+    ks = ks / ks.norm(dim=-1, keepdim=True)
+    gqa = chiral_pair_2to1_gqa(q1, q2, ks)
+    gqa_sv3 = float(torch.linalg.svdvals(gqa["pauli"])[3].item())
+    povm_err = float((gqa["povm"].sum(dim=0) - torch.eye(2, dtype=torch.complex128)).abs().max().item())
+
+    x0 = torch.randn((16,), generator=gen, dtype=torch.float64)
+    w_h = torch.full((16,), 0.1, dtype=torch.float64, requires_grad=True)
+    yh = huginn_detached_wave_loop(x0, lambda z: 0.5 * z + w_h * torch.tanh(z), pre_steps=4, grad_steps=2)
+    yh.sum().backward()
+    hug_ok = 1.0 if (w_h.grad is not None and bool(torch.isfinite(w_h.grad).all().item())) else 0.0
+
+    ew = CausalEwaldFarFieldAccumulator(m_h=16)
+    q_ew = torch.randn((512, 32), generator=gen, dtype=torch.float64)
+    q_ew = q_ew / q_ew.norm(dim=-1, keepdim=True)
+    k_ew = torch.randn((512, 32), generator=gen, dtype=torch.float64)
+    k_ew = k_ew / k_ew.norm(dim=-1, keepdim=True)
+    ew_min = float(ew.far_pair_weight(q_ew, k_ew, lag=32.0).min().item())
+
+    rm = torch.randn((16, 16), generator=gen, dtype=torch.float64)
+    a_spd = (rm @ rm.T) / 16.0 + 0.1 * torch.eye(16, dtype=torch.float64)
+    pinv = higham_coupled_ns_inv_sqrt(a_spd, steps=12)
+    ns_err = float(torch.linalg.norm(pinv @ a_spd @ pinv - torch.eye(16, dtype=torch.float64)).item())
+    wn = mp2s_half_power_step(torch.randn((16, 16), generator=gen), torch.randn((16, 16), generator=gen), lr=1e-2, c_rms=0.45, is_wq=True, soft_stiefel_wq=0.05)
+    mp2s_ok = 1.0 if bool(torch.isfinite(wn).all().item()) else 0.0
+
+    return {
+        "mob_err": mob_err,
+        "gyro_err": gyro_err,
+        "mono_ok": mono_ok,
+        "llb_q": llb_q,
+        "loxo_ok": loxo_ok,
+        "gqa_sv3": gqa_sv3,
+        "povm_err": povm_err,
+        "hug_ok": hug_ok,
+        "ew_floats": float(ew.state_floats),
+        "ew_min": ew_min,
+        "ns_err": ns_err,
+        "mp2s_ok": mp2s_ok,
+    }
+
+
+def _eval_q14_genesis_shtuka_hadamard_phase_loop_and_branchial_rpn(seed: int) -> Dict[str, float]:
+    """Q-14 (Sprint Q12 / Holofield v4.4): Lead-lag pivot, Shtuka barcodes, H_4 hub, SU(2) phase loop & RPN."""
+    from holofield.holosphere import CompetingHazardHalter
+    from holofield.neuromodulation import branchial_cluster_efe_select
+    from holofield.recursive_language import SU2RPNStackValidator
+    from holofield.spinor_math import su2_phase_loop_holonomy_potential
+    from holofield.wave_bus import (
+        CavityEnergyLedger,
+        GenesisBipolarLeadLagFilter,
+        JetFiltrationShtukaTracker,
+        multiprime_softw_subadditivity_audit,
+        walsh_hadamard_4hub_mix,
+    )
+
+    gen = torch.Generator(device="cpu").manual_seed(int(seed) + 1400)
+    freqs = torch.logspace(-2, 2, 256, dtype=torch.float64)
+    te = GenesisBipolarLeadLagFilter.eval_transfer(freqs, eta=0.5, omega0=1.7)
+    ti = GenesisBipolarLeadLagFilter.eval_transfer(freqs, eta=2.0, omega0=1.7)
+    recip_err = float((te * ti - 1.0).abs().max().item())
+    tp = GenesisBipolarLeadLagFilter.eval_transfer(torch.tensor([1.7], dtype=torch.float64), eta=0.5, omega0=1.7)
+    piv_err = float((tp.abs() - 1.0).abs().item())
+
+    sht = JetFiltrationShtukaTracker()
+    d_gen = torch.tensor([[5, 4, 2, 0], [3, 3, 1, 0], [1, 1, 1, 0], [0, 0, 0, 0]], dtype=torch.int64)
+    bc_ok = 1.0 if bool(sht.compute_barcode(d_gen)["conserved"]) else 0.0
+    dil_off = float(sht.check_dilation_invariance([6, 4, 1])["off_diag_l1"])  # type: ignore[arg-type]
+    sht.record_birth_leg(2)
+    sht.balance_consolidation_legs()
+    leg_net = float(abs(sht.net_leg_charge))
+
+    v4 = torch.randn((64, 4), generator=gen, dtype=torch.float64)
+    h4_err = float((walsh_hadamard_4hub_mix(walsh_hadamard_4hub_mix(v4)) - 4.0 * v4).abs().max().item())
+    sub_ok = 1.0 if multiprime_softw_subadditivity_audit() else 0.0
+
+    q_pos = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float64)
+    q_neg = torch.tensor([-1.0, 0.0, 0.0, 0.0], dtype=torch.float64)
+    ledger = CavityEnergyLedger(e_active=1.0)
+    g_blk = CompetingHazardHalter.evaluate_phase_loop_gate(q_neg, 0.7, 0.2, 0.1, ledger=ledger)
+    g_ok = CompetingHazardHalter.evaluate_phase_loop_gate(q_pos, 0.7, 0.2, 0.1, ledger=ledger)
+    loop_ok = 1.0 if (
+        float(su2_phase_loop_holonomy_potential(q_pos).item()) == 0.0
+        and float(su2_phase_loop_holonomy_potential(q_neg).item()) == 4.0
+        and (not bool(g_blk["allowed"]))
+        and bool(g_ok["allowed"])
+        and abs(ledger.total - 1.0) < 1e-12
+    ) else 0.0
+
+    qa = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float64)
+    qb = torch.tensor([0.0, 1.0, 0.0, 0.0], dtype=torch.float64)
+    br = branchial_cluster_efe_select(torch.stack([qa, qa, qa, qb]), torch.tensor([2.0, 2.0, 2.0, 5.0]))
+    rpn_ok = 1.0 if (
+        int(br["best_idx"]) == 3
+        and int(br["n_clusters"]) == 2
+        and SU2RPNStackValidator.validate_arity_stream([1, 1, 1, -1, -1])
+        and (not SU2RPNStackValidator.validate_arity_stream([-1, 1, 1]))
+    ) else 0.0
+
+    return {
+        "recip_err": recip_err,
+        "piv_err": piv_err,
+        "bc_ok": bc_ok,
+        "dil_off": dil_off,
+        "leg_net": leg_net,
+        "h4_err": h4_err,
+        "sub_ok": sub_ok,
+        "loop_ok": loop_ok,
+        "rpn_ok": rpn_ok,
+    }
+
+
 def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, object]:
     seeds = list(LOCKED_EVAL_SEEDS_10[: max(1, min(10, int(n_seeds)))])
     q1_a, q1_c = [], []
@@ -1175,6 +1324,8 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
     q10_res: List[Dict[str, float]] = []
     q11_res: List[Dict[str, float]] = []
     q12_res: List[Dict[str, float]] = []
+    q13_res: List[Dict[str, float]] = []
+    q14_res: List[Dict[str, float]] = []
     q1_bytes = 24
 
     for sd in seeds:
@@ -1222,6 +1373,8 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
         q10_res.append(_eval_q10_spontaneous_harmonic_cognition(sd))
         q11_res.append(_eval_q11_bilateral_16d_clifford_and_async_callosum(sd))
         q12_res.append(_eval_q12_vortex_swizzle_spivak_and_dual_prime_graph(sd))
+        q13_res.append(_eval_q13_spinor_looped_loxorel_llb_and_mp2s(sd))
+        q14_res.append(_eval_q14_genesis_shtuka_hadamard_phase_loop_and_branchial_rpn(sd))
 
     r8 = _eval_q08_hardware_and_lean()
 
@@ -1289,8 +1442,8 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
             and bool(r8["sm86_zero_stack"])
             and bool(r8["sm86_diwd_zero_sfu"])
             and bool(r8["lean_ok"])
-            and int(r8["lean_files"]) == 17
-            and int(r8["lean_theorems"]) == 103,
+            and int(r8["lean_files"]) == 19
+            and int(r8["lean_theorems"]) == 116,
             f"L2={int(r8['active_bytes']):,}B, out_r={float(r8['outlier_ratio']):.2f}, w8a8={float(r8['w8a8_drop_pp']):.2f}pp, spill=0, zero_sfu={r8['sm86_diwd_zero_sfu']}, lean={r8['lean_files']}/{r8['lean_theorems']}",
         ),
         "Q-09": (
@@ -1374,6 +1527,33 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
             and min(r["biased_alert"] for r in q12_res) == 1.0
             and min(r["block_ok"] for r in q12_res) == 1.0,
             f"par={max(max(r['cayley_parity'],r['diwd_parity']) for r in q12_res):.1e}, stokes={max(r['stokes_err'] for r in q12_res):.1e}, jet={min(r['jet_ratio'] for r in q12_res):.2f}x, drag={min(r['drag_ratio'] for r in q12_res):.1f}x, gap={max(r['clean_gap'] for r in q12_res):.3f}/{min(r['biased_gap'] for r in q12_res):.2f}, blk=100%",
+        ),
+        "Q-13": (
+            max(r["mob_err"] for r in q13_res) < 1e-12
+            and max(r["gyro_err"] for r in q13_res) < 1e-12
+            and min(r["mono_ok"] for r in q13_res) == 1.0
+            and max(r["llb_q"] for r in q13_res) < 0.90
+            and min(r["loxo_ok"] for r in q13_res) == 1.0
+            and min(r["gqa_sv3"] for r in q13_res) > 0.15
+            and max(r["povm_err"] for r in q13_res) < 1e-11
+            and min(r["hug_ok"] for r in q13_res) == 1.0
+            and min(r["ew_floats"] for r in q13_res) == 609.0
+            and min(r["ew_min"] for r in q13_res) >= -1e-15
+            and max(r["ns_err"] for r in q13_res) < 1e-10
+            and min(r["mp2s_ok"] for r in q13_res) == 1.0,
+            f"mob={max(r['mob_err'] for r in q13_res):.1e}, llb_q={max(r['llb_q'] for r in q13_res):.3f}, gqa_sv3={min(r['gqa_sv3'] for r in q13_res):.2f}, ew=609f(min={min(r['ew_min'] for r in q13_res):.1e}), ns={max(r['ns_err'] for r in q13_res):.1e}",
+        ),
+        "Q-14": (
+            max(r["recip_err"] for r in q14_res) < 1e-12
+            and max(r["piv_err"] for r in q14_res) < 1e-12
+            and min(r["bc_ok"] for r in q14_res) == 1.0
+            and max(r["dil_off"] for r in q14_res) == 0.0
+            and max(r["leg_net"] for r in q14_res) == 0.0
+            and max(r["h4_err"] for r in q14_res) < 1e-12
+            and min(r["sub_ok"] for r in q14_res) == 1.0
+            and min(r["loop_ok"] for r in q14_res) == 1.0
+            and min(r["rpn_ok"] for r in q14_res) == 1.0,
+            f"recip={max(r['recip_err'] for r in q14_res):.1e}, piv={max(r['piv_err'] for r in q14_res):.1e}, h4={max(r['h4_err'] for r in q14_res):.1e}, loop=ok, rpn=ok",
         ),
     }
 

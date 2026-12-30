@@ -334,4 +334,66 @@ __all__ = [
     "reproject_cubic_ns_packed",
     "PackedUnitaryLinear",
     "SpinorMuon",
+    "higham_coupled_ns_inv_sqrt",
+    "mp2s_half_power_step",
 ]
+
+
+def higham_coupled_ns_inv_sqrt(a_spd: Tensor, steps: int = 8) -> Tensor:
+    """Higham (2008) quadratically convergent coupled Newton-Schulz inverse square root A^{-1/2}."""
+    n = int(a_spd.shape[-1])
+    eye = torch.eye(n, dtype=a_spd.dtype, device=a_spd.device)
+    alpha = 0.5 * torch.linalg.norm(a_spd, ord="fro").clamp_min(1e-12)
+    yk = a_spd / alpha
+    zk = eye.clone()
+    for _ in range(int(steps)):
+        tk = 0.5 * (3.0 * eye - zk @ yk)
+        yk = yk @ tk
+        zk = tk @ zk
+    return (0.5 * (zk + zk.transpose(-1, -2))) / torch.sqrt(alpha)
+
+
+def mp2s_half_power_step(
+    w: Tensor,
+    grad: Tensor,
+    *,
+    lr: float = 1e-2,
+    c_rms: float = 0.45,
+    ns_steps: int = 6,
+    damp: float = 1e-2,
+    soft_stiefel_wq: float = 0.0,
+    is_wq: bool = False,
+) -> Tensor:
+    """Clean-room MP-2S(p=1/2) whitened matrix-polar step with Moonlight RMS scaling c_rms=0.45.
+
+    Applies Soft-Stiefel orthogonality regularization strictly when is_wq=True.
+    """
+    orig_dtype = w.dtype
+    wf = w.to(dtype=torch.float64)
+    gf = grad.to(dtype=torch.float64)
+    d_out, d_in = int(wf.shape[-2]), int(wf.shape[-1])
+    c_cov = (gf @ gf.transpose(-1, -2)) / max(float(d_in), 1.0) + float(damp) * torch.eye(
+        d_out, dtype=torch.float64, device=wf.device
+    )
+    l_cov = (gf.transpose(-1, -2) @ gf) / max(float(d_out), 1.0) + float(damp) * torch.eye(
+        d_in, dtype=torch.float64, device=wf.device
+    )
+    p_l = higham_coupled_ns_inv_sqrt(c_cov, steps=ns_steps)
+    p_r = higham_coupled_ns_inv_sqrt(l_cov, steps=ns_steps)
+    m_wh = p_l @ gf @ p_r
+    # Polar sign via SVD-free Newton-Schulz iteration (converges to orthogonal factor)
+    mn = torch.linalg.norm(m_wh, ord="fro").clamp_min(1e-12)
+    x = m_wh / mn
+    for _ in range(5):
+        a = x @ x.transpose(-1, -2)
+        b = _NS5_B * a + _NS5_C * (a @ a)
+        x = _NS5_A * x + b @ x
+    u_pol = p_l @ x @ p_r
+    u_rms = torch.sqrt((u_pol * u_pol).mean()).clamp_min(1e-12)
+    step_mat = (u_pol / u_rms) * float(c_rms)
+    w_next = wf - float(lr) * step_mat
+    if is_wq and float(soft_stiefel_wq) > 0.0:
+        eye_in = torch.eye(d_in, dtype=torch.float64, device=wf.device)
+        stiefel_grad = w_next @ (w_next.transpose(-1, -2) @ w_next - eye_in)
+        w_next = w_next - float(lr) * float(soft_stiefel_wq) * stiefel_grad
+    return w_next.to(dtype=orig_dtype)

@@ -82,7 +82,7 @@ def _load_cuda_ext(device: torch.device | str | int | None = None):
     try:
         build_dir = REPO_ROOT / ".holofield_state" / "cuda_build"
         build_dir.mkdir(parents=True, exist_ok=True)
-        so_path = build_dir / f"libholofield_v43_q10_{arch}.so"
+        so_path = build_dir / f"libholofield_v44_q12_{arch}.so"
         src_mtime = CUDA_SRC.stat().st_mtime
         if not so_path.exists() or so_path.stat().st_mtime < src_mtime:
             cmd = [

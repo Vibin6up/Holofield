@@ -896,4 +896,62 @@ __all__ = [
     "SequentialResonatorSpeaker",
     "qud_co_rsa_select",
     "ground_3d_telemetry_to_utterance",
+    "SU2RPNStackValidator",
 ]
+
+
+class SU2RPNStackValidator:
+    """Unitary SU(2) LIFO push/operator/pop stack & depth-0 structural closure validator."""
+
+    def __init__(self) -> None:
+        self._stack: List[Tensor] = []
+
+    def reset(self) -> None:
+        self._stack.clear()
+
+    @property
+    def depth(self) -> int:
+        return len(self._stack)
+
+    def push(self, spinor_4: Tensor) -> int:
+        q = spinor_4.detach().to(dtype=torch.float64).reshape(4)
+        self._stack.append(q / q.norm().clamp_min(1e-12))
+        return len(self._stack)
+
+    def apply_binary_op(self) -> Tensor:
+        if len(self._stack) < 2:
+            raise ValueError("RPN stack underflow on binary operator")
+        rhs = self._stack.pop()
+        lhs = self._stack.pop()
+        res = quat_mul(lhs, rhs)
+        res = res / res.norm().clamp_min(1e-12)
+        self._stack.append(res)
+        return res
+
+    @staticmethod
+    def push_bind(op_spinor: Tensor, payload_spinor: Tensor) -> Tensor:
+        """Bind payload under unitary SU(2) frame operator S * A."""
+        s = op_spinor.to(dtype=torch.float64)
+        a = payload_spinor.to(dtype=torch.float64)
+        return quat_mul(s / s.norm(dim=-1, keepdim=True).clamp_min(1e-12), a)
+
+    @staticmethod
+    def pop_unbind(op_spinor: Tensor, bound_spinor: Tensor) -> Tensor:
+        """Exact reversible LIFO unbind conj(S) * (S * A) = A."""
+        s = op_spinor.to(dtype=torch.float64)
+        s = s / s.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        s_conj = torch.cat([s[..., :1], -s[..., 1:]], dim=-1)
+        return quat_mul(s_conj, bound_spinor.to(dtype=torch.float64))
+
+    @staticmethod
+    def validate_arity_stream(tokens: Sequence[int]) -> bool:
+        """Validate RPN token stream (+1 operand push, -1 binary op) closes at depth 1 (net 0 pop)."""
+        depth = 0
+        for tok in tokens:
+            if tok == 1:
+                depth += 1
+            elif tok == -1 and depth >= 2:
+                depth -= 1
+            else:
+                return False
+        return depth == 1

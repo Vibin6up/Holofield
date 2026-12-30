@@ -785,4 +785,120 @@ __all__ = [
     "helmholtz_chord_partition",
     "polyphonic_chord_lock",
     "diwd_quadrature_step_su2",
+    "poincare_mobius_saturate_sd",
+    "even_dim_gyro_precess",
+    "poincare_llb_mobius_add",
+    "poincare_llb_relax_step",
+    "su2_phase_loop_holonomy_potential",
+    "variational_focus_vector",
 ]
+
+
+def _symplectic_j(x: Tensor) -> Tensor:
+    xr = x.reshape(*x.shape[:-1], -1, 2)
+    return torch.stack((-xr[..., 1], xr[..., 0]), dim=-1).reshape_as(x)
+
+
+def poincare_mobius_saturate_sd(
+    s: Tensor,
+    b_vec: Tensor,
+    gamma_dt: float = 0.65,
+    v_tilde_max: float = 0.40,
+    eps: float = 1e-12,
+) -> Tensor:
+    """Conformal Spin+(D,1) Mobius boost with monotonic odd-saturated rapidity cap.
+
+    Avoids non-monotonic u/(1+u^2) radial turnover past u=1 and bounds cross-sphere
+    conformal Jacobian dynamic range at ((1+v)/(1-v))^2 (49/9 ~= 5.44x at v=0.40).
+    """
+    vmax = float(v_tilde_max)
+    gdt = float(gamma_dt)
+    b_norm = torch.sqrt((b_vec * b_vec).sum(dim=-1, keepdim=True) + eps * eps)
+    mag = vmax * torch.tanh((gdt * b_norm) / (2.0 * vmax))
+    p = mag * (b_vec / b_norm)
+    p2 = (p * p).sum(dim=-1, keepdim=True)
+    ps = (p * s).sum(dim=-1, keepdim=True)
+    num = (1.0 - p2) * s + 2.0 * (1.0 + ps) * p
+    den = 1.0 + 2.0 * ps + p2
+    return num / den.clamp_min(eps)
+
+
+def even_dim_gyro_precess(
+    s: Tensor,
+    b_vec: Tensor,
+    dt: float = 0.25,
+    eps: float = 1e-3,
+) -> Tensor:
+    """All-even-D zero-sqrt Rodrigues-Cayley gyroscopic precession commuting with boost."""
+    bn2 = (b_vec * b_vec).sum(dim=-1, keepdim=True)
+    jb = _symplectic_j(b_vec)
+
+    def _gyro_m(x: Tensor) -> Tensor:
+        c1 = (jb * x).sum(dim=-1, keepdim=True)
+        c2 = (b_vec * x).sum(dim=-1, keepdim=True)
+        return bn2 * _symplectic_j(x) + c1 * b_vec - c2 * jb
+
+    denom_sq = bn2 + float(eps) * float(eps)
+    scale = (0.5 * float(dt)) / torch.sqrt(denom_sq)
+    r_w2 = ((0.5 * float(dt) * bn2) ** 2) / denom_sq
+    w1 = scale * _gyro_m(s)
+    w2 = scale * _gyro_m(w1)
+    return s + (2.0 / (1.0 + r_w2)) * (w1 + w2)
+
+
+def poincare_llb_mobius_add(a_v: Tensor, b_v: Tensor, c_curv: float = 0.45) -> Tensor:
+    """Ungar Mobius gyroaddition a (+) _c b on the Poincare ball B_c^d."""
+    c = float(c_curv)
+    a2 = (a_v * a_v).sum(dim=-1, keepdim=True)
+    b2 = (b_v * b_v).sum(dim=-1, keepdim=True)
+    ab = (a_v * b_v).sum(dim=-1, keepdim=True)
+    num = (1.0 + 2.0 * c * ab + c * b2) * a_v + (1.0 - c * a2) * b_v
+    den = (1.0 + 2.0 * c * ab + (c * c) * a2 * b2).clamp_min(1e-12)
+    return num / den
+
+
+def poincare_llb_relax_step(
+    x: Tensor,
+    x_anchor: Tensor,
+    v_drive: Tensor,
+    c_curv: float = 0.45,
+    q_max: float = 0.90,
+    lambda_anc: float = 0.25,
+) -> Tensor:
+    """Poincare-ball LLB update with gyrogroup Zeeman inward anchor and L^16 horizon trap."""
+    c = float(c_curv)
+    u_anc = poincare_llb_mobius_add(-x, x_anchor, c_curv=c)
+    v_tot = v_drive + float(lambda_anc) * u_anc
+    x_new = poincare_llb_mobius_add(v_tot, x, c_curv=c)
+    z = (c * (x_new * x_new).sum(dim=-1, keepdim=True)) / float(q_max)
+    # Smooth L^16 radial safety trap guaranteeing c||x||^2 <= q_max < 1.0
+    trap = (1.0 + z.clamp_min(0.0).pow(8)).pow(-1.0 / 16.0)
+    return x_new * trap
+
+
+def su2_phase_loop_holonomy_potential(q_loop: Tensor) -> Tensor:
+    """Nonsingular SU(2) closed-loop holonomy potential V_loop(q) = ||q - 1_H||_2^2.
+
+    Equals 0.0 on resonant +I_2 closure and 4.0 on frustrated -I_2 Mobius/Klein half-twist.
+    """
+    diff = q_loop.clone()
+    diff[..., 0] = diff[..., 0] - 1.0
+    return (diff * diff).sum(dim=-1)
+
+
+def variational_focus_vector(
+    psi: Tensor,
+    grad_psi: Tensor,
+    alpha: float = 1.0,
+    beta: float = 0.5,
+) -> Tensor:
+    """Nonsingular variational focus-current alignment I* = (alpha / 2*beta) Im(conj(psi)*grad).
+
+    Eliminates 1/psi* singularities at nodal cores via quadratic completion of squares.
+    """
+    j_prob = torch.imag(psi.conj() * grad_psi) if psi.is_complex() else (
+        psi[..., :1] * grad_psi[..., 1:] - psi[..., 1:] * grad_psi[..., :1]
+        if psi.shape[-1] == 2
+        else grad_psi * psi[..., :1]
+    )
+    return (float(alpha) / (2.0 * max(float(beta), 1e-12))) * j_prob

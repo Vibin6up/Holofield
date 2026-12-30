@@ -3,15 +3,15 @@
 **Brain-inspired modular neural architecture uniting specialized [Helion](https://github.com/Vibin6up/Helion) S² / `SU(2)` / `S^(D-1)` spinor `Holospheres` with orthogonal [Solis](https://github.com/Vibin6up/Solis) memory `Holons` through a shared holographic wave field—enabling natural temporal ordering, zero-forgetting cross-modal binding, and self-paced Wake/NREM/REM consolidation on consumer GPUs.**
 
 > [!TIP]
-> **Project Status: `Holofield v4.3` (`Sprints Q0–Q10` ALL ON BY DEFAULT, `Gates Q-01..Q-12`) — `216/216` TESTS PASSING (`Phase 0–6 + Sprints A–H + Phase 2C–4 S1 + Lean v4.3`), `17` ZERO-MATHLIB LEAN `v4.14.0` MODULES (`103` THEOREMS), `0 B` STACK / `0 B` SPILLS ON `SM_86` KERNELS, `S²-V2.3` MEGAKERNEL, `64×64` `sinh`-FOVEATED 3D STEREO VISION (`94.38%`, `r=-0.979`), `4`-MARMOSET TROOP (`Momo, Pip, Kiki, Luna`), `MoRAM`, `SanctuaryTransport` & `AsyncCallosumWaveDaemon`.**
-> All clean-room modules in `holofield/` (`spinor_math`, `spinor_muon`, `frame_readout`, `holosphere`, `wave_bus`, `holon`, `moram`, `schema_compiler`, `recursive_language`, `evidence_ledger`, `checkpoint`, `cuda_kernels`, `s2_cuda`, `quantization`, `gpu_batched_world`, `hemispheres`, `async_callosum`, `growth`, `neuromodulation`, `verify`, `sleep_controller`, `connectome`, `grounded_language`, `developmental_agent`, `llm_bridge`, `marmoset_world`, `vision`, `vision3d`, `warp_world3d`, `avatars3d`, `locomotion3d`, `prelinguistic_3d`, `object_files`, `induction_cache`, `brain3d`, `continual3d`, `sanctuary_transport`, `portal3d`, and `observatory`) pass **`216/216` deterministic proof, falsification & regression tests** on both CPU-only and RTX 3090 CUDA, backed by **17 self-contained Lean `v4.14.0` formal proof modules (`103` theorems, zero Mathlib, zero `sorry`)** (`lean/HolofieldInvariants/`), **`12/12` QCPF & Chuklanov de-quantization gates (`Q-01..Q-12`)**, and default-on `--async-callosum` pinned `CallosumSeqLock` streaming (opt out via `--no-async-callosum`).
+> **Project Status: `Holofield v4.4` (`Sprints Q0–Q12` ALL ON BY DEFAULT, `Gates Q-01..Q-14`) — `218/218` TESTS PASSING (`Phase 0–6 + Sprints A–H + Phase 2C–4 S1 + Lean v4.4`), `19` ZERO-MATHLIB LEAN `v4.14.0` MODULES (`116` THEOREMS), `0 B` STACK / `0 B` SPILLS ON `SM_86` KERNELS, `2`-TAP CYCLIC `GF(2)` SWIZZLE (`8/8` BANKS `{1,2,4,8,16,32}`), `S²-V2.3` MEGAKERNEL, `64×64` `sinh`-FOVEATED 3D STEREO VISION (`94.38%`, `r=-0.979`), `4`-MARMOSET TROOP (`Momo, Pip, Kiki, Luna`), `MoRAM`, `SanctuaryTransport` & `AsyncCallosumWaveDaemon`.**
+> All clean-room modules in `holofield/` (`spinor_math`, `spinor_muon`, `frame_readout`, `holosphere`, `wave_bus`, `holon`, `moram`, `schema_compiler`, `recursive_language`, `evidence_ledger`, `checkpoint`, `cuda_kernels`, `s2_cuda`, `quantization`, `gpu_batched_world`, `hemispheres`, `async_callosum`, `growth`, `neuromodulation`, `verify`, `sleep_controller`, `connectome`, `grounded_language`, `developmental_agent`, `llm_bridge`, `marmoset_world`, `vision`, `vision3d`, `warp_world3d`, `avatars3d`, `locomotion3d`, `prelinguistic_3d`, `object_files`, `induction_cache`, `brain3d`, `continual3d`, `sanctuary_transport`, `portal3d`, and `observatory`) pass **`218/218` deterministic proof, falsification & regression tests** on both CPU-only and RTX 3090 CUDA, backed by **19 self-contained Lean `v4.14.0` formal proof modules (`116` theorems, zero Mathlib, zero `sorry`)** (`lean/HolofieldInvariants/`), **`14/14` QCPF & Chuklanov de-quantization gates (`Q-01..Q-14`)**, and default-on `--async-callosum` pinned `CallosumSeqLock` streaming (opt out via `--no-async-callosum`).
 
 ---
 
 ## Watch Both Marmoset Brains Live (Observatory Quickstart)
 
 ```bash
-# 1. Run all 216 proof, falsification & regression gates (Phase 0–6 + Sprints A–H + Phase 2C–4 S1 + Lean v4.3)
+# 1. Run all 218 proof, falsification & regression gates (Phase 0–6 + Sprints A–H + Phase 2C–4 S1 + Lean v4.4)
 python3 -m unittest discover -s tests -v
 
 # 2. Live multi-pane Terminal TUI (Rich): firing ganglia, myelin bars, 2D room & dialogue
@@ -53,7 +53,7 @@ PYTHONPATH=. python3 benchmarks/train_phase5a_gpu_vision.py --seconds 180 --batc
 # 12. Matched-parameter S^2 vs boring Conv+BN+ReLU CNN A/B benchmarks & math-freeze sweep
 PYTHONPATH=. python3 benchmarks/bench_phase5a_s2_vs_cnn_ab.py --steps 5000 --wall-seconds 45
 PYTHONPATH=. python3 benchmarks/bench_phase5a_s2v2_vs_cnn_rematch.py --steps 5000 --wall-seconds 45
-# 13. Phase 6 Holofield v4.3 QCPF 12-gate falsification & Chuklanov de-quantization benchmark
+# 13. Phase 6 Holofield v4.4 QCPF 14-gate falsification & Chuklanov de-quantization benchmark
 PYTHONPATH=. python3 benchmarks/bench_phase6_quantum_possibility.py --seeds 10 --dequant-audit
 ```
 

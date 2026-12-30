@@ -62,7 +62,9 @@ from holofield.wave_bus import (
     DefaultModeCavity,
     EventBoundaryStamp,
     ExecutiveEventBoundaryDetector,
+    GenesisBipolarLeadLagFilter,
     HolographicWaveBus,
+    JetFiltrationShtukaTracker,
     abrikosov_vortex_core,
     cayley_rabi_3shell_step,
     l5_bac_bilinear_couple,
@@ -214,6 +216,7 @@ class MarmosetBrain:
         use_exact_xaxb_warmstart: bool = True,
         harmonic_cognition_v41: bool = True,
         v42_callosum_syndrome: bool = True,
+        v44_shtuka_phase_loop: bool = True,
         dtype: torch.dtype = torch.float32,
     ) -> None:
         self.name = name
@@ -227,6 +230,7 @@ class MarmosetBrain:
         self.use_exact_xaxb_warmstart = bool(use_exact_xaxb_warmstart) and self.bilateral_v4
         self.harmonic_cognition_v41 = bool(harmonic_cognition_v41) and self.bilateral_v4
         self.v42_callosum_syndrome = bool(v42_callosum_syndrome) and self.bilateral_v4
+        self.v44_shtuka_phase_loop = bool(v44_shtuka_phase_loop) and self.bilateral_v4
         self.dtype = dtype
 
         self.specs: List[GanglionSpec] = [g for g in MARMOSET_GANGLIA if g.layer <= layer]
@@ -421,6 +425,19 @@ class MarmosetBrain:
         self.resonator_2qcfa = Resonator2QCFA(dtype=dtype) if self.bilateral_v4 else None
         self.g3f_trace = G3FWaveTraceBuffer() if self.bilateral_v4 else None
         self.btsp_trace = NeocorticalBTSPTrace(n_pre=d_holon) if self.bilateral_v4 else None
+        self.genesis_filter_r: GenesisBipolarLeadLagFilter | None = (
+            GenesisBipolarLeadLagFilter(n_channels=16, eta=0.5, omega0=1.0, dt=0.1, dtype=dtype)
+            if self.v44_shtuka_phase_loop
+            else None
+        )
+        self.genesis_filter_l: GenesisBipolarLeadLagFilter | None = (
+            GenesisBipolarLeadLagFilter(n_channels=16, eta=2.0, omega0=1.0, dt=0.1, dtype=dtype)
+            if self.v44_shtuka_phase_loop
+            else None
+        )
+        self.shtuka_tracker: JetFiltrationShtukaTracker | None = (
+            JetFiltrationShtukaTracker(max_depth=3) if self.v44_shtuka_phase_loop else None
+        )
         self.last_md_context: Tensor = torch.zeros((16,), dtype=dtype)
         self.last_p_abstain: float = 0.0
         self.last_sc_popout: bool = False
@@ -450,6 +467,12 @@ class MarmosetBrain:
             total += self.g3f_trace.nbytes
         if self.btsp_trace is not None:
             total += self.btsp_trace.nbytes
+        if self.genesis_filter_r is not None:
+            total += self.genesis_filter_r.nbytes
+        if self.genesis_filter_l is not None:
+            total += self.genesis_filter_l.nbytes
+        if self.shtuka_tracker is not None:
+            total += self.shtuka_tracker.nbytes
         for h in self.holons.values():
             for ch in h.channels:
                 total += ch.weight.numel() * 2  # packed FP16 active footprint estimate
@@ -777,6 +800,8 @@ class MarmosetBrain:
                 if self.g3f_trace is not None:
                     drv = self.wave_bus.field_fast.detach()[:10, 0].to(dtype=torch.float32, device="cpu")
                     self.g3f_trace.step(0, drv)
+                if is_b and self.shtuka_tracker is not None:
+                    self.shtuka_tracker.record_birth_leg(1)
 
             # Advance real SU(2)^(M/2) GHRR HolographicWaveBus cycle (ENCODE winners / RETRIEVE Holon)
             encode_packets: Dict[str, Tensor] = {}
@@ -861,6 +886,8 @@ class MarmosetBrain:
                         self.last_md_context.zero_()
                         self.last_md_context[:n_t] = flat_trn[:n_t]
                     l6b_orexin = 1.0 if self.sleep.mode == "WAKE" else (0.0 if self.sleep.mode == "NREM" else 0.35)
+                    if self.sleep.mode == "NREM" and self.shtuka_tracker is not None:
+                        self.shtuka_tracker.balance_consolidation_legs()
                     ping_gamma = 0.5 + 0.5 * max(0.0, min(1.0, self.last_order_r))
                     g_eph = self.sleep.astro.ephaptic_gain(self.sleep.mode, ne_now)
                     r_core = abrikosov_vortex_core(self.wave_bus.clock.slow_phase, n_blocks=self.wave_bus.n_blocks)
@@ -1057,6 +1084,7 @@ class MarmosetBrain:
             "e_dissonance": round(float(getattr(self.callosal_bridge, "last_e_dissonance", 0.0)), 4),
             "sigma_bilat": round(float(getattr(self.callosal_bridge, "last_sigma_bilat", 0.0)), 6),
             "orthant_coverage": int(self.wave_bus.clifford_tracker.visited_orthants),
+            "shtuka_net_charge": int(self.shtuka_tracker.net_leg_charge) if self.shtuka_tracker is not None else 0,
             "sleep_kappa": round(self.sleep.drift_tracker.last_kappa, 3),
             "vision": (
                 {

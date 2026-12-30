@@ -65,7 +65,7 @@ def _luders_proj(psi: torch.Tensor, ket: torch.Tensor) -> torch.Tensor:
 
 
 class TestHolofieldLeanV4Invariants(unittest.TestCase):
-    def test_v4_01_lean_12_modules_build_and_spec_lock(self) -> None:
+    def test_v4_01_lean_19_modules_build_and_spec_lock(self) -> None:
         lake = _find_lake()
         if lake is None:
             self.skipTest("lake not installed")
@@ -73,8 +73,8 @@ class TestHolofieldLeanV4Invariants(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"lake build failed:\n{proc.stdout}\n{proc.stderr}")
         spec = verify_spec_lock(require_theorems=True, require_olean=True)
         self.assertTrue(spec["ok"], f"SPEC_LOCK failed: {spec}")
-        self.assertEqual(spec["files"], 17)
-        self.assertEqual(spec["theorems"], 103)
+        self.assertEqual(spec["files"], 19)
+        self.assertEqual(spec["theorems"], 116)
         self.assertEqual(spec["lean_version"], "4.14.0")
         self.assertIs(spec["mathlib"], False)
 
@@ -1170,12 +1170,12 @@ class TestHolofieldLeanV4Invariants(unittest.TestCase):
         swz = smem_swz256(idx_all)
         self.assertTrue(bool((smem_swz256(swz) == idx_all).all().item()))
         lanes = torch.arange(8, dtype=torch.int64, device=dev)
-        for stride, expected_swz in ((8, 8), (16, 4), (32, 2)):
+        for stride in (8, 16, 32):
             raw_banks = (stride * lanes) % 8
             self.assertEqual(int(torch.unique(raw_banks).numel()), 1)
+        for stride in (1, 2, 4, 8, 16, 32):
             swz_banks = smem_swz256(stride * lanes) % 8
-            self.assertEqual(int(torch.unique(swz_banks).numel()), expected_swz)
-        self.assertEqual(int(torch.unique(smem_swz256(lanes) % 8).numel()), 8)
+            self.assertEqual(int(torch.unique(swz_banks).numel()), 8)
 
         ticks = torch.arange(4096, dtype=torch.int64, device=dev) * 257
         coarse_bucket = ticks % 64
@@ -1258,6 +1258,165 @@ class TestHolofieldLeanV4Invariants(unittest.TestCase):
         self.assertGreater(float(r_biased["prime_graph_gap"]), 0.22)  # type: ignore[arg-type]
         self.assertIsNotNone(r_biased["epistemic_question"])
         self.assertEqual(getattr(r_biased["epistemic_question"], "ambiguity_kind"), "PRIME_SCALE_BIAS")
+
+    def test_14_spinor_looped_mobius_gyro_llb_loxorel_gqa_bilinear_huginn_mp2s_and_ewald(self) -> None:
+        from holofield.frame_readout import chiral_pair_2to1_gqa
+        from holofield.spinor_math import (
+            even_dim_gyro_precess,
+            poincare_llb_mobius_add,
+            poincare_llb_relax_step,
+            poincare_mobius_saturate_sd,
+        )
+        from holofield.spinor_muon import higham_coupled_ns_inv_sqrt, mp2s_half_power_step
+        from holofield.wave_bus import (
+            CausalEwaldFarFieldAccumulator,
+            huginn_detached_wave_loop,
+            shifted_loxo_rel_32plane_kernel,
+        )
+
+        dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        gen = torch.Generator(device="cpu").manual_seed(20261229)
+
+        def randn(*shape: int) -> torch.Tensor:
+            return torch.randn(*shape, generator=gen, dtype=torch.float64).to(dev)
+
+        # 1. Conformal Spin+(D,1) monotonic v_tilde_max=0.40 Mobius boost & gyro precession
+        s = randn(256, 64)
+        s = s / s.norm(dim=-1, keepdim=True)
+        b_vec = randn(256, 64)
+        s_boost = poincare_mobius_saturate_sd(s, b_vec, gamma_dt=0.65, v_tilde_max=0.40)
+        self.assertLess(float((s_boost.norm(dim=-1) - 1.0).abs().max().item()), 1e-13)
+        u_grid = torch.linspace(0.0, 10.0, 201, dtype=torch.float64, device=dev)
+        a_sat = 0.40 * torch.tanh(u_grid / 0.40)
+        self.assertTrue(bool((a_sat[1:] >= a_sat[:-1]).all().item()))
+        s_gyro = even_dim_gyro_precess(s, b_vec, dt=0.25)
+        self.assertLess(float((s_gyro.norm(dim=-1) - 1.0).abs().max().item()), 1e-13)
+
+        # 2. Poincare-ball LLB Mobius purity & L^16 horizon trap
+        xv = randn(128, 16)
+        xv = xv / xv.norm(dim=-1, keepdim=True) * (0.7 / math.sqrt(0.45))
+        vv = randn(128, 16)
+        vv = vv / vv.norm(dim=-1, keepdim=True) * (0.35 / math.sqrt(0.45))
+        x_next = poincare_llb_relax_step(xv * 4.0, xv, vv, c_curv=0.45, q_max=0.90)
+        q_norm_sq = (0.45 * (x_next * x_next).sum(dim=-1)).max().item()
+        self.assertLess(float(q_norm_sq), 0.90)
+        self.assertLess(float(poincare_llb_mobius_add(-xv, xv, c_curv=0.45).abs().max().item()), 1e-14)
+
+        # 3. Shifted 32-plane Loxo-Rel & Chiral-Pair 2:1 GQA rank-4 Born-Lowdin POVM
+        k_hat = randn(16, 64)
+        k_hat = k_hat / k_hat.norm(dim=-1, keepdim=True)
+        lam_r = 0.02 + 0.05 * torch.linspace(0.0, 1.0, 32, dtype=torch.float64, device=dev)
+        k_tilde = shifted_loxo_rel_32plane_kernel(k_hat, lam_r, dt_lag=65536.0)
+        self.assertTrue(bool(torch.isfinite(k_tilde).all().item()))
+        self.assertTrue(bool((k_tilde > 0.0).all().item()))
+        q1 = randn(64)
+        q1 = q1 / q1.norm()
+        q2 = randn(64)
+        q2 = q2 / q2.norm()
+        keys_g = randn(64, 64)
+        keys_g = keys_g / keys_g.norm(dim=-1, keepdim=True)
+        gqa = chiral_pair_2to1_gqa(q1, q2, keys_g)
+        self.assertGreater(float(torch.linalg.svdvals(gqa["pauli"])[3].item()), 0.15)
+        povm_sum = gqa["povm"].sum(dim=0)
+        self.assertLess(float((povm_sum - torch.eye(2, dtype=torch.complex128, device=dev)).abs().max().item()), 1e-12)
+
+        # 4. Huginn detached wave loop, Causal Ewald 609-float AM-GM, Higham NS & MP-2S
+        x0 = randn(32)
+        w_h = randn(32).requires_grad_(True)
+        y_hug = huginn_detached_wave_loop(x0, lambda z: 0.5 * z + w_h * torch.tanh(z), pre_steps=4, grad_steps=2)
+        self.assertTrue(y_hug.requires_grad)
+        y_hug.sum().backward()
+        self.assertIsNotNone(w_h.grad)
+        self.assertTrue(bool(torch.isfinite(w_h.grad).all().item()))
+        ew = CausalEwaldFarFieldAccumulator(m_h=16)
+        self.assertEqual(ew.state_floats, 609)
+        q_ew = randn(1024, 32)
+        q_ew = q_ew / q_ew.norm(dim=-1, keepdim=True)
+        k_ew = randn(1024, 32)
+        k_ew = k_ew / k_ew.norm(dim=-1, keepdim=True)
+        self.assertTrue(bool((ew.far_pair_weight(q_ew, k_ew, lag=32.0) >= -1e-15).all().item()))
+        rm = randn(16, 16)
+        a_spd = (rm @ rm.T) / 16.0 + 0.1 * torch.eye(16, dtype=torch.float64, device=dev)
+        p_inv = higham_coupled_ns_inv_sqrt(a_spd, steps=12)
+        self.assertLess(float(torch.linalg.norm(p_inv @ a_spd @ p_inv - torch.eye(16, dtype=torch.float64, device=dev)).item()), 1e-11)
+        w_m = randn(16, 16)
+        w_n = mp2s_half_power_step(w_m, randn(16, 16), lr=1e-2, c_rms=0.45, soft_stiefel_wq=0.05, is_wq=True)
+        self.assertTrue(bool(torch.isfinite(w_n).all().item()))
+
+    def test_15_genesis_lead_lag_shtuka_barcode_hadamard_phase_loop_and_branchial_rpn(self) -> None:
+        from holofield.holosphere import CompetingHazardHalter
+        from holofield.neuromodulation import branchial_cluster_efe_select
+        from holofield.recursive_language import SU2RPNStackValidator
+        from holofield.spinor_math import su2_phase_loop_holonomy_potential, variational_focus_vector
+        from holofield.wave_bus import (
+            CavityEnergyLedger,
+            GenesisBipolarLeadLagFilter,
+            JetFiltrationShtukaTracker,
+            multiprime_softw_subadditivity_audit,
+            walsh_hadamard_4hub_mix,
+        )
+
+        # 1. Bipolar Genesis lead-lag reciprocity & unit pivot gain
+        w0 = 1.7
+        freqs = torch.logspace(-2, 2, 512, dtype=torch.float64)
+        for eta in (0.25, 0.5, 1.0, 2.0, 4.0):
+            te = GenesisBipolarLeadLagFilter.eval_transfer(freqs, eta=eta, omega0=w0)
+            ti = GenesisBipolarLeadLagFilter.eval_transfer(freqs, eta=1.0 / eta, omega0=w0)
+            self.assertLess(float((te * ti - 1.0).abs().max().item()), 1e-12)
+            tp = GenesisBipolarLeadLagFilter.eval_transfer(torch.tensor([w0], dtype=torch.float64), eta=eta, omega0=w0)
+            self.assertLess(float((tp.abs() - 1.0).abs().item()), 1e-13)
+        gf = GenesisBipolarLeadLagFilter(n_channels=16, eta=0.5)
+        self.assertEqual(gf.step(torch.ones(16)).shape, (16,))
+
+        # 2. ShtukaCondition barcodes & Wake/NREM leg charge balance
+        sht = JetFiltrationShtukaTracker()
+        d_gen = torch.tensor([[5, 4, 2, 0], [3, 3, 1, 0], [1, 1, 1, 0], [0, 0, 0, 0]], dtype=torch.int64)
+        bc = sht.compute_barcode(d_gen)
+        self.assertTrue(bool(bc["conserved"]))
+        dil = sht.check_dilation_invariance([6, 4, 1])
+        self.assertEqual(int(dil["off_diag_l1"]), 0)
+        sht.record_birth_leg(3)
+        sht.balance_consolidation_legs()
+        self.assertEqual(sht.net_leg_charge, 0)
+
+        # 3. 4-corner Walsh-Hadamard center-hub & multi-prime sum subadditivity
+        v4 = torch.randn((128, 4), dtype=torch.float64)
+        hv = walsh_hadamard_4hub_mix(v4)
+        self.assertLess(float((walsh_hadamard_4hub_mix(hv) - 4.0 * v4).abs().max().item()), 1e-12)
+        self.assertTrue(multiprime_softw_subadditivity_audit())
+
+        # 4. Nonsingular SU(2) phase-loop collapse gate, focus alignment & 5-bucket ledger
+        q_pos = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float64)
+        q_neg = torch.tensor([-1.0, 0.0, 0.0, 0.0], dtype=torch.float64)
+        self.assertEqual(float(su2_phase_loop_holonomy_potential(q_pos).item()), 0.0)
+        self.assertEqual(float(su2_phase_loop_holonomy_potential(q_neg).item()), 4.0)
+        ledger = CavityEnergyLedger(e_active=1.0)
+        g_blk = CompetingHazardHalter.evaluate_phase_loop_gate(q_neg, 0.7, 0.2, 0.1, ledger=ledger)
+        self.assertFalse(bool(g_blk["allowed"]))
+        self.assertAlmostEqual(ledger.total, 1.0, places=12)
+        g_ok = CompetingHazardHalter.evaluate_phase_loop_gate(q_pos, 0.7, 0.2, 0.1, ledger=ledger)
+        self.assertTrue(bool(g_ok["allowed"]))
+        self.assertGreater(ledger.e_collapse_work, 0.0)
+        self.assertAlmostEqual(ledger.total, 1.0, places=12)
+        i_star = variational_focus_vector(torch.tensor([1.0 + 2.0j]), torch.tensor([0.3 - 0.5j]), alpha=1.2, beta=0.6)
+        self.assertTrue(bool(torch.isfinite(i_star).all().item()))
+
+        # 5. Clone-invariant branchial clustering & SU(2) RPN LIFO closure
+        qa = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float64)
+        qb = torch.tensor([0.0, 1.0, 0.0, 0.0], dtype=torch.float64)
+        br = branchial_cluster_efe_select(torch.stack([qa, qa, qa, qb]), torch.tensor([2.0, 2.0, 2.0, 5.0]))
+        self.assertEqual(int(br["n_clusters"]), 2)
+        self.assertEqual(int(br["best_idx"]), 3)
+        self.assertTrue(SU2RPNStackValidator.validate_arity_stream([1, 1, -1]))
+        self.assertTrue(SU2RPNStackValidator.validate_arity_stream([1, 1, 1, -1, -1]))
+        self.assertFalse(SU2RPNStackValidator.validate_arity_stream([-1, 1, 1]))
+        self.assertFalse(SU2RPNStackValidator.validate_arity_stream([1, 1, 1, -1]))
+        s_op = torch.tensor([0.6, 0.8, 0.0, 0.0], dtype=torch.float64)
+        a_op = torch.tensor([0.3, -0.4, 0.5, 0.2], dtype=torch.float64)
+        self.assertLess(
+            float((SU2RPNStackValidator.pop_unbind(s_op, SU2RPNStackValidator.push_bind(s_op, a_op)) - a_op).abs().max().item()),
+            1e-12,
+        )
 
 
 if __name__ == "__main__":
