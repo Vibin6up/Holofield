@@ -28,5 +28,7 @@ lean_lib HolofieldInvariants where
     `ShtukaJetAndPhaseLoopCollapse,
     `OctonionicAgencyAndCommunicatingCells,
     `IsingLayerJSpaceAndWitnessShells,
-    `PostFP32TilesMooseLiftsAndWholeBrain2PC
+    `PostFP32TilesMooseLiftsAndWholeBrain2PC,
+    `OzakiGramFreeGenomicTernaryAndGodement,
+    `HypergridPascalGrayAndAnchoring
   ]

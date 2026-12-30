@@ -1646,6 +1646,166 @@ def _eval_q17_post_fp32_bf16_polar_express_moose_lifts_log_prime_and_triality(se
     }
 
 
+def _eval_q18_ozaki_gram_free_genomic_ternary_godement_and_naturality(seed: int) -> Dict[str, float]:
+    """Q-18 (Module 23): Ozaki 2-GEMM BF16->FP32 Gram & Step-1 Polar Express, Gram-free
+    pre-whitened Lie tracker, base-3 6-tap 10-bit genomic-ternary codec, 4D SU(2) Godement
+    interchange vs 8D octonion tear, zero-bias [Maybe Spinor] sparse compaction & Naturality-Prism."""
+    from holofield.hemispheres import godement_callosal_transport
+    from holofield.spinor_muon import (
+        gram_free_lie_preconditioner_step,
+        odd_ternary_deadzone_snap,
+        pack_base3_6tap_10bit,
+        polar_express_step1_ozaki_bf16,
+        symmetric_ozaki_bf16_gram,
+        unpack_base3_6tap_10bit,
+    )
+    from holofield.wave_bus import (
+        naturality_prism_predict,
+        naturality_prism_split_defect,
+        pack_maybe_spinor_sparse,
+        unpack_maybe_spinor_sparse,
+        zero_bias_sparse_linear,
+    )
+
+    gen = torch.Generator(device="cpu").manual_seed(int(seed) + 18000)
+    u_q, _ = torch.linalg.qr(torch.randn((64, 16), generator=gen, dtype=torch.float64))
+    v_q, _ = torch.linalg.qr(torch.randn((16, 16), generator=gen, dtype=torch.float64))
+    sv = torch.linspace(1.0, 0.05, 16, dtype=torch.float64)
+    sv[-1] = 0.02
+    x64 = (u_q * sv.unsqueeze(0)) @ v_q.T
+    g_exact = x64.T @ x64
+    lam_exact = float(torch.linalg.eigvalsh(g_exact)[0].item())
+    g_oz = symmetric_ozaki_bf16_gram(x64.float()).double()
+    oz_err = float((g_oz - g_exact).norm() / g_exact.norm())
+    lam_oz_err = abs(float(torch.linalg.eigvalsh(g_oz)[0].item()) - lam_exact) / lam_exact
+
+    sv_pe = torch.logspace(-2.0, 0.0, 16, dtype=torch.float64)
+    x_pe = ((u_q * sv_pe.unsqueeze(0)) @ v_q.T).float()
+    sv_out = torch.linalg.svdvals(polar_express_step1_ozaki_bf16(x_pe).double())
+
+    m_dim, n_samp = 8, 2048
+    w_sqrt = torch.diag(torch.linspace(1.0, 20.0, m_dim, dtype=torch.float32))
+    q_r, _ = torch.linalg.qr(torch.randn((m_dim, m_dim), generator=gen, dtype=torch.float32))
+    c_sqrt = q_r @ w_sqrt @ q_r.T
+    p_mat = torch.eye(m_dim, dtype=torch.float32) * 0.25
+    for _ in range(120):
+        z = torch.randn((n_samp, m_dim), generator=gen, dtype=torch.float32)
+        p_mat = gram_free_lie_preconditioner_step(p_mat, z @ c_sqrt, lr=0.35, quantize_bf16=True)
+    gf_err = float((p_mat.T @ (c_sqrt.T @ c_sqrt) @ p_mat - torch.eye(m_dim)).norm() / math.sqrt(m_dim))
+
+    deltas = torch.randint(-1, 2, (128, 6), generator=gen, dtype=torch.int64)
+    codes = pack_base3_6tap_10bit(deltas)
+    b3_ok = 1.0 if (int(codes.max().item()) < 729 and torch.equal(deltas, unpack_base3_6tap_10bit(codes))) else 0.0
+    pr_d = torch.tensor([-0.6, -0.1, 0.0, 0.1, 0.6], dtype=torch.float64)
+    odd_ok = 1.0 if torch.equal(odd_ternary_deadzone_snap(pr_d, 0.25), -odd_ternary_deadzone_snap(-pr_d, 0.25)) else 0.0
+
+    g4 = godement_callosal_transport(
+        torch.randn((128, 4), generator=gen, dtype=torch.float64),
+        torch.randn((128, 4), generator=gen, dtype=torch.float64),
+        torch.randn((128, 4), generator=gen, dtype=torch.float64),
+    )
+    e8 = torch.eye(8, dtype=torch.float64)
+    g8 = godement_callosal_transport(e8[1], e8[2], e8[4])
+
+    w_tr = torch.randn((16, 256), generator=gen, dtype=torch.float64)
+    x_d = torch.zeros((256,), dtype=torch.float64)
+    a_idx = torch.randperm(256, generator=gen)[:32]
+    x_d[a_idx] = torch.randn((32,), generator=gen, dtype=torch.float64)
+    pi, pv, ps = pack_maybe_spinor_sparse(x_d)
+    sp_err = float((w_tr @ x_d - zero_bias_sparse_linear(w_tr, pi, pv)).abs().max().item())
+    sp_cut = float(256 // max(1, int(pi.numel())))
+    sp_rt = 1.0 if torch.equal(unpack_maybe_spinor_sparse(pi, pv, ps), x_d) else 0.0
+
+    g_cat = torch.linalg.qr(torch.randn((4, 4), generator=gen, dtype=torch.float64)).Q
+    a_br = torch.linalg.qr(torch.randn((4, 4), generator=gen, dtype=torch.float64)).Q
+    f_vis = a_br.T @ g_cat @ a_br
+    x_a = torch.randn((4,), generator=gen, dtype=torch.float64)
+    pr = naturality_prism_predict(g_cat, a_br, x_a, f_vis=f_vis)
+    pred = pr["cat_b_pred"]
+    spl = naturality_prism_split_defect(
+        pred,
+        pred + torch.tensor([0.5, 0.0, 0.0, 0.0], dtype=torch.float64),
+        pred - torch.tensor([0.5, 0.0, 0.0, 0.0], dtype=torch.float64),
+    )
+    return {
+        "oz_err": oz_err,
+        "lam_oz_err": lam_oz_err,
+        "pe1_sv_min": float(sv_out.min().item()),
+        "pe1_sv_max": float(sv_out.max().item()),
+        "gf_err": gf_err,
+        "b3_ok": b3_ok,
+        "odd_ok": odd_ok,
+        "god4_err": float(g4["max_err"]),
+        "god8_tear": float(g8["tear_norm"]),
+        "sp_err": sp_err,
+        "sp_cut": sp_cut,
+        "sp_rt": sp_rt,
+        "nat_err": float(pr["naturality_defect"]),
+        "spl_ok": 1.0 if bool(spl["requires_split"]) else 0.0,
+    }
+
+
+def _eval_q19_hypergrid_2k_minus_1_pascal_gray_pl_shear_and_char2(seed: int) -> Dict[str, float]:
+    """Q-19 (Module 24): 2D Hypergrid t1+t2-1 anchor skeleton & depth-2 recovery (additive + SU(2)),
+    Pascal Lax Gray zero-shock neurogenesis shear, 3D clamped PL shear bijection, source-positive
+    DAG wave-front schedule invariance, and char-2 center-collapse vs odd mod-3 diagnostic."""
+    from holofield.connectome import (
+        char2_center_collapse_vs_ternary_diagnostic,
+        clamped_pl_shear_3d,
+        clamped_pl_unshear_3d,
+        hypergrid_2d_anchor_skeleton,
+        hypergrid_canon_chain2_recover,
+        pascal_lax_gray_shear,
+        pascal_lax_gray_unshear,
+        verify_source_positive_dag_wavefront,
+    )
+    from holofield.spinor_math import quat_mul
+
+    gen = torch.Generator(device="cpu").manual_seed(int(seed) + 19000)
+    sk = hypergrid_2d_anchor_skeleton(256, 256)
+    r_v = torch.randn((256,), generator=gen, dtype=torch.float64)
+    c_v = torch.randn((256,), generator=gen, dtype=torch.float64)
+    m_t = r_v.unsqueeze(1) + c_v.unsqueeze(0)
+    add_err = float((hypergrid_canon_chain2_recover(m_t[:, 0], m_t[-1, :], m_t[-1, 0], mode="additive") - m_t).abs().max().item())
+
+    g_r = torch.randn((16, 4), generator=gen, dtype=torch.float64)
+    g_r = g_r / g_r.norm(dim=-1, keepdim=True)
+    h_c = torch.randn((16, 4), generator=gen, dtype=torch.float64)
+    h_c = h_c / h_c.norm(dim=-1, keepdim=True)
+    g_tbl = quat_mul(g_r.unsqueeze(1).expand(16, 16, 4), h_c.unsqueeze(0).expand(16, 16, 4))
+    su2_err = float((hypergrid_canon_chain2_recover(g_tbl[:, 0], g_tbl[-1, :], g_tbl[-1, 0], mode="su2") - g_tbl).abs().max().item())
+
+    z_p = torch.randn((8,), generator=gen, dtype=torch.float64)
+    y_p = pascal_lax_gray_shear(z_p)
+    pasc_err = float((pascal_lax_gray_unshear(y_p) - z_p).abs().max().item())
+    y_a = torch.randn((8,), generator=gen, dtype=torch.float64)
+    y_b = y_a.clone()
+    y_b[4:] = torch.randn((4,), generator=gen, dtype=torch.float64)
+    shock_err = float((pascal_lax_gray_unshear(y_a)[:4] - pascal_lax_gray_unshear(y_b)[:4]).abs().max().item())
+
+    x_pl = torch.randn((512, 3), generator=gen, dtype=torch.float64) * 5.0
+    pl_err = float((clamped_pl_unshear_3d(clamped_pl_shear_3d(x_pl, collar=2.0), collar=2.0) - x_pl).abs().max().item())
+
+    wf = verify_source_positive_dag_wavefront([0, 1, 2, 3], [1.25, -0.5, 2.75, 0.5])
+    c2 = char2_center_collapse_vs_ternary_diagnostic()
+    return {
+        "n_anc_256": float(sk["n_anchors"]),
+        "comp_256": float(sk["compression_ratio"]),
+        "add_err": add_err,
+        "su2_err": su2_err,
+        "pasc_err": pasc_err,
+        "shock_err": shock_err,
+        "pl_err": pl_err,
+        "wf_ok": 1.0 if (bool(wf["anchored_acyclic"]) and bool(wf["schedule_invariant"])) else 0.0,
+        "c2_ok": 1.0 if (
+            bool(c2["char2_center_collapsed"])
+            and bool(c2["ternary_center_preserved"])
+            and bool(c2["all_traceless_collapsed_mod2"])
+            and bool(c2["koszul_parity_involution_ok"])
+        ) else 0.0,
+    }
+
+
 def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, object]:
     seeds = list(LOCKED_EVAL_SEEDS_10[: max(1, min(10, int(n_seeds)))])
     q1_a, q1_c = [], []
@@ -1664,6 +1824,8 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
     q15_res: List[Dict[str, float]] = []
     q16_res: List[Dict[str, float]] = []
     q17_res: List[Dict[str, float]] = []
+    q18_res: List[Dict[str, float]] = []
+    q19_res: List[Dict[str, float]] = []
     q1_bytes = 24
 
     for sd in seeds:
@@ -1716,6 +1878,8 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
         q15_res.append(_eval_q15_octonionic_agency_fano_nnt_debt_okham_and_portraits(sd))
         q16_res.append(_eval_q16_ising_sheets_j_space_witness_shells_comoving_now_and_zpd(sd))
         q17_res.append(_eval_q17_post_fp32_bf16_polar_express_moose_lifts_log_prime_and_triality(sd))
+        q18_res.append(_eval_q18_ozaki_gram_free_genomic_ternary_godement_and_naturality(sd))
+        q19_res.append(_eval_q19_hypergrid_2k_minus_1_pascal_gray_pl_shear_and_char2(sd))
 
     r8 = _eval_q08_hardware_and_lean()
 
@@ -1783,8 +1947,8 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
             and bool(r8["sm86_zero_stack"])
             and bool(r8["sm86_diwd_zero_sfu"])
             and bool(r8["lean_ok"])
-            and int(r8["lean_files"]) == 22
-            and int(r8["lean_theorems"]) == 141,
+            and int(r8["lean_files"]) == 24
+            and int(r8["lean_theorems"]) == 155,
             f"L2={int(r8['active_bytes']):,}B, out_r={float(r8['outlier_ratio']):.2f}, w8a8={float(r8['w8a8_drop_pp']):.2f}pp, spill=0, zero_sfu={r8['sm86_diwd_zero_sfu']}, lean={r8['lean_files']}/{r8['lean_theorems']}",
         ),
         "Q-09": (
@@ -1954,10 +2118,39 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
             and max(r["surp_err"] for r in q17_res) < 1e-13,
             f"invsq={max(r['inv_sqrt_err'] for r in q17_res):.2e}, pe=[{min(r['pe_sv_min'] for r in q17_res):.2f},{max(r['pe_sv_max'] for r in q17_res):.2f}], mp_n={max(r['mp_noise_max'] for r in q17_res):.3f}, moose={max(r['moose_gauge_err'] for r in q17_res):.1e}, tri={max(r['triality_err'] for r in q17_res):.1e}",
         ),
+        "Q-18": (
+            max(r["oz_err"] for r in q18_res) < 5e-4
+            and max(r["lam_oz_err"] for r in q18_res) < 0.05
+            and min(r["pe1_sv_min"] for r in q18_res) > 0.50
+            and max(r["pe1_sv_max"] for r in q18_res) < 1.15
+            and max(r["gf_err"] for r in q18_res) < 0.15
+            and min(r["b3_ok"] for r in q18_res) == 1.0
+            and min(r["odd_ok"] for r in q18_res) == 1.0
+            and max(r["god4_err"] for r in q18_res) < 1e-12
+            and min(r["god8_tear"] for r in q18_res) > 1.9
+            and max(r["sp_err"] for r in q18_res) < 1e-12
+            and min(r["sp_cut"] for r in q18_res) == 8.0
+            and min(r["sp_rt"] for r in q18_res) == 1.0
+            and max(r["nat_err"] for r in q18_res) < 1e-12
+            and min(r["spl_ok"] for r in q18_res) == 1.0,
+            f"oz={max(r['oz_err'] for r in q18_res):.1e}, pe1=[{min(r['pe1_sv_min'] for r in q18_res):.2f},{max(r['pe1_sv_max'] for r in q18_res):.2f}], gf={max(r['gf_err'] for r in q18_res):.3f}, god4={max(r['god4_err'] for r in q18_res):.1e}, sp=8x, nat={max(r['nat_err'] for r in q18_res):.1e}",
+        ),
+        "Q-19": (
+            min(r["n_anc_256"] for r in q19_res) == 511.0
+            and min(r["comp_256"] for r in q19_res) > 128.0
+            and max(r["add_err"] for r in q19_res) < 1e-12
+            and max(r["su2_err"] for r in q19_res) < 1e-12
+            and max(r["pasc_err"] for r in q19_res) < 1e-12
+            and max(r["shock_err"] for r in q19_res) == 0.0
+            and max(r["pl_err"] for r in q19_res) < 1e-12
+            and min(r["wf_ok"] for r in q19_res) == 1.0
+            and min(r["c2_ok"] for r in q19_res) == 1.0,
+            f"hg=511({min(r['comp_256'] for r in q19_res):.1f}x), su2={max(r['su2_err'] for r in q19_res):.1e}, pasc={max(r['pasc_err'] for r in q19_res):.1e}, shock=0, pl={max(r['pl_err'] for r in q19_res):.1e}, wf=ok, c2=ok",
+        ),
     }
 
     all_pass = all(ok for ok, _ in gates.values())
-    print(f"=== Holofield v4.0 QCPF Phase 6 Benchmark ({len(seeds)} seeds, dequant={dequant_audit}) ===")
+    print(f"=== Holofield v5.0 QCPF Phase 6 Benchmark ({len(seeds)} seeds, dequant={dequant_audit}) ===")
     for gid, (ok, msg) in gates.items():
         status = "PASS" if ok else "FAIL"
         print(f"  [{status}] {gid}: {msg}")

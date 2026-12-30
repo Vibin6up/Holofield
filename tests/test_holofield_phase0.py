@@ -464,6 +464,12 @@ class TestHolofieldPhase0(unittest.TestCase):
             if f.suffix == ".md":
                 self.assertNotIn("operatorname", txt, f"GitHub-disallowed \\operatorname in {f}")
         self.assertIn("@cirnosad", (REPO_ROOT / "README.md").read_text(encoding="utf-8"))
+        for doc_rel in ("README.md", "NOTICE", "docs/QUANTUM_CLASSICAL_POSSIBILITY_FIELD_PAPER.md"):
+            self.assertIn(
+                "@MpoukasNikos",
+                (REPO_ROOT / doc_rel).read_text(encoding="utf-8"),
+                f"Missing @MpoukasNikos attribution in {doc_rel}",
+            )
         license_txt = (REPO_ROOT / "LICENSE").read_text(encoding="utf-8")
         self.assertIn("Apache License", license_txt)
         self.assertIn("Copyright 2026 Michael Rainwater", license_txt)

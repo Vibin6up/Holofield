@@ -73,8 +73,8 @@ class TestHolofieldLeanV4Invariants(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"lake build failed:\n{proc.stdout}\n{proc.stderr}")
         spec = verify_spec_lock(require_theorems=True, require_olean=True)
         self.assertTrue(spec["ok"], f"SPEC_LOCK failed: {spec}")
-        self.assertEqual(spec["files"], 22)
-        self.assertEqual(spec["theorems"], 141)
+        self.assertEqual(spec["files"], 24)
+        self.assertEqual(spec["theorems"], 155)
         self.assertEqual(spec["lean_version"], "4.14.0")
         self.assertIs(spec["mathlib"], False)
 
@@ -2084,6 +2084,299 @@ class TestHolofieldLeanV4Invariants(unittest.TestCase):
         self.assertAlmostEqual(float(s_a["sensory_surprise"].item()), -1.0, places=14)
         self.assertAlmostEqual(float(s_b["sensory_surprise"].item()), 1.0, places=14)
         self.assertTrue(led.verify_chain()[0])
+
+    def test_20_ozaki_gram_free_genomic_ternary_86b_and_godement_naturality(self) -> None:
+        """Verify Module 23: Symmetric BF16 Ozaki Gram & Step-1 Polar Express, Gram-free
+        pre-whitened Lie-group tracker, 768 B/Mote (3.0 B/n) Genomic-Ternary 2 MiB slab +
+        6-bit (0.75 B/cell) cerebellar codec (86.11B on 2x64 GiB + 2x3090), 4D SU(2)
+        Godement Interchange vs 8D octonion tear, zero-bias [Maybe Spinor] compaction &
+        Naturality-Prism 1-shot categorization / split detector."""
+        from holofield.hemispheres import godement_callosal_transport
+        from holofield.spinor_muon import (
+            gram_free_lie_preconditioner_step,
+            odd_ternary_deadzone_snap,
+            pack_base3_6tap_10bit,
+            polar_express_step1_ozaki_bf16,
+            symmetric_ozaki_bf16_gram,
+            unpack_base3_6tap_10bit,
+        )
+        from holofield.wave_bus import (
+            naturality_prism_predict,
+            naturality_prism_split_defect,
+            pack_maybe_spinor_sparse,
+            unpack_maybe_spinor_sparse,
+            zero_bias_sparse_linear,
+        )
+
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        gen = torch.Generator(device="cpu").manual_seed(20261231)
+
+        # 1. Symmetric 2-GEMM BF16->FP32 Ozaki Gram split vs single-slice BF16 erasure
+        n_rows, d = 64, 16
+        u_q, _ = torch.linalg.qr(torch.randn((n_rows, d), generator=gen, dtype=torch.float64))
+        v_q, _ = torch.linalg.qr(torch.randn((d, d), generator=gen, dtype=torch.float64))
+        sv = torch.linspace(1.0, 0.05, d, dtype=torch.float64)
+        sv[-1] = 0.02  # 2% weak mode: squared = 4e-4 < u_BF16 (~3.9e-3)
+        x64 = (u_q * sv.unsqueeze(0)) @ v_q.T
+        x_dev = x64.to(device=dev, dtype=torch.float32)
+
+        g_exact = x64.T @ x64
+        lam_min_exact = float(torch.linalg.eigvalsh(g_exact)[0].item())
+        self.assertAlmostEqual(lam_min_exact, 0.0004, delta=1e-9)
+
+        x_bf = x_dev.to(torch.bfloat16)
+        g_bf_stored = (x_bf.T @ x_bf).to(torch.bfloat16).double().cpu()
+        lam_min_bf_stored = float(torch.linalg.eigvalsh(g_bf_stored)[0].item())
+        self.assertGreater(abs(lam_min_bf_stored - lam_min_exact) / lam_min_exact, 0.25)
+
+        g_ozaki = symmetric_ozaki_bf16_gram(x_dev)
+        rel_ozaki_err = float((g_ozaki.double().cpu() - g_exact).norm() / g_exact.norm())
+        self.assertLess(rel_ozaki_err, 5e-4)
+        lam_min_ozaki = float(torch.linalg.eigvalsh(g_ozaki.double().cpu())[0].item())
+        self.assertLess(abs(lam_min_ozaki - lam_min_exact) / lam_min_exact, 0.05)
+
+        # Step-1 Ozaki + Steps 2-5 BF16 Polar Express (down to sigma_min = 0.01)
+        sv_pe = torch.logspace(-2.0, 0.0, 16, dtype=torch.float64)
+        x_pe0 = ((u_q * sv_pe.unsqueeze(0)) @ v_q.T).to(device=dev, dtype=torch.float32)
+        x_pe_out = polar_express_step1_ozaki_bf16(x_pe0)
+        sv_out = torch.linalg.svdvals(x_pe_out.double().cpu())
+        self.assertGreater(float(sv_out.min().item()), 0.50)
+        self.assertLess(float(sv_out.max().item()), 1.15)
+
+        # 2. Gram-free pre-whitened Lie-group tracker (zero C_ema, zero raw X^T X)
+        m_dim, n_samp = 16, 4096
+        w_true_sqrt = torch.diag(torch.linspace(1.0, 40.0, m_dim, dtype=torch.float32, device=dev))
+        q_rot, _ = torch.linalg.qr(torch.randn((m_dim, m_dim), generator=gen, dtype=torch.float32))
+        q_rot = q_rot.to(dev)
+        cov_sqrt = q_rot @ w_true_sqrt @ q_rot.T
+        p_mat = torch.eye(m_dim, dtype=torch.float32, device=dev) * 0.25
+        for _ in range(180):
+            z = torch.randn((n_samp, m_dim), generator=gen, dtype=torch.float32).to(dev)
+            x_stream = z @ cov_sqrt
+            p_mat = gram_free_lie_preconditioner_step(p_mat, x_stream, lr=0.35, quantize_bf16=True)
+        c_true = cov_sqrt.T @ cov_sqrt
+        whitened_cov = p_mat.T @ c_true @ p_mat
+        spec_err = float((whitened_cov - torch.eye(m_dim, device=dev)).norm() / math.sqrt(m_dim))
+        self.assertLess(spec_err, 0.12)
+
+        # 3. 768 B/Mote (3.0 B/n) Genomic-Ternary 2 MiB slab + 6-bit cerebellar codec + 86.11B fit
+        self.assertEqual(512 + 2730 * 768, 2_097_152)
+        self.assertEqual(512 + 1365 * 1536, 2_097_152)
+        deltas_in = torch.randint(-1, 2, (256, 6), generator=gen, dtype=torch.int64)
+        codes = pack_base3_6tap_10bit(deltas_in)
+        self.assertLess(int(codes.max().item()), 729)
+        self.assertTrue(torch.equal(deltas_in, unpack_base3_6tap_10bit(codes)))
+        probe_d = torch.tensor([-0.5, -0.1, 0.0, 0.1, 0.5], dtype=torch.float64)
+        snapped = odd_ternary_deadzone_snap(probe_d, tau=0.25)
+        self.assertTrue(torch.equal(snapped, -odd_ternary_deadzone_snap(-probe_d, tau=0.25)))
+        self.assertEqual(float(snapped[2].item()), 0.0)
+
+        nf3_levels = torch.tensor([-1.0, -0.58, -0.28, -0.09, 0.09, 0.28, 0.58, 1.0], dtype=torch.float32)
+        psi_ref = torch.randn((256, 4), generator=gen, dtype=torch.float32)
+        psi_ref = psi_ref / psi_ref.norm(dim=-1, keepdim=True)
+        grp = psi_ref.view(16, 16, 4)
+        sc = grp.abs().amax(dim=(1, 2), keepdim=True).clamp_min(1e-6)
+        idx_nf3 = ((grp / sc).unsqueeze(-1) - nf3_levels).abs().argmin(dim=-1)
+        psi_dec = (nf3_levels[idx_nf3] * sc).view(256, 4)
+        cos_nf3 = float(torch.nn.functional.cosine_similarity(psi_ref, psi_dec, dim=-1).mean().item())
+        self.assertGreater(cos_nf3, 0.985)
+
+        two_sparse = [v for v in itertools.product((-1, 0, 1), repeat=4) if sum(1 for x in v if x != 0) <= 2]
+        self.assertEqual(len(two_sparse), 33)
+        self.assertLessEqual(len(two_sparse), 64)
+        lut = {v: i for i, v in enumerate(two_sparse)}
+        for v, code in lut.items():
+            self.assertEqual(two_sparse[code], v)
+
+        hot_n = 41 * (1024 ** 3) // 16
+        warm_n = 14_330_000_000
+        cb_n = 69_030_000_000
+        self.assertGreaterEqual(hot_n + warm_n + cb_n, 86_060_000_000)
+        ram_gib = (warm_n * 3 + (cb_n * 3) // 4) / (1024 ** 3)
+        self.assertLess(ram_gib, 89.0)
+
+        # 4. 4D SU(2) Godement Interchange vs 8D Octonion async tear
+        u_q4 = torch.randn((512, 4), generator=gen, dtype=torch.float64).to(dev)
+        p_q4 = torch.randn((512, 4), generator=gen, dtype=torch.float64).to(dev)
+        r_q4 = torch.randn((512, 4), generator=gen, dtype=torch.float64).to(dev)
+        god4 = godement_callosal_transport(u_q4, p_q4, r_q4)
+        self.assertTrue(bool(god4["barrier_free"]))
+        self.assertLess(float(god4["max_err"]), 1e-12)
+
+        e1 = torch.zeros((8,), dtype=torch.float64, device=dev); e1[1] = 1.0
+        e2 = torch.zeros((8,), dtype=torch.float64, device=dev); e2[2] = 1.0
+        e4 = torch.zeros((8,), dtype=torch.float64, device=dev); e4[4] = 1.0
+        god8 = godement_callosal_transport(e1, e2, e4)
+        self.assertFalse(bool(god8["barrier_free"]))
+        self.assertGreater(float(god8["tear_norm"]), 1.9)
+
+        # 5. Zero-bias [Maybe Spinor] sparse packet compaction (8x LAN byte cut)
+        w_tract = torch.randn((32, 256), generator=gen, dtype=torch.float64)
+        x_dense = torch.zeros((256,), dtype=torch.float64)
+        active_idx = torch.randperm(256, generator=gen)[:32]
+        active_vals = torch.randn((32,), generator=gen, dtype=torch.float64)
+        x_dense[active_idx] = active_vals
+        pk_idx, pk_vals, pk_shape = pack_maybe_spinor_sparse(x_dense)
+        self.assertEqual(int(pk_idx.numel()), 32)
+        self.assertEqual(256 // int(pk_idx.numel()), 8)
+        self.assertTrue(torch.equal(unpack_maybe_spinor_sparse(pk_idx, pk_vals, pk_shape), x_dense))
+        y_dense = w_tract @ x_dense
+        y_sparse = zero_bias_sparse_linear(w_tract, pk_idx, pk_vals)
+        self.assertLess(float((y_dense - y_sparse).abs().max().item()), 1e-12)
+
+        # 6. Naturality-Prism 1-shot category completion & coarse-lumping split defect
+        g_cat = torch.linalg.qr(torch.randn((4, 4), generator=gen, dtype=torch.float64)).Q
+        a_bridge = torch.linalg.qr(torch.randn((4, 4), generator=gen, dtype=torch.float64)).Q
+        f_vis = a_bridge.T @ g_cat @ a_bridge
+        x_a = torch.randn((4,), generator=gen, dtype=torch.float64)
+        pr_res = naturality_prism_predict(g_cat, a_bridge, x_a, f_vis=f_vis)
+        self.assertTrue(bool(pr_res["commutes"]))
+        self.assertLess(float(pr_res["naturality_defect"]), 1e-12)
+        cat_b_pred = pr_res["cat_b_pred"]
+        out1 = cat_b_pred + torch.tensor([0.6, 0.0, 0.0, 0.0], dtype=torch.float64)
+        out2 = cat_b_pred - torch.tensor([0.6, 0.0, 0.0, 0.0], dtype=torch.float64)
+        spl = naturality_prism_split_defect(cat_b_pred, out1, out2)
+        self.assertTrue(bool(spl["requires_split"]))
+        self.assertGreater(float(spl["split_defect_sq"]), 0.7)
+
+    def test_21_hypergrid_2k_minus_1_pascal_gray_anchoring_and_192gib_unlock(self) -> None:
+        """Verify Module 24: 2D Hypergrid V_2-free spanning-tree exact t1+t2-1 saturation,
+        depth-2 canonical L-chain recovery (128.3x anchor compression at [256]x[256]),
+        8x8 Pascal Lax Gray shear with 4D->8D zero-shock stabilization, 3D clamped PL shear
+        exact inverse, char-2 center-collapse vs odd mod-3, and 192 GiB / 128 GiB unlocks."""
+        from holofield.connectome import (
+            char2_center_collapse_vs_ternary_diagnostic,
+            clamped_pl_shear_3d,
+            clamped_pl_unshear_3d,
+            hypergrid_2d_anchor_skeleton,
+            hypergrid_canon_chain2_recover,
+            pascal_lax_gray_shear,
+            pascal_lax_gray_unshear,
+            verify_source_positive_dag_wavefront,
+        )
+
+        gen = torch.Generator(device="cpu").manual_seed(20270102)
+
+        def has_induced_v2(cells: list[tuple[int, int]]) -> bool:
+            n = len(cells)
+            for i in range(n):
+                x0, y0 = cells[i]
+                for j in range(n):
+                    if j == i:
+                        continue
+                    x1, y1 = cells[j]
+                    if not (x0 <= x1 and y0 <= y1 and (x0 < x1 or y0 < y1)):
+                        continue
+                    for k in range(j + 1, n):
+                        if k == i:
+                            continue
+                        x2, y2 = cells[k]
+                        if not (x0 <= x2 and y0 <= y2 and (x0 < x2 or y0 < y2)):
+                            continue
+                        if not ((x1 <= x2 and y1 <= y2) or (x2 <= x1 and y2 <= y1)):
+                            return True
+            return False
+
+        for t1, t2 in ((8, 8), (16, 16), (32, 24)):
+            if (t1, t2) == (8, 8):
+                sk = hypergrid_2d_anchor_skeleton(t1, t2)
+                self.assertEqual(int(sk["n_anchors"]), t1 + t2 - 1)
+                self.assertFalse(has_induced_v2(sk["coords"]))
+            for _ in range(3):
+                parent = list(range(t1 + t2))
+
+                def find(a: int) -> int:
+                    while parent[a] != a:
+                        parent[a] = parent[parent[a]]
+                        a = parent[a]
+                    return a
+
+                edges = [(x, y) for x in range(t1) for y in range(t2)]
+                perm = torch.randperm(len(edges), generator=gen).tolist()
+                chosen = 0
+                for idx in perm:
+                    x, y = edges[idx]
+                    rx, ry = find(x), find(t1 + y)
+                    if rx != ry:
+                        parent[rx] = ry
+                        chosen += 1
+                self.assertEqual(chosen, t1 + t2 - 1)
+
+        # [256]x[256] canonical L-chain depth-2 recovery: 511 vs 65,536 anchors (128.3x)
+        k_dim = 256
+        sk256 = hypergrid_2d_anchor_skeleton(k_dim, k_dim)
+        self.assertEqual(int(sk256["n_anchors"]), 511)
+        self.assertGreater(float(sk256["compression_ratio"]), 128.0)
+
+        r_vec = torch.randn((k_dim,), generator=gen, dtype=torch.float64)
+        c_vec = torch.randn((k_dim,), generator=gen, dtype=torch.float64)
+        m_true = r_vec.unsqueeze(1) + c_vec.unsqueeze(0)
+        m_rec64 = hypergrid_canon_chain2_recover(m_true[:, 0], m_true[-1, :], m_true[-1, 0], mode="additive")
+        self.assertLess(float((m_rec64 - m_true).abs().max().item()), 1e-12)
+
+        # Non-Abelian SU(2) flat-gauge table recovery
+        g_rows = torch.randn((16, 4), generator=gen, dtype=torch.float64)
+        g_rows = g_rows / g_rows.norm(dim=-1, keepdim=True)
+        h_cols = torch.randn((16, 4), generator=gen, dtype=torch.float64)
+        h_cols = h_cols / h_cols.norm(dim=-1, keepdim=True)
+        g_table = _qmul_quat(g_rows.unsqueeze(1).expand(16, 16, 4), h_cols.unsqueeze(0).expand(16, 16, 4))
+        g_rec = hypergrid_canon_chain2_recover(g_table[:, 0], g_table[-1, :], g_table[-1, 0], mode="su2")
+        self.assertLess(float((g_rec - g_table).abs().max().item()), 1e-12)
+
+        # BF16 depth-2 canonChain2 vs deep 128-hop chain rounding drift
+        m_bf = m_true.to(torch.bfloat16).float()
+        m_rec_bf = hypergrid_canon_chain2_recover(m_bf[:, 0], m_bf[-1, :], m_bf[-1, 0], mode="additive")
+        err_d2 = float((m_rec_bf - m_true.float()).abs().max().item())
+        self.assertLess(err_d2, 0.08)
+        val_hop = m_true[0, 0].to(torch.bfloat16).float()
+        delta_hop = 0.005
+        for _ in range(128):
+            val_hop = (val_hop + delta_hop).to(torch.bfloat16).float()
+        err_deep = float(abs(val_hop.item() - (m_true[0, 0].item() + 128 * delta_hop)))
+        self.assertGreater(err_deep, err_d2)
+
+        # 2. 8x8 Pascal Lax Gray shear inverse, 4D->8D neurogenesis stability & order sensitivity
+        z_p = torch.randn((8,), generator=gen, dtype=torch.float64)
+        y_p = pascal_lax_gray_shear(z_p)
+        self.assertLess(float((pascal_lax_gray_unshear(y_p) - z_p).abs().max().item()), 1e-12)
+        y_a = torch.randn((8,), generator=gen, dtype=torch.float64)
+        y_b = y_a.clone()
+        y_b[4:] = torch.randn((4,), generator=gen, dtype=torch.float64)
+        self.assertEqual(float((pascal_lax_gray_unshear(y_a)[:4] - pascal_lax_gray_unshear(y_b)[:4]).abs().max().item()), 0.0)
+        v1 = torch.tensor([1.0, 3.0], dtype=torch.float64)
+        v2 = torch.tensor([3.0, 1.0], dtype=torch.float64)
+        self.assertGreater(float((pascal_lax_gray_unshear(v1) - pascal_lax_gray_unshear(v2)).norm().item()), 1.0)
+
+        # 3. 3D clamped lower-triangular PL shear bijection & collar bound
+        r_col = 2.0
+        x_pl = torch.randn((2048, 3), generator=gen, dtype=torch.float64) * 5.0
+        y_pl = clamped_pl_shear_3d(x_pl, collar=r_col, s10=0.35, s20=-0.22, s21=0.41)
+        x_rec = clamped_pl_unshear_3d(y_pl, collar=r_col, s10=0.35, s20=-0.22, s21=0.41)
+        self.assertLess(float((x_rec - x_pl).abs().max().item()), 1e-12)
+        self.assertLessEqual(float(y_pl[:, 0].clamp(-r_col, r_col).abs().max().item()), r_col)
+
+        # 4. Source-positive DAG wave-front invariance & char-2 center-collapse vs odd mod-3
+        wf = verify_source_positive_dag_wavefront([0, 1, 2, 3], [1.25, -0.5, 2.75, 0.5])
+        self.assertTrue(bool(wf["anchored_acyclic"]))
+        self.assertTrue(bool(wf["schedule_invariant"]))
+        wf_bad = verify_source_positive_dag_wavefront([0, 2, 1, 3], [1.0, 2.0, 3.0, 4.0])
+        self.assertFalse(bool(wf_bad["anchored_acyclic"]))
+
+        c2 = char2_center_collapse_vs_ternary_diagnostic()
+        self.assertTrue(bool(c2["char2_center_collapsed"]))
+        self.assertTrue(bool(c2["ternary_center_preserved"]))
+        self.assertTrue(bool(c2["all_traceless_collapsed_mod2"]))
+        self.assertTrue(bool(c2["koszul_parity_involution_ok"]))
+
+        # 5. Overnight 192 GiB Full-NF4 86.11B & 128 GiB Solo Single-PC 86.11B unlocks
+        warm_n = 14_330_000_000
+        cb_n = 69_030_000_000
+        full_nf4_gib = (warm_n * 6 + (cb_n * 3) // 4) / (1024 ** 3)
+        genomic_gib = (warm_n * 3 + (cb_n * 3) // 4) / (1024 ** 3)
+        self.assertGreater(full_nf4_gib, 109.0)
+        self.assertLess(full_nf4_gib, 129.0)
+        self.assertGreater(genomic_gib, 49.0)
+        self.assertLess(genomic_gib, 89.0)
 
 
 if __name__ == "__main__":

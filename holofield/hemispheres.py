@@ -33,6 +33,12 @@ from torch import Tensor
 
 from holofield.evidence_ledger import EpistemicQuestion, EvidenceLedger
 from holofield.neuromodulation import transverse_born_steer, transverse_steering_cmi_bits
+from holofield.wave_bus import (
+    naturality_prism_predict,
+    naturality_prism_split_defect,
+    pack_maybe_spinor_sparse,
+    unpack_maybe_spinor_sparse,
+)
 from holofield.spinor_math import (
     cayley_fiber_rotor,
     cayley_su2,
@@ -817,6 +823,17 @@ class BilateralCallosalBridge(nn.Module):
         else:
             self.logic_verifications += 1
 
+    def godement_transport_check(
+        self,
+        u_left: Tensor,
+        psi: Tensor,
+        r_right: Tensor,
+        *,
+        tol: float = 1e-12,
+    ) -> Dict[str, object]:
+        """Verify barrier-free 4D SU(2) Godement interchange vs. 8D octonion async tear."""
+        return godement_callosal_transport(u_left, psi, r_right, tol=tol)
+
     def snapshot(self) -> Dict[str, object]:
         return {
             "alpha_logic": round(self.alpha_logic, 3),
@@ -1040,7 +1057,49 @@ __all__ = [
     "bifundamental_moose_gauge_transform",
     "moose_kaluza_klein_spectrum",
     "Figure8SU2Moose",
+    "godement_callosal_transport",
+    "pack_maybe_spinor_sparse",
+    "unpack_maybe_spinor_sparse",
+    "naturality_prism_predict",
+    "naturality_prism_split_defect",
 ]
+
+
+def godement_callosal_transport(
+    u_left: Tensor,
+    psi: Tensor,
+    r_right: Tensor,
+    *,
+    tol: float = 1e-12,
+) -> Dict[str, object]:
+    """4D associative SU(2) Godement callosal interchange vs. 8D octonion async tear diagnostic.
+
+    When trailing dim is 4: verifies (u * psi) * r == u * (psi * r) (barrier-free async updates).
+    When trailing dim is 8: measures non-associative octonion tear ||(u*psi)*r - u*(psi*r)||.
+    """
+    dim = int(psi.shape[-1])
+    ud = u_left.to(dtype=torch.float64)
+    pd = psi.to(dtype=torch.float64)
+    rd = r_right.to(dtype=torch.float64)
+    if dim == 4:
+        lhs = quat_mul(quat_mul(ud, pd), rd)
+        rhs = quat_mul(ud, quat_mul(pd, rd))
+    elif dim == 8:
+        lhs = octonion_mul(octonion_mul(ud, pd), rd)
+        rhs = octonion_mul(ud, octonion_mul(pd, rd))
+    else:
+        raise ValueError(f"Expected trailing dimension 4 (SU(2)) or 8 (Oct8), got {dim}")
+    diff = lhs - rhs
+    max_err = float(diff.abs().max().item())
+    tear_norm = float(torch.linalg.norm(diff, dim=-1).max().item())
+    return {
+        "dim": dim,
+        "lhs": lhs,
+        "rhs": rhs,
+        "max_err": max_err,
+        "tear_norm": tear_norm,
+        "barrier_free": max_err <= float(tol),
+    }
 
 
 def bifundamental_moose_gauge_transform(u_link: Tensor, g1: Tensor, g2: Tensor) -> Tensor:

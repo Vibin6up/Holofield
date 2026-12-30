@@ -48,6 +48,8 @@ from holofield.moram import (
 from holofield.spinor_math import (
     cayley_fiber_rotor,
     haar_temperature,
+    pascal_lax_gray_shear,
+    pascal_lax_gray_unshear,
     poincare_to_su2_cayley,
     quat_conj,
     quat_mul,
@@ -618,6 +620,32 @@ class HolographicWaveBus(nn.Module):
             "e2_ref": ref["e2"],
             "identity_err_ref": ref["identity_err"],
         }
+
+    def pack_sparse_field(
+        self,
+        *,
+        bus: Literal["fast", "slow"] = "fast",
+        threshold: float = 0.0,
+    ) -> Tuple[Tensor, Tensor, Tuple[int, ...]]:
+        """Pack active [Maybe Spinor] blocks from the fast or slow bus without bias leakage."""
+        src = self.field_fast if bus == "fast" else self.field_slow
+        return pack_maybe_spinor_sparse(src, threshold=threshold)
+
+    def unpack_sparse_field(
+        self,
+        active_idx: Tensor,
+        active_vals: Tensor,
+        orig_shape: Tuple[int, ...],
+        *,
+        dtype: Optional[torch.dtype] = None,
+    ) -> Tensor:
+        """Unpack sparse bus packet back into a zero-padded dense spinor field tensor."""
+        return unpack_maybe_spinor_sparse(
+            active_idx,
+            active_vals,
+            orig_shape,
+            dtype=self.dtype if dtype is None else dtype,
+        )
 
 
 def mobius_strip_harmonics(band_amps: Tensor) -> Tensor:
@@ -1811,7 +1839,206 @@ __all__ = [
     "PYTHAGOREAN_COMMA_RATIO",
     "LogPrimeCarrierBank",
     "raychaudhuri_vorticity_diagnostic",
+    "pack_maybe_spinor_sparse",
+    "unpack_maybe_spinor_sparse",
+    "zero_bias_sparse_linear",
+    "naturality_prism_predict",
+    "naturality_prism_split_defect",
+    "hypergrid_2d_anchor_skeleton",
+    "hypergrid_canon_chain2_recover",
+    "verify_source_positive_dag_wavefront",
+    "pascal_lax_gray_shear",
+    "pascal_lax_gray_unshear",
 ]
+
+
+def pack_maybe_spinor_sparse(
+    x: Tensor,
+    *,
+    threshold: float = 0.0,
+) -> Tuple[Tensor, Tensor, Tuple[int, ...]]:
+    """Zero-bias distributive [Maybe Spinor] compaction into (active_idx, active_vals, orig_shape).
+
+    For 1D vectors, drops entries with |x_i| <= threshold; for ND tensors with trailing spinor
+    block dim, drops blocks whose L2 norm is <= threshold. Empty packets stay strictly zero.
+    """
+    orig_shape = tuple(int(s) for s in x.shape)
+    thr = max(0.0, float(threshold))
+    if x.ndim == 1:
+        mask = x.abs() > thr
+        idx = torch.nonzero(mask, as_tuple=False).squeeze(-1)
+        return idx, x[idx], orig_shape
+    flat = x.reshape(-1, orig_shape[-1])
+    norms = torch.linalg.norm(flat.to(dtype=torch.float32), dim=-1)
+    mask = norms > thr
+    idx = torch.nonzero(mask, as_tuple=False).squeeze(-1)
+    return idx, flat[idx], orig_shape
+
+
+def unpack_maybe_spinor_sparse(
+    active_idx: Tensor,
+    active_vals: Tensor,
+    orig_shape: Tuple[int, ...],
+    *,
+    dtype: Optional[torch.dtype] = None,
+) -> Tensor:
+    """Reconstruct zero-padded dense tensor from a [Maybe Spinor] sparse packet."""
+    out_dtype = active_vals.dtype if dtype is None else dtype
+    if len(orig_shape) == 1:
+        out = torch.zeros(orig_shape, dtype=out_dtype, device=active_vals.device)
+        if active_idx.numel() > 0:
+            out[active_idx] = active_vals.to(dtype=out_dtype)
+        return out
+    n_blocks = int(math.prod(orig_shape[:-1]))
+    out = torch.zeros((n_blocks, orig_shape[-1]), dtype=out_dtype, device=active_vals.device)
+    if active_idx.numel() > 0:
+        out[active_idx] = active_vals.to(dtype=out_dtype)
+    return out.reshape(orig_shape)
+
+
+def zero_bias_sparse_linear(
+    weight: Tensor,
+    active_idx: Tensor,
+    active_vals: Tensor,
+) -> Tensor:
+    """Zero-bias linear map evaluated strictly over active packet slots (exact dense parity)."""
+    if active_idx.numel() == 0:
+        return torch.zeros((weight.shape[0],), dtype=weight.dtype, device=weight.device)
+    return torch.matmul(weight[:, active_idx], active_vals.to(dtype=weight.dtype, device=weight.device))
+
+
+def naturality_prism_predict(
+    g_cat: Tensor,
+    alpha_bridge: Tensor,
+    x_a: Tensor,
+    *,
+    f_vis: Optional[Tensor] = None,
+) -> Dict[str, object]:
+    """Naturality-prism (alpha_b o F_f = G_f o alpha_a) 1-shot category completion.
+
+    Predicts target category representation G_f(alpha_a(x_a)) from 3 known prism edges;
+    when f_vis is supplied, also computes the commuting observation alpha_b(F_f(x_a)) and defect.
+    """
+    gf = g_cat.to(dtype=torch.float64)
+    ab = alpha_bridge.to(dtype=torch.float64)
+    xa = x_a.to(dtype=torch.float64)
+    cat_b_pred = torch.matmul(gf, torch.matmul(ab, xa))
+    out: Dict[str, object] = {"cat_b_pred": cat_b_pred}
+    if f_vis is not None:
+        fv = f_vis.to(dtype=torch.float64)
+        cat_b_obs = torch.matmul(ab, torch.matmul(fv, xa))
+        defect = float(torch.linalg.norm(cat_b_pred - cat_b_obs).item())
+        out["cat_b_obs"] = cat_b_obs
+        out["naturality_defect"] = defect
+        out["commutes"] = defect < 1e-10
+    return out
+
+
+def naturality_prism_split_defect(
+    gfa_pred: Tensor,
+    out1: Tensor,
+    out2: Tensor,
+    *,
+    tol: float = 1e-9,
+) -> Dict[str, object]:
+    """Coarse-lumping surprise detector: positive squared naturality defect forces a split."""
+    gp = gfa_pred.to(dtype=torch.float64)
+    o1 = out1.to(dtype=torch.float64)
+    o2 = out2.to(dtype=torch.float64)
+    d1 = float(((o1 - gp) ** 2).sum().item())
+    d2 = float(((o2 - gp) ** 2).sum().item())
+    defect_sq = d1 + d2
+    return {
+        "defect_out1_sq": d1,
+        "defect_out2_sq": d2,
+        "split_defect_sq": defect_sq,
+        "requires_split": defect_sq > float(tol),
+    }
+
+
+def hypergrid_2d_anchor_skeleton(
+    t1: int,
+    t2: int,
+) -> Dict[str, object]:
+    """Canonical 2D Hypergrid V_2-free spanning-tree anchor skeleton (sat* = t1 + t2 - 1)."""
+    r = max(1, int(t1))
+    c = max(1, int(t2))
+    coords = [(x, 0) for x in range(r)] + [(r - 1, y) for y in range(1, c)]
+    n_anchors = len(coords)
+    full_cells = r * c
+    return {
+        "t1": r,
+        "t2": c,
+        "coords": coords,
+        "n_anchors": n_anchors,
+        "full_cells": full_cells,
+        "compression_ratio": float(full_cells) / float(n_anchors),
+    }
+
+
+def hypergrid_canon_chain2_recover(
+    row_col0: Tensor,
+    last_row: Tensor,
+    pivot: Optional[Tensor] = None,
+    *,
+    mode: Literal["additive", "su2"] = "additive",
+) -> Tensor:
+    """Uniform depth-2 canonical L-chain recovery on [t1] x [t2] (zero multi-hop drift).
+
+    mode="additive": M(x, y) = M(x, 0) + M(t1-1, y) - M(t1-1, 0) (log-gain / scalar table).
+    mode="su2":      G(x, y) = G(x, 0) * conj(G(t1-1, 0)) * G(t1-1, y) (flat SU(2) gauge table).
+    """
+    if mode == "additive":
+        r0 = row_col0
+        rl = last_row
+        piv = rl[0] if pivot is None else pivot
+        return r0.unsqueeze(1) + rl.unsqueeze(0) - piv
+    if mode == "su2":
+        r0 = row_col0.to(dtype=torch.float64)
+        rl = last_row.to(dtype=torch.float64)
+        piv = rl[0] if pivot is None else pivot.to(dtype=torch.float64)
+        piv_norm_sq = (piv * piv).sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        piv_inv = quat_conj(piv) / piv_norm_sq
+        # g_rec[x, y] = r0[x] * piv_inv * rl[y]
+        left = quat_mul(r0, piv_inv.unsqueeze(0).expand_as(r0))  # [t1, 4]
+        t1 = int(r0.shape[0])
+        t2 = int(rl.shape[0])
+        return quat_mul(
+            left.unsqueeze(1).expand(t1, t2, 4),
+            rl.unsqueeze(0).expand(t1, t2, 4),
+        ).to(dtype=row_col0.dtype)
+    raise ValueError(f"Unsupported hypergrid recovery mode: {mode!r}")
+
+
+def verify_source_positive_dag_wavefront(
+    depths: Sequence[int],
+    vals: Sequence[float],
+) -> Dict[str, object]:
+    """Check strict depth-descent DAG anchoring & associative wave-front schedule invariance."""
+    d_list = [int(d) for d in depths]
+    strictly_ascending = all(d_list[i] < d_list[i + 1] for i in range(len(d_list) - 1))
+    non_negative_source = (len(d_list) == 0) or (d_list[0] >= 0)
+    span_ok = (len(d_list) < 2) or (d_list[-1] >= len(d_list) - 1)
+    v = [float(x) for x in vals]
+    if len(v) == 4:
+        a, b, c, d = v
+        s_par = (a + (b + c)) + d
+        s_left = ((a + b) + c) + d
+        s_swap = ((a + c) + b) + d
+        sched_err = max(abs(s_par - s_left), abs(s_par - s_swap))
+    else:
+        s_par = sum(v)
+        s_rev = sum(reversed(v))
+        sched_err = abs(s_par - s_rev)
+    return {
+        "strictly_ascending_depths": strictly_ascending,
+        "non_negative_source": non_negative_source,
+        "depth_span_ok": span_ok,
+        "anchored_acyclic": strictly_ascending and non_negative_source and span_ok,
+        "wavefront_sum": s_par,
+        "schedule_err": sched_err,
+        "schedule_invariant": sched_err < 1e-12,
+    }
 
 
 LOG_PRIME_PRIMES: Tuple[int, ...] = (2, 3, 5, 7, 11, 13, 17, 19)

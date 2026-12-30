@@ -187,6 +187,24 @@
       "baker_log_prime_unique_factorization_and_pythagorean_comma_lock",
       "raychaudhuri_vorticity_anti_collapse_and_spin8_triality_duality",
       "prior_likelihood_log_ratio_identifiability_and_marr_albus_four_claw_sparsity"
+    ],
+    "OzakiGramFreeGenomicTernaryAndGodement.lean": [
+      "genomic_ternary_768_tile_exact_2mib_and_current_2pc_128gib_86b_whole_brain_fit",
+      "base3_six_tap_ternary_10bit_and_cerebellar_2sparse_6bit_bijection",
+      "symmetric_ozaki_two_gemm_gram_identity_vs_low_slice_squaring_survival",
+      "gram_free_prewhitened_lie_update_quadratic_contraction_and_condition_flatten",
+      "godement_callosal_4d_su2_interchange_vs_8d_octonion_async_tear",
+      "zero_bias_distributive_maybe_compaction_exact_equivalence_and_bandwidth_cut",
+      "naturality_prism_one_shot_category_completion_and_split_surprise_detector",
+      "genomic_zero_byte_prior_and_odd_antisymmetric_ternary_consolidation"
+    ],
+    "HypergridPascalGrayAndAnchoring.lean": [
+      "hypergrid_2d_bipartite_anchor_skeleton_and_depth2_lchain_recovery",
+      "pascal_signed_binomial_inverse_block_stabilization_and_causal_gray_shear",
+      "clamped_lower_triangular_pl_shear_bijection_and_far_field_collar",
+      "source_positive_dag_anchoring_and_wavefront_layering_schedule_invariance",
+      "char_two_center_collapse_obstruction_vs_odd_ternary_and_koszul_parabolic_sign",
+      "overnight_192gib_asymmetric_2pc_full_nf4_86b_and_single_pc_86b_unlock"
     ]
   },
   "files": {
@@ -211,6 +229,8 @@
     "ShtukaJetAndPhaseLoopCollapse.lean": "a4bb4f1a57cf9763e74e085a2ab0baa425dfe388c4c88909f15b932a6d8c140a",
     "OctonionicAgencyAndCommunicatingCells.lean": "be07bc1b3dc343f9cda58a8657b595033eb638b88531cb8d42de2fe01d69a9e9",
     "IsingLayerJSpaceAndWitnessShells.lean": "f2f5aa3d8624c61d768633f2517db9bdbde750635131f000450485d01c7d04cd",
-    "PostFP32TilesMooseLiftsAndWholeBrain2PC.lean": "525c20f1f339ef6847a512d7650d088115a2ad66650add7a530d2fc4166e6d35"
+    "PostFP32TilesMooseLiftsAndWholeBrain2PC.lean": "525c20f1f339ef6847a512d7650d088115a2ad66650add7a530d2fc4166e6d35",
+    "OzakiGramFreeGenomicTernaryAndGodement.lean": "fbdc73c36545d6011c34003a94937e525b3e1fbdb71320f9277094b75cbf174c",
+    "HypergridPascalGrayAndAnchoring.lean": "ace745f2f3e7e5ab4a29c8ceafe63f21b0b2aab810c0179c44fa8418dbb33643"
   }
 }

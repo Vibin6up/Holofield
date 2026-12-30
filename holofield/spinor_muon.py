@@ -45,6 +45,9 @@ POLAR_EXPRESS_6STEP_COEFFS: tuple[tuple[float, float, float], ...] = (
     (1.891301407787398, -1.2679958271945868, 0.37680408948524835),
 )
 
+# Leading 5-step BF16 Polar Express schedule used with Step-1 Ozaki split
+POLAR_EXPRESS_5STEP_COEFFS: tuple[tuple[float, float, float], ...] = POLAR_EXPRESS_6STEP_COEFFS[:5]
+
 
 def pack_to_dense_unitary(xy: Tensor) -> Tensor:
     """Convert packed [K, 2, n, n] (X, Y) to dense real-symplectic [K, 2n, 2n] [[X, -Y], [Y, X]]."""
@@ -568,6 +571,7 @@ class SpinorMuon(torch.optim.Optimizer):
 
 __all__ = [
     "POLAR_EXPRESS_6STEP_COEFFS",
+    "POLAR_EXPRESS_5STEP_COEFFS",
     "pack_to_dense_unitary",
     "packed_unitary_matmul",
     "complex_mm_packed",
@@ -581,6 +585,12 @@ __all__ = [
     "audit_bf16_spinor_loop_polish",
     "self_correcting_bf16_inv_sqrt",
     "polar_express_bf16",
+    "symmetric_ozaki_bf16_gram",
+    "polar_express_step1_ozaki_bf16",
+    "gram_free_lie_preconditioner_step",
+    "pack_base3_6tap_10bit",
+    "unpack_base3_6tap_10bit",
+    "odd_ternary_deadzone_snap",
     "expm_paterson_stockmeyer_packed",
     "cayley_retract_packed",
     "reproject_cubic_ns_packed",
@@ -605,6 +615,138 @@ def higham_coupled_ns_inv_sqrt(a_spd: Tensor, steps: int = 8) -> Tensor:
     return (0.5 * (zk + zk.transpose(-1, -2))) / torch.sqrt(alpha)
 
 
+def symmetric_ozaki_bf16_gram(
+    x: Tensor,
+    *,
+    include_ll: bool = False,
+) -> Tensor:
+    """Symmetric 2-GEMM BF16->FP32 Ozaki Gram split X^T X (Ootomo, Ozaki & Yokota 2024).
+
+    Splits X = H + L in BF16 and accumulates H^T H + (H^T L + (H^T L)^T) directly in FP32
+    so weak singular modes survive squaring without single-slice BF16 mantissa erasure.
+    """
+    xf = x.to(dtype=torch.float32)
+    x_hi = xf.to(torch.bfloat16)
+    x_lo = (xf - x_hi.to(torch.float32)).to(torch.bfloat16)
+    x_hi_f = x_hi.to(torch.float32)
+    x_lo_f = x_lo.to(torch.float32)
+    g_hh = torch.matmul(x_hi_f.transpose(-1, -2), x_hi_f)
+    g_hl = torch.matmul(x_hi_f.transpose(-1, -2), x_lo_f)
+    g_out = g_hh + (g_hl + g_hl.transpose(-1, -2))
+    if include_ll:
+        g_out = g_out + torch.matmul(x_lo_f.transpose(-1, -2), x_lo_f)
+    return g_out
+
+
+def polar_express_step1_ozaki_bf16(
+    x: Tensor,
+    *,
+    mp_soft_floor: float = 0.0,
+    coeffs: Sequence[tuple[float, float, float]] = POLAR_EXPRESS_5STEP_COEFFS,
+    safety_scale: float = 1.01,
+    eps: float = 1e-12,
+) -> Tensor:
+    """Step-1 Ozaki split + Steps 2-5 BF16 Polar Express polar sign iteration.
+
+    Preserves weak singular modes down to sigma_min ~= 0.01 in Step 1 via FP32-accumulated
+    symmetric 2-GEMM Ozaki splitting, then runs fast pure-BF16 iterates on remaining steps.
+    """
+    orig_dtype = x.dtype
+    xf = x.to(dtype=torch.float32)
+    transposed = int(xf.shape[-2]) > int(xf.shape[-1])
+    if transposed:
+        xf = xf.transpose(-1, -2)
+    m, d = int(xf.shape[-2]), int(xf.shape[-1])
+    s_fac = max(1.0, float(safety_scale))
+    frob = torch.linalg.norm(xf, ord="fro", dim=(-2, -1), keepdim=True).clamp_min(eps)
+    mp_eta = max(0.0, float(mp_soft_floor))
+    if mp_eta > 0.0:
+        gamma = float(m) / max(float(d), 1.0)
+        sigma_mp = mp_eta * 0.5 * (1.0 + math.sqrt(gamma)) * (frob / math.sqrt(max(float(d), 1.0)))
+        denom = s_fac * torch.sqrt(frob * frob + float(d) * sigma_mp * sigma_mp).clamp_min(eps)
+        x_cur = xf / denom
+    else:
+        x_cur = xf / (s_fac * frob)
+    eye_d = torch.eye(d, dtype=torch.float32, device=x_cur.device)
+    for step_idx, (a_c, b_c, c_c) in enumerate(coeffs):
+        if step_idx == 0:
+            a_m = symmetric_ozaki_bf16_gram(x_cur)
+            if mp_eta > 0.0:
+                reg = (sigma_mp / denom).squeeze(-1).squeeze(-1)
+                a_m = a_m + (reg * reg).unsqueeze(-1).unsqueeze(-1) * eye_d
+            a2_m = torch.matmul(a_m, a_m)
+            poly = float(a_c) * eye_d + float(b_c) * a_m + float(c_c) * a2_m
+            x_cur = torch.matmul(x_cur, poly)
+        else:
+            xb = x_cur.to(torch.bfloat16)
+            a_m = torch.matmul(xb.transpose(-1, -2), xb).to(torch.float32)
+            a2_m = torch.matmul(a_m.to(torch.bfloat16), a_m.to(torch.bfloat16)).to(torch.float32)
+            poly = float(a_c) * eye_d + float(b_c) * a_m + float(c_c) * a2_m
+            x_cur = torch.matmul(xb.to(torch.float32), poly).to(torch.bfloat16).to(torch.float32)
+    out = x_cur.transpose(-1, -2) if transposed else x_cur
+    return out.to(dtype=orig_dtype)
+
+
+def gram_free_lie_preconditioner_step(
+    p_mat: Tensor,
+    x_stream: Tensor,
+    lr: float = 0.35,
+    *,
+    quantize_bf16: bool = True,
+) -> Tensor:
+    """Gram-free pre-whitened PSGD Lie-group preconditioner step (zero C_ema / L_ema).
+
+    Whitens FIRST (x_tilde = x_stream @ p_mat) before forming the residual Gram matrix,
+    preventing raw X^T X condition-number squaring, then applies a norm-guarded multiplicative
+    Lie-group update P <- P (I - step_p * G_res).
+    """
+    pf = p_mat.to(dtype=torch.float32)
+    xf = x_stream.to(dtype=torch.float32)
+    n_samp = max(int(xf.shape[-2]), 1)
+    m_dim = int(pf.shape[-1])
+    eye = torch.eye(m_dim, dtype=torch.float32, device=pf.device)
+    x_tilde = torch.matmul(xf, pf)
+    g_res = torch.matmul(x_tilde.transpose(-1, -2), x_tilde) / float(n_samp) - eye
+    gnorm = torch.linalg.norm(g_res, ord=2, dim=(-2, -1))
+    step_p = float(lr) / (gnorm + 1.0)
+    step_p = step_p.unsqueeze(-1).unsqueeze(-1)
+    p_next = torch.matmul(pf, eye - step_p * g_res)
+    if quantize_bf16:
+        return p_next.to(torch.bfloat16).to(dtype=p_mat.dtype)
+    return p_next.to(dtype=p_mat.dtype)
+
+
+def pack_base3_6tap_10bit(deltas: Tensor) -> Tensor:
+    """Losslessly pack 6 ternary synaptic deltas in {-1, 0, +1} into a 10-bit base-3 integer (< 729)."""
+    d_i = deltas.to(dtype=torch.int64)
+    if int(d_i.shape[-1]) != 6:
+        raise ValueError(f"Expected trailing dimension 6 for base-3 packing, got {tuple(d_i.shape)}")
+    if bool(((d_i < -1) | (d_i > 1)).any().item()):
+        raise ValueError("Ternary deltas must lie strictly in {-1, 0, +1}")
+    pows = torch.tensor([1, 3, 9, 27, 81, 243], dtype=torch.int64, device=d_i.device)
+    return ((d_i + 1) * pows).sum(dim=-1)
+
+
+def unpack_base3_6tap_10bit(codes: Tensor) -> Tensor:
+    """Inverse of pack_base3_6tap_10bit recovering exact 6-tap ternary deltas in {-1, 0, +1}."""
+    c_i = codes.to(dtype=torch.int64)
+    if bool(((c_i < 0) | (c_i >= 729)).any().item()):
+        raise ValueError("Base-3 6-tap codes must lie in [0, 728]")
+    pows = (1, 3, 9, 27, 81, 243)
+    return torch.stack([((c_i // p) % 3) - 1 for p in pows], dim=-1)
+
+
+def odd_ternary_deadzone_snap(delta: Tensor, tau: float) -> Tensor:
+    """Odd-antisymmetric ternary dead-zone snap: +1 (d >= tau), -1 (d <= -tau), 0 (|d| < tau)."""
+    t = float(tau)
+    if t <= 0.0:
+        raise ValueError(f"Dead-zone threshold tau must be > 0, got {tau}")
+    pos = torch.ones_like(delta)
+    neg = -pos
+    zero = torch.zeros_like(delta)
+    return torch.where(delta >= t, pos, torch.where(delta <= -t, neg, zero))
+
+
 def mp2s_half_power_step(
     w: Tensor,
     grad: Tensor,
@@ -616,6 +758,7 @@ def mp2s_half_power_step(
     soft_stiefel_wq: float = 0.0,
     is_wq: bool = False,
     use_bf16_polar_express: bool = False,
+    use_step1_ozaki: bool = False,
     mp_soft_floor: float = 0.0,
     stochastic_round_bf16: bool = False,
     philox_seed: int = 20261230,
@@ -625,8 +768,9 @@ def mp2s_half_power_step(
 
     Applies Soft-Stiefel orthogonality regularization strictly when is_wq=True.
     Optionally uses BF16 self-correcting symmetric residual inverse-sqrt, 6-step
-    Polar Express Horner minimax coefficients with Marchenko-Pastur soft-polar noise
-    floor, and unbiased Philox-4x32-10 stochastic rounding.
+    Polar Express Horner minimax coefficients (or Step-1 Ozaki split + BF16 Steps 2-5
+    when use_step1_ozaki=True) with Marchenko-Pastur soft-polar noise floor, and
+    unbiased Philox-4x32-10 stochastic rounding.
     """
     orig_dtype = w.dtype
     if use_bf16_polar_express:
@@ -643,7 +787,10 @@ def mp2s_half_power_step(
         p_l = self_correcting_bf16_inv_sqrt(c_cov, steps=bf_steps)
         p_r = self_correcting_bf16_inv_sqrt(l_cov, steps=bf_steps)
         m_wh = (p_l.to(torch.bfloat16) @ gf.to(torch.bfloat16) @ p_r.to(torch.bfloat16)).float()
-        x = polar_express_bf16(m_wh, mp_soft_floor=mp_soft_floor).float()
+        if use_step1_ozaki:
+            x = polar_express_step1_ozaki_bf16(m_wh, mp_soft_floor=mp_soft_floor).float()
+        else:
+            x = polar_express_bf16(m_wh, mp_soft_floor=mp_soft_floor).float()
         u_pol = p_l @ x @ p_r
         u_rms = torch.sqrt((u_pol * u_pol).mean()).clamp_min(1e-12)
         step_mat = (u_pol / u_rms) * float(c_rms)

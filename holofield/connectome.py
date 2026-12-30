@@ -58,9 +58,15 @@ from holofield.spinor_math import (
     ONSAGER_BETA_C_2D,
     ONSAGER_BETA_C_3D,
     anisotropic_ising_sheet_shunt,
+    char2_center_collapse_vs_ternary_diagnostic,
+    clamped_pl_shear_3d,
+    clamped_pl_unshear_3d,
     cuboctahedral_d3_shell13,
     jia_clamp_cayley_vec,
     kummer_z2_cubed_parity_sum,
+    pascal_lax_gray_matrix,
+    pascal_lax_gray_shear,
+    pascal_lax_gray_unshear,
     poincare_to_su2_cayley,
     quat_conj,
     quat_mul,
@@ -83,10 +89,13 @@ from holofield.wave_bus import (
     JetFiltrationShtukaTracker,
     abrikosov_vortex_core,
     cayley_rabi_3shell_step,
+    hypergrid_2d_anchor_skeleton,
+    hypergrid_canon_chain2_recover,
     l5_bac_bilinear_couple,
     meissner_screen_factor,
     mobius_strip_harmonics,
     sln_weight,
+    verify_source_positive_dag_wavefront,
 )
 
 RoleTier = Literal["subcortical_gate", "periphery", "rich_club_core"]
@@ -1251,6 +1260,15 @@ __all__ = [
     "Figure8SU2Moose",
     "bifundamental_moose_gauge_transform",
     "moose_kaluza_klein_spectrum",
+    "hypergrid_2d_anchor_skeleton",
+    "hypergrid_canon_chain2_recover",
+    "verify_source_positive_dag_wavefront",
+    "pascal_lax_gray_matrix",
+    "pascal_lax_gray_shear",
+    "pascal_lax_gray_unshear",
+    "clamped_pl_shear_3d",
+    "clamped_pl_unshear_3d",
+    "char2_center_collapse_vs_ternary_diagnostic",
 ]
 
 

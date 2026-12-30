@@ -849,9 +849,105 @@ class TestHolofieldPhase6Possibility(unittest.TestCase):
         self.assertAlmostEqual(float(out["sensory_surprise"][1].item()), 2.0, places=14)
         self.assertTrue(led.verify_chain()[0])
 
+    def test_q16_gates_q18_q19_ozaki_gram_free_godement_hypergrid_and_pascal_gray(self) -> None:
+        from holofield.connectome import (
+            char2_center_collapse_vs_ternary_diagnostic,
+            clamped_pl_shear_3d,
+            clamped_pl_unshear_3d,
+            hypergrid_2d_anchor_skeleton,
+            hypergrid_canon_chain2_recover,
+            pascal_lax_gray_shear,
+            pascal_lax_gray_unshear,
+            verify_source_positive_dag_wavefront,
+        )
+        from holofield.hemispheres import BilateralCallosalBridge, godement_callosal_transport
+        from holofield.spinor_math import quat_mul
+        from holofield.spinor_muon import (
+            gram_free_lie_preconditioner_step,
+            mp2s_half_power_step,
+            odd_ternary_deadzone_snap,
+            pack_base3_6tap_10bit,
+            polar_express_step1_ozaki_bf16,
+            symmetric_ozaki_bf16_gram,
+            unpack_base3_6tap_10bit,
+        )
+        from holofield.wave_bus import (
+            HolographicWaveBus,
+            naturality_prism_predict,
+            naturality_prism_split_defect,
+            zero_bias_sparse_linear,
+        )
+
+        # Module 23 optimizer & sparse/callosal APIs
+        gen = torch.Generator(device="cpu").manual_seed(20261231)
+        x = torch.randn((32, 8), generator=gen, dtype=torch.float32)
+        g_oz = symmetric_ozaki_bf16_gram(x)
+        self.assertEqual(tuple(g_oz.shape), (8, 8))
+        x_pe = polar_express_step1_ozaki_bf16(x)
+        self.assertEqual(tuple(x_pe.shape), (32, 8))
+        w_mp = mp2s_half_power_step(
+            torch.randn((8, 16), generator=gen, dtype=torch.bfloat16),
+            torch.randn((8, 16), generator=gen, dtype=torch.float32),
+            use_bf16_polar_express=True,
+            use_step1_ozaki=True,
+        )
+        self.assertEqual(w_mp.dtype, torch.bfloat16)
+        p0 = torch.eye(8, dtype=torch.float32) * 0.5
+        p1 = gram_free_lie_preconditioner_step(p0, x, lr=0.25)
+        self.assertEqual(tuple(p1.shape), (8, 8))
+        d6 = torch.randint(-1, 2, (16, 6), generator=gen, dtype=torch.int64)
+        self.assertTrue(torch.equal(d6, unpack_base3_6tap_10bit(pack_base3_6tap_10bit(d6))))
+        self.assertEqual(float(odd_ternary_deadzone_snap(torch.tensor(0.05), 0.25).item()), 0.0)
+
+        bridge = BilateralCallosalBridge()
+        g4 = bridge.godement_transport_check(
+            torch.randn((16, 4), generator=gen, dtype=torch.float64),
+            torch.randn((16, 4), generator=gen, dtype=torch.float64),
+            torch.randn((16, 4), generator=gen, dtype=torch.float64),
+        )
+        self.assertTrue(bool(g4["barrier_free"]))
+        e8 = torch.eye(8, dtype=torch.float64)
+        self.assertFalse(bool(godement_callosal_transport(e8[1], e8[2], e8[4])["barrier_free"]))
+
+        wb = HolographicWaveBus()
+        self.assertEqual(wb.fast_bus_bytes, 512 * 4 * 4)
+        idx, vals, shp = wb.pack_sparse_field(bus="fast")
+        self.assertTrue(torch.equal(wb.unpack_sparse_field(idx, vals, shp), wb.field_fast))
+        w_lin = torch.randn((4, 16), generator=gen, dtype=torch.float64)
+        x_sp = torch.zeros((16,), dtype=torch.float64)
+        x_sp[[1, 7, 13]] = torch.tensor([1.0, -2.0, 0.5], dtype=torch.float64)
+        self.assertLess(
+            float((w_lin @ x_sp - zero_bias_sparse_linear(w_lin, torch.tensor([1, 7, 13]), x_sp[[1, 7, 13]])).abs().max().item()),
+            1e-12,
+        )
+        g_cat = torch.linalg.qr(torch.randn((4, 4), generator=gen, dtype=torch.float64)).Q
+        a_br = torch.linalg.qr(torch.randn((4, 4), generator=gen, dtype=torch.float64)).Q
+        f_vis = a_br.T @ g_cat @ a_br
+        pr = naturality_prism_predict(g_cat, a_br, torch.randn((4,), generator=gen, dtype=torch.float64), f_vis=f_vis)
+        self.assertTrue(bool(pr["commutes"]))
+        self.assertTrue(bool(naturality_prism_split_defect(pr["cat_b_pred"], pr["cat_b_pred"] + 0.5, pr["cat_b_pred"] - 0.5)["requires_split"]))
+
+        # Module 24 hypergrid / Pascal Gray / PL shear / DAG / char-2 APIs
+        sk = hypergrid_2d_anchor_skeleton(256, 256)
+        self.assertEqual(int(sk["n_anchors"]), 511)
+        self.assertGreater(float(sk["compression_ratio"]), 128.0)
+        m_t = torch.randn((8,), generator=gen, dtype=torch.float64).unsqueeze(1) + torch.randn((8,), generator=gen, dtype=torch.float64).unsqueeze(0)
+        self.assertLess(float((hypergrid_canon_chain2_recover(m_t[:, 0], m_t[-1, :], m_t[-1, 0]) - m_t).abs().max().item()), 1e-12)
+        g_r = torch.randn((8, 4), generator=gen, dtype=torch.float64); g_r = g_r / g_r.norm(dim=-1, keepdim=True)
+        h_c = torch.randn((8, 4), generator=gen, dtype=torch.float64); h_c = h_c / h_c.norm(dim=-1, keepdim=True)
+        g_tbl = quat_mul(g_r.unsqueeze(1).expand(8, 8, 4), h_c.unsqueeze(0).expand(8, 8, 4))
+        self.assertLess(float((hypergrid_canon_chain2_recover(g_tbl[:, 0], g_tbl[-1, :], g_tbl[-1, 0], mode="su2") - g_tbl).abs().max().item()), 1e-12)
+
+        zp = torch.randn((8,), generator=gen, dtype=torch.float64)
+        self.assertLess(float((pascal_lax_gray_unshear(pascal_lax_gray_shear(zp)) - zp).abs().max().item()), 1e-12)
+        xpl = torch.randn((64, 3), generator=gen, dtype=torch.float64) * 4.0
+        self.assertLess(float((clamped_pl_unshear_3d(clamped_pl_shear_3d(xpl)) - xpl).abs().max().item()), 1e-12)
+        self.assertTrue(bool(verify_source_positive_dag_wavefront([0, 1, 2, 3], [1.0, -0.5, 2.0, 0.25])["anchored_acyclic"]))
+        self.assertTrue(bool(char2_center_collapse_vs_ternary_diagnostic()["ternary_center_preserved"]))
+
     def test_q6_all_8_falsification_gates_pass(self) -> None:
         res = run_benchmark(n_seeds=10, dequant_audit=True)
-        self.assertEqual(len(res["gates"]), 17)
+        self.assertEqual(len(res["gates"]), 19)
         self.assertTrue(res["all_pass"], f"Failed gates: {[k for k, (ok, _) in res['gates'].items() if not ok]}")
 
 

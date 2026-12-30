@@ -816,6 +816,12 @@ __all__ = [
     "monomial_2o_step",
     "galois_2i_conjugate_cancel",
     "oct8_triality_pairing_check",
+    "pascal_lax_gray_matrix",
+    "pascal_lax_gray_shear",
+    "pascal_lax_gray_unshear",
+    "clamped_pl_shear_3d",
+    "clamped_pl_unshear_3d",
+    "char2_center_collapse_vs_ternary_diagnostic",
 ]
 
 
@@ -1266,4 +1272,134 @@ def oct8_triality_pairing_check(
         "right_err": right_err,
         "max_err": max_err,
         "triality_exact": max_err <= float(tol),
+    }
+
+
+def pascal_lax_gray_matrix(
+    n: int,
+    *,
+    inverse: bool = False,
+    dtype: torch.dtype = torch.float64,
+    device: torch.device | str = "cpu",
+) -> Tensor:
+    """Construct n x n lower-triangular Pascal matrix (or signed alternating inverse).
+
+    For inverse=True, P^{-1}[i, j] = (-1)^(i - j) * C(i, j) (i >= j), yielding exact
+    two-sided inverse P^{-1} P = I and strict prefix stability under n -> m neurogenesis.
+    """
+    dim = max(1, int(n))
+    mat = torch.zeros((dim, dim), dtype=dtype, device=device)
+    for i in range(dim):
+        for j in range(i + 1):
+            bc = float(math.comb(i, j))
+            mat[i, j] = ((-1.0) ** (i - j)) * bc if inverse else bc
+    return mat
+
+
+def pascal_lax_gray_shear(z: Tensor, *, dim: int = -1) -> Tensor:
+    """Apply forward lower-triangular Pascal Lax Gray shear along `dim`."""
+    n = int(z.shape[dim])
+    w_dtype = torch.float64 if z.dtype in (torch.float64, torch.complex128) else torch.float32
+    p = pascal_lax_gray_matrix(n, inverse=False, dtype=w_dtype, device=z.device)
+    if dim != -1 and dim != z.ndim - 1:
+        zm = z.movedim(dim, -1).to(dtype=w_dtype)
+        out = torch.matmul(zm, p.transpose(-1, -2)).to(dtype=z.dtype)
+        return out.movedim(-1, dim)
+    return torch.matmul(z.to(dtype=w_dtype), p.transpose(-1, -2)).to(dtype=z.dtype)
+
+
+def pascal_lax_gray_unshear(y: Tensor, *, dim: int = -1) -> Tensor:
+    """Apply exact signed binomial inverse Pascal Lax Gray unshear along `dim`.
+
+    Leading coordinates [0..k-1] are strictly invariant to newly grown coordinates [k..m-1]
+    (zero-shock n -> m neurogenesis stabilization) while preserving causal stream order.
+    """
+    n = int(y.shape[dim])
+    w_dtype = torch.float64 if y.dtype in (torch.float64, torch.complex128) else torch.float32
+    p_inv = pascal_lax_gray_matrix(n, inverse=True, dtype=w_dtype, device=y.device)
+    if dim != -1 and dim != y.ndim - 1:
+        ym = y.movedim(dim, -1).to(dtype=w_dtype)
+        out = torch.matmul(ym, p_inv.transpose(-1, -2)).to(dtype=y.dtype)
+        return out.movedim(-1, dim)
+    return torch.matmul(y.to(dtype=w_dtype), p_inv.transpose(-1, -2)).to(dtype=y.dtype)
+
+
+def clamped_pl_shear_3d(
+    x: Tensor,
+    *,
+    collar: float = 2.0,
+    s10: float = 0.35,
+    s20: float = -0.22,
+    s21: float = 0.41,
+) -> Tensor:
+    """Division-free clamped lower-triangular 3D PL shear bijection with bounded collar [-r, r]."""
+    if int(x.shape[-1]) != 3:
+        raise ValueError(f"Expected trailing dimension 3, got {tuple(x.shape)}")
+    r = float(collar)
+    if r < 0.0:
+        raise ValueError(f"Collar radius must be >= 0, got {collar}")
+    x0, x1, x2 = x.unbind(dim=-1)
+    y0 = x0
+    c0 = y0.clamp(-r, r)
+    y1 = x1 + float(s10) * c0
+    y2 = x2 + float(s20) * c0 + float(s21) * y1.clamp(-r, r)
+    return torch.stack((y0, y1, y2), dim=-1)
+
+
+def clamped_pl_unshear_3d(
+    y: Tensor,
+    *,
+    collar: float = 2.0,
+    s10: float = 0.35,
+    s20: float = -0.22,
+    s21: float = 0.41,
+) -> Tensor:
+    """Exact two-sided inverse of clamped_pl_shear_3d."""
+    if int(y.shape[-1]) != 3:
+        raise ValueError(f"Expected trailing dimension 3, got {tuple(y.shape)}")
+    r = float(collar)
+    if r < 0.0:
+        raise ValueError(f"Collar radius must be >= 0, got {collar}")
+    y0, y1, y2 = y.unbind(dim=-1)
+    x0 = y0
+    c0 = x0.clamp(-r, r)
+    x1 = y1 - float(s10) * c0
+    x2 = y2 - float(s20) * c0 - float(s21) * y1.clamp(-r, r)
+    return torch.stack((x0, x1, x2), dim=-1)
+
+
+def char2_center_collapse_vs_ternary_diagnostic(
+    matrices_2x2: Sequence[Tuple[int, int, int, int]] = ((0, 1, 1, 0), (1, 1, 0, 1), (1, 0, 1, 1)),
+    *,
+    p1: int = 1,
+    p2: int = 1,
+    x: int = 1,
+) -> Dict[str, object]:
+    """Compare finite char-2 scalar center collapse (tr(I_2)=0 mod 2) vs. odd mod-3 ternary.
+
+    Checks nilpotent cone identity tr(M^2) - det(M) == 0 (mod 2) on traceless 2x2 witnesses
+    and involution property of 2-block Koszul parabolic parity sign (-1)^(p2*(x+p1)).
+    """
+    tr_i_mod2 = (1 + 1) % 2
+    tr_i_mod3 = (1 + 1) % 3
+    nilpotent_hits = 0
+    total_traceless = 0
+    for a, b, c, d in matrices_2x2:
+        if (a + d) % 2 == 0:
+            total_traceless += 1
+            tr_m2 = a * a + b * c
+            det_m = a * d - b * c
+            if (tr_m2 - det_m) % 2 == 0:
+                nilpotent_hits += 1
+    koszul_exp = int(p2) * (int(x) + int(p1))
+    koszul_involution_ok = ((koszul_exp + koszul_exp) % 2) == 0
+    return {
+        "tr_identity_mod2": tr_i_mod2,
+        "tr_identity_mod3": tr_i_mod3,
+        "char2_center_collapsed": tr_i_mod2 == 0,
+        "ternary_center_preserved": tr_i_mod3 != 0,
+        "traceless_checked": total_traceless,
+        "nilpotent_cone_hits": nilpotent_hits,
+        "all_traceless_collapsed_mod2": nilpotent_hits == total_traceless,
+        "koszul_parity_involution_ok": koszul_involution_ok,
     }

@@ -18,7 +18,7 @@ limitations under the License.
 
 **Author:** Michael Rainwater  
 **Target Repository:** `Vibin6up/Holofield` (`~/Holofield`)  
-**Baseline / Current Version:** `Holofield v4.8.0` (`Sprints Q0–Q15`, `Gates Q-01..Q-17` — `22` Lean `v4.14.0` modules / `141` theorems locked in [`SPEC_LOCK.json`](lean/HolofieldInvariants/SPEC_LOCK.json))  
+**Baseline / Current Version:** `Holofield v5.0.0` (`Sprints Q0–Q16`, `Gates Q-01..Q-19` — `24` Lean `v4.14.0` modules / `155` theorems locked in [`SPEC_LOCK.json`](lean/HolofieldInvariants/SPEC_LOCK.json))  
 **Mathematical Companion Paper:** [`docs/QUANTUM_CLASSICAL_POSSIBILITY_FIELD_PAPER.md`](docs/QUANTUM_CLASSICAL_POSSIBILITY_FIELD_PAPER.md) (Standalone Repository: [`Vibin6up/QCPF`](https://github.com/Vibin6up/QCPF))  
 **Date:** December 29, 2026  
 **Hardware Envelope:** RTX 3090 (`SM_86`, `24 GiB`, `6 MiB` shared L2 cache; `CUDA_HOME=/usr/local/cuda`, `nvcc V13.5.79`, PyTorch `cuda:0` active — ignore any `nvidia-smi` NVML CLI library-mismatch warning) · Replication Target: `6–8 GiB` consumer GPUs & CPUs · **Strict L2 Budget:** `<= 4.25 MiB` active working set · **Zero `LayerNorm` / `BatchNorm` / `GroupNorm` / buried MLPs**  
@@ -335,6 +335,7 @@ Copyright 2026 Michael Rainwater — licensed under the Apache License, Version 
 Special thanks to the researchers and open-source authors cited across `Solis`, `Helion`, and `Holofield`:
 
 - **[@cirnosad](https://x.com/cirnosad)** (*Korobochka*) — *SpinorFlow*, *Relativistic Soliton Mechanics* (2025), *Quantum Mechanics from the Schwinger Limit* (2025), and breadcrumbs across `Solis`, `Helion`, and `Holofield`.
+- **Νίκος Μπούκας ([@MpoukasNikos](https://x.com/MpoukasNikos))** — special thanks for the spark on the `v5.0` release: raising the mathematical rigor and verification bar across `QCPF` and `Holofield`.
 - **Vivien Cheng, Jerry Liu, Stuart H. Sul, Yasa Baig, Morris Yau, and Christopher Ré** (Stanford Hazy Research — [*Plato's Key*](https://arxiv.org/abs/2612.33762), [`HazyResearch/platos-key`](https://github.com/HazyResearch/platos-key)) and **Leo Kozachkov, Ksenia V. Kastanenka, and Dmitry Krotov** (*PNAS* 2023) — cited in `Solis`.
 - **[@tomdcore](https://x.com/tomdcore) (Tomás Correia)** ([`Toolbloxindex/OpenStriker`](https://github.com/Toolbloxindex/OpenStriker), `MIT`), **Denis Sachek** ([`SachekDenis/SpinorMind`](https://github.com/SachekDenis/SpinorMind), `MIT`), **[`evaccorp/MarsMV4`](https://github.com/evaccorp/MarsMV4)**, **[`mbzuai-oryx/LoopedWSP`](https://github.com/mbzuai-oryx/LoopedWSP)** ([`arXiv:2612.41432`](https://arxiv.org/abs/2612.41432), `MIT`), **JetBrains Research** ([`jet-complexity/ai-complexity-notes`](https://github.com/jet-complexity/ai-complexity-notes), `CC-BY-4.0`), and **Isaac Gibbs & Emmanuel J. Candès** (NeurIPS 2021) — cited in `Helion`.
 - **James Jackson** ([`SymbioteOS`](https://github.com/jacksonjp0311-gif/symbioteos), `MIT`) — cited in `Holofield`.
