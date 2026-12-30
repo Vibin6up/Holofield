@@ -34,6 +34,12 @@ from typing import Dict, List, Literal, Optional, Sequence, Tuple
 import torch
 from torch import Tensor
 
+from holofield.neuromodulation import (
+    dehaene_j_space_cone_triad,
+    mean_centered_unembed_project,
+    reward_orthogonal_witness_lock,
+)
+
 RecordType = Literal["OBSERVATION", "EVENT_BOUNDARY", "BELIEF_REVISION", "FORGET", "EPISTEMIC_QUESTION"]
 
 GENESIS_HASH = "0" * 64
@@ -455,6 +461,88 @@ class EvidenceLedger:
         """Evaluate zero-SFU Astra future-obligation epistemic debt on current belief probabilities."""
         return compute_astra_epistemic_debt(probs, tie2=tie2, tie_tol=tie_tol)
 
+    def decompose_j_space_triad(
+        self,
+        x: Tensor,
+        w_unembed: Optional[Tensor] = None,
+        k_cone: int = 16,
+    ) -> Dict[str, Tensor]:
+        """Decompose activation x into centered J'-space GNW cone triad (J' + G + R)."""
+        return dehaene_j_space_cone_triad(x, w_unembed=w_unembed, k_cone=k_cone)
+
+    def audit_witness_norm_lock(
+        self,
+        q: Tensor,
+        xi_perturbation: Tensor,
+        *,
+        project_orthogonal: bool = True,
+        collinear_eta: float = 0.25,
+    ) -> Dict[str, Tensor]:
+        """Audit reward-orthogonal C2 Witness norm lock <q, q + xi_orth> == ||q||^2."""
+        return reward_orthogonal_witness_lock(
+            q,
+            xi_perturbation,
+            project_orthogonal=project_orthogonal,
+            collinear_eta=collinear_eta,
+        )
+
+
+@dataclass(frozen=True)
+class WitnessLeverPoint:
+    """Division-free associative 3D Witness lever-balance monoid element (m, m*x, m*y, m*z)."""
+
+    m: float
+    px: float
+    py: float
+    pz: float
+
+    @classmethod
+    def from_mass_pos(cls, m: float, pos: Sequence[float] | Tensor) -> "WitnessLeverPoint":
+        mf = float(m)
+        if isinstance(pos, Tensor):
+            vals = pos.detach().reshape(3).to(dtype=torch.float64).tolist()
+        else:
+            vals = [float(v) for v in pos]
+        if len(vals) != 3:
+            raise ValueError(f"Expected 3D position for WitnessLeverPoint, got length {len(vals)}")
+        return cls(m=mf, px=mf * vals[0], py=mf * vals[1], pz=mf * vals[2])
+
+    def merge(self, other: "WitnessLeverPoint") -> "WitnessLeverPoint":
+        """Associative, commutative division-free leverMerge."""
+        return WitnessLeverPoint(
+            m=self.m + other.m,
+            px=self.px + other.px,
+            py=self.py + other.py,
+            pz=self.pz + other.pz,
+        )
+
+
+def steiner_witness_lever_residual(
+    m1: float,
+    p1: Tensor | Sequence[float],
+    m2: float,
+    p2: Tensor | Sequence[float],
+) -> Dict[str, float]:
+    """Cleared-denominator 3D Lagrange-Steiner rest-mass identity for Witness levers."""
+    mf1, mf2 = float(m1), float(m2)
+    v1 = p1.detach().reshape(3).to(dtype=torch.float64) if isinstance(p1, Tensor) else torch.tensor([float(c) for c in p1], dtype=torch.float64)
+    v2 = p2.detach().reshape(3).to(dtype=torch.float64) if isinstance(p2, Tensor) else torch.tensor([float(c) for c in p2], dtype=torch.float64)
+    if v1.numel() != 3 or v2.numel() != 3:
+        raise ValueError("p1 and p2 must be 3D vectors")
+    lhs = float(
+        (
+            (mf1 + mf2) * (mf1 * (v1 * v1).sum() + mf2 * (v2 * v2).sum())
+            - ((mf1 * v1 + mf2 * v2) ** 2).sum()
+        ).item()
+    )
+    rhs = float((mf1 * mf2 * ((v1 - v2) ** 2).sum()).item())
+    return {
+        "lhs": lhs,
+        "rhs": rhs,
+        "identity_err": abs(lhs - rhs),
+        "nonneg": rhs >= 0.0,
+    }
+
 
 def compute_astra_epistemic_debt(
     probs: Tensor | Sequence[float],
@@ -501,4 +589,9 @@ __all__ = [
     "EvidenceRecord",
     "EvidenceLedger",
     "compute_astra_epistemic_debt",
+    "mean_centered_unembed_project",
+    "dehaene_j_space_cone_triad",
+    "reward_orthogonal_witness_lock",
+    "WitnessLeverPoint",
+    "steiner_witness_lever_residual",
 ]

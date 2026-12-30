@@ -1424,6 +1424,128 @@ def _eval_q15_octonionic_agency_fano_nnt_debt_okham_and_portraits(seed: int) -> 
     }
 
 
+def _eval_q16_ising_sheets_j_space_witness_shells_comoving_now_and_zpd(seed: int) -> Dict[str, float]:
+    from holofield.connectome import (
+        AdditiveLogCouplingRollout,
+        ZPDDAGCurriculumScheduler,
+        causal_111_sheet_propagate,
+        is_zpd_license_allowed,
+        minimax_d7_dimension_cut,
+        tarjan_scc_check,
+    )
+    from holofield.evidence_ledger import steiner_witness_lever_residual
+    from holofield.hemispheres import lee_yang_zero_mode_commitment_split
+    from holofield.neuromodulation import (
+        dehaene_j_space_cone_triad,
+        mean_centered_unembed_project,
+        reward_orthogonal_witness_lock,
+    )
+    from holofield.spinor_math import (
+        anisotropic_ising_sheet_shunt,
+        balanced_kronecker_poly_mul,
+        kummer_z2_cubed_parity_sum,
+        total_multipole_shell_states,
+        unsold_closed_shell_torque_audit,
+        verify_cuboctahedral_d3_isotropy,
+    )
+    from holofield.wave_bus import ComovingNowSkewPadeBuffer, chartres_unicursal_orbit
+
+    gen = torch.Generator(device="cpu").manual_seed(int(seed) + 1600)
+    h2d = torch.randn((8,), generator=gen, dtype=torch.float64)
+    cz = torch.randn((8,), generator=gen, dtype=torch.float64)
+    sh = anisotropic_ising_sheet_shunt(h2d, cz, k_z=0.0, beta_stack=0.33)
+    kummer_ok = 1.0 if all(
+        kummer_z2_cubed_parity_sum(a1, a2, a3) == (8 if (a1 == a2 == a3 == 0) else 0)
+        for a1 in (0, 1)
+        for a2 in (0, 1)
+        for a3 in (0, 1)
+    ) else 0.0
+
+    src = torch.zeros((6, 6, 6), dtype=torch.float64)
+    src[0, 0, 0] = 1.0
+    src[1, 0, 2] = -0.5
+    u_seq = torch.zeros_like(src)
+    w1, w2, w3 = 0.3, 0.25, 0.2
+    for i in range(6):
+        for j in range(6):
+            for k in range(6):
+                p1 = u_seq[i - 1, j, k] if i > 0 else 0.0
+                p2 = u_seq[i, j - 1, k] if j > 0 else 0.0
+                p3 = u_seq[i, j, k - 1] if k > 0 else 0.0
+                u_seq[i, j, k] = src[i, j, k] + w1 * p1 + w2 * p2 + w3 * p3
+    prop = causal_111_sheet_propagate(src, weights=(w1, w2, w3))
+    stencil_err = float((u_seq - prop["u"]).abs().max().item())
+
+    kron_ok = 1.0 if balanced_kronecker_poly_mul([-17, 23, -11], [19, -13, 7]) == [-323, 658, -627, 304, -77] else 0.0
+
+    ly = lee_yang_zero_mode_commitment_split(
+        torch.tensor([1.4, 0.6, 1.4, 0.6], dtype=torch.float64),
+        compare_measure=torch.tensor([1.0, 1.0, 1.0, 1.0], dtype=torch.float64),
+    )
+    ly_blind_ok = 1.0 if bool(ly["bernstein_blind_oscillation"]) else 0.0
+
+    roll = AdditiveLogCouplingRollout(baseline=2.0).compare_rollouts([0.3, 0.5], [0.2])
+    dag = ZPDDAGCurriculumScheduler({"s0": set(), "s1": {"s0"}, "s2": {"s1"}}, license_id="Apache-2.0")
+    zpd_ok = 1.0 if (
+        len(dag.run_to_completion()) == 3
+        and not bool(tarjan_scc_check({"a": {"b"}, "b": {"a"}})["is_acyclic"])
+        and not is_zpd_license_allowed("CC-BY-NC-4.0")
+        and not is_zpd_license_allowed("GPL-3.0")
+        and not is_zpd_license_allowed("NOASSERTION")
+        and not is_zpd_license_allowed("NONE")
+        and bool(minimax_d7_dimension_cut(6)["below_cut"])
+        and not bool(minimax_d7_dimension_cut(7)["below_cut"])
+    ) else 0.0
+
+    ua = unsold_closed_shell_torque_audit(torch.randn((3,), generator=gen, dtype=torch.float64))
+    d3 = verify_cuboctahedral_d3_isotropy(torch.randn((3,), generator=gen, dtype=torch.float64))
+    d3_ok = 1.0 if (bool(d3["isotropic"]) and total_multipole_shell_states(4) == 32) else 0.0
+
+    w_u = torch.randn((32, 16), generator=gen, dtype=torch.float64)
+    c_sh = torch.randn((16,), generator=gen, dtype=torch.float64)
+    x_v = torch.randn((16,), generator=gen, dtype=torch.float64)
+    lb = mean_centered_unembed_project(w_u, x_v)["logits"]
+    ls = mean_centered_unembed_project(w_u + c_sh.unsqueeze(0), x_v)["logits"]
+    j_shift_err = float((lb - ls).abs().max().item())
+    triad = dehaene_j_space_cone_triad(x_v, w_unembed=w_u, k_cone=16)
+    j_recon_err = float(triad["recon_err"].item())
+    sr = steiner_witness_lever_residual(
+        2.1,
+        torch.randn((3,), generator=gen, dtype=torch.float64),
+        3.4,
+        torch.randn((3,), generator=gen, dtype=torch.float64),
+    )
+
+    buf = ComovingNowSkewPadeBuffer(n_taps=16, n_channels=1, gamma_drain=0.25, dt=0.1)
+    buf.reset(init_tap0=torch.tensor([1.0], dtype=torch.float64))
+    e0 = buf.energy()
+    buf.step(steps=200)
+    now_ok = 1.0 if (buf.energy() <= e0 + 1e-12 and buf.energy() > 1e-4) else 0.0
+    unicursal_ok = 1.0 if (len(set(chartres_unicursal_orbit(0, 12))) == 12 and chartres_unicursal_orbit(0, 13)[-1] == 0) else 0.0
+
+    q_w = torch.randn((4,), generator=gen, dtype=torch.float64)
+    xi_w = torch.randn((4,), generator=gen, dtype=torch.float64)
+    wl = reward_orthogonal_witness_lock(q_w, xi_w, project_orthogonal=True, collinear_eta=0.25)
+
+    return {
+        "ising_err": float(sh["decoupling_err"]),
+        "kummer_ok": kummer_ok,
+        "stencil_err": stencil_err,
+        "kron_ok": kron_ok,
+        "ly_blind_ok": ly_blind_ok,
+        "roll_err": float(roll["rewind_err"]),
+        "zpd_ok": zpd_ok,
+        "unsold_err": float(ua["torque_closed_norm"]),
+        "d3_ok": d3_ok,
+        "j_shift_err": j_shift_err,
+        "j_recon_err": j_recon_err,
+        "steiner_err": float(sr["identity_err"]),
+        "now_ok": now_ok,
+        "unicursal_ok": unicursal_ok,
+        "witness_err": float(wl["norm_lock_err"].item()),
+    }
+
+
 def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, object]:
     seeds = list(LOCKED_EVAL_SEEDS_10[: max(1, min(10, int(n_seeds)))])
     q1_a, q1_c = [], []
@@ -1440,6 +1562,7 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
     q13_res: List[Dict[str, float]] = []
     q14_res: List[Dict[str, float]] = []
     q15_res: List[Dict[str, float]] = []
+    q16_res: List[Dict[str, float]] = []
     q1_bytes = 24
 
     for sd in seeds:
@@ -1490,6 +1613,7 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
         q13_res.append(_eval_q13_spinor_looped_loxorel_llb_and_mp2s(sd))
         q14_res.append(_eval_q14_genesis_shtuka_hadamard_phase_loop_and_branchial_rpn(sd))
         q15_res.append(_eval_q15_octonionic_agency_fano_nnt_debt_okham_and_portraits(sd))
+        q16_res.append(_eval_q16_ising_sheets_j_space_witness_shells_comoving_now_and_zpd(sd))
 
     r8 = _eval_q08_hardware_and_lean()
 
@@ -1557,8 +1681,8 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
             and bool(r8["sm86_zero_stack"])
             and bool(r8["sm86_diwd_zero_sfu"])
             and bool(r8["lean_ok"])
-            and int(r8["lean_files"]) == 20
-            and int(r8["lean_theorems"]) == 124,
+            and int(r8["lean_files"]) == 21
+            and int(r8["lean_theorems"]) == 133,
             f"L2={int(r8['active_bytes']):,}B, out_r={float(r8['outlier_ratio']):.2f}, w8a8={float(r8['w8a8_drop_pp']):.2f}pp, spill=0, zero_sfu={r8['sm86_diwd_zero_sfu']}, lean={r8['lean_files']}/{r8['lean_theorems']}",
         ),
         "Q-09": (
@@ -1691,6 +1815,24 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
             and min(r["regimes_ok"] for r in q15_res) == 1.0
             and min(r["aspa_ratio"] for r in q15_res) > 0.5,
             f"degen={max(r['degen_err'] for r in q15_res):.1e}, nnt={min(r['nnt_comp'] for r in q15_res):.1f}x, okham={max(r['ok_err'] for r in q15_res):.1e}, euler={max(r['euler_abs'] for r in q15_res):.1e}, ctr={max(r['center_drift'] for r in q15_res):.1e}",
+        ),
+        "Q-16": (
+            max(r["ising_err"] for r in q16_res) < 1e-13
+            and min(r["kummer_ok"] for r in q16_res) == 1.0
+            and max(r["stencil_err"] for r in q16_res) < 1e-13
+            and min(r["kron_ok"] for r in q16_res) == 1.0
+            and min(r["ly_blind_ok"] for r in q16_res) == 1.0
+            and max(r["roll_err"] for r in q16_res) < 1e-13
+            and min(r["zpd_ok"] for r in q16_res) == 1.0
+            and max(r["unsold_err"] for r in q16_res) < 1e-13
+            and min(r["d3_ok"] for r in q16_res) == 1.0
+            and max(r["j_shift_err"] for r in q16_res) < 1e-12
+            and max(r["j_recon_err"] for r in q16_res) < 1e-12
+            and max(r["steiner_err"] for r in q16_res) < 1e-12
+            and min(r["now_ok"] for r in q16_res) == 1.0
+            and min(r["unicursal_ok"] for r in q16_res) == 1.0
+            and max(r["witness_err"] for r in q16_res) < 1e-13,
+            f"ising={max(r['ising_err'] for r in q16_res):.1e}, st111={max(r['stencil_err'] for r in q16_res):.1e}, d3=13/7, jshift={max(r['j_shift_err'] for r in q16_res):.1e}, wit={max(r['witness_err'] for r in q16_res):.1e}",
         ),
     }
 

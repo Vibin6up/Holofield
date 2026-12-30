@@ -260,6 +260,19 @@ class DualHemisphereController:
         bias = (2.0 * float(self.alpha_logic) - 1.0) if prior_bias is None else float(prior_bias)
         return transverse_born_steer(p_born, bias)
 
+    def probe_lee_yang_callosal_split(
+        self,
+        phase_measure: Optional[Tensor] = None,
+        compare_measure: Optional[Tensor] = None,
+    ) -> Dict[str, object]:
+        """Lee-Yang S^1 zero-mode commitment split vs. alternating parity probe."""
+        mu = (
+            torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float64)
+            if phase_measure is None
+            else phase_measure
+        )
+        return lee_yang_zero_mode_commitment_split(mu, compare_measure=compare_measure)
+
     def _clamp_alpha(self, val: float) -> float:
         return max(0.25, min(0.85, float(val)))
 
@@ -545,6 +558,19 @@ class BilateralCallosalBridge(nn.Module):
         v = (0.4 * frame[1] + frame[3] + 0.7 * frame[6]).to(dtype=torch.float64)
         return fano_killing_trace_check(u, v, frame_7x8=frame, tol=tol)
 
+    def probe_lee_yang_callosal_split(
+        self,
+        phase_measure: Optional[Tensor] = None,
+        compare_measure: Optional[Tensor] = None,
+    ) -> Dict[str, object]:
+        """Lee-Yang S^1 zero-mode commitment split vs. alternating parity probe."""
+        mu = (
+            torch.tensor([self.alpha_logic, 1.0 - self.alpha_logic, 0.0, 0.0], dtype=torch.float64)
+            if phase_measure is None
+            else phase_measure
+        )
+        return lee_yang_zero_mode_commitment_split(mu, compare_measure=compare_measure)
+
     @property
     def nbytes(self) -> int:
         total = 0
@@ -820,6 +846,19 @@ class CoupledExactXAXBPool:
         v = (0.4 * frame[1] + frame[3] + 0.7 * frame[6]).to(dtype=torch.float64)
         return fano_killing_trace_check(u, v, frame_7x8=frame, tol=tol)
 
+    def probe_lee_yang_callosal_split(
+        self,
+        phase_measure: Optional[Tensor] = None,
+        compare_measure: Optional[Tensor] = None,
+    ) -> Dict[str, object]:
+        """Lee-Yang S^1 zero-mode commitment split vs. alternating parity probe."""
+        mu = (
+            torch.tensor([self.alpha_logic, 1.0 - self.alpha_logic, 0.0, 0.0], dtype=torch.float64)
+            if phase_measure is None
+            else phase_measure
+        )
+        return lee_yang_zero_mode_commitment_split(mu, compare_measure=compare_measure)
+
     @property
     def nbytes(self) -> int:
         total = 0
@@ -963,6 +1002,7 @@ __all__ = [
     "fano_killing_trace_check",
     "transverse_born_steer",
     "transverse_steering_cmi_bits",
+    "lee_yang_zero_mode_commitment_split",
     "sedenion_partner",
     "sedenion_mul",
     "bilateral_16d_fold_observe",
@@ -973,3 +1013,47 @@ __all__ = [
     "BilateralCallosalBridge",
     "CoupledExactXAXBPool",
 ]
+
+
+def lee_yang_zero_mode_commitment_split(
+    phase_measure: Tensor,
+    *,
+    compare_measure: Optional[Tensor] = None,
+    parity_tol: float = 1e-9,
+) -> Dict[str, object]:
+    """Lee-Yang S^1 zero-mode commitment split vs. Bernstein averaging blindness.
+
+    Recovers macroscopic spontaneous commitment M from total mass sum(mu) (canceling
+    zero-mean oscillatory background nu) while exposing alternating parity structure
+    hidden under equal-mean Bernstein/Cesaro averages.
+    """
+    mu = phase_measure.to(dtype=torch.float64)
+    n_pts = int(mu.shape[-1])
+    zero_mode_mass = mu.sum(dim=-1)
+    mean_value = mu.mean(dim=-1)
+    alt = (-1.0) ** torch.arange(n_pts, dtype=torch.float64, device=mu.device)
+    alternating_parity = (mu * alt).sum(dim=-1)
+    oscillatory_detected = bool((alternating_parity.abs() > float(parity_tol)).any().item())
+
+    mean_diff = torch.zeros_like(mean_value)
+    parity_diff = torch.zeros_like(alternating_parity)
+    bernstein_blind = False
+    if compare_measure is not None:
+        cmp_mu = compare_measure.to(device=mu.device, dtype=torch.float64)
+        mean_diff = (mean_value - cmp_mu.mean(dim=-1)).abs()
+        cmp_parity = (cmp_mu * alt).sum(dim=-1)
+        parity_diff = (alternating_parity - cmp_parity).abs()
+        bernstein_blind = bool(
+            (mean_diff <= float(parity_tol)).all().item()
+            and (parity_diff > float(parity_tol)).any().item()
+        )
+
+    return {
+        "zero_mode_mass": zero_mode_mass,
+        "mean_value": mean_value,
+        "alternating_parity": alternating_parity,
+        "oscillatory_detected": oscillatory_detected,
+        "mean_diff": mean_diff,
+        "parity_diff": parity_diff,
+        "bernstein_blind_oscillation": bernstein_blind,
+    }

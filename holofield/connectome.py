@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Dict, List, Literal, Tuple
+from typing import Dict, Iterable, List, Literal, Mapping, Optional, Sequence, Set, Tuple
 
 import torch
 from torch import Tensor
@@ -48,12 +48,21 @@ from holofield.neuromodulation import (
 )
 from holofield.sleep_controller import HomeostaticSleepController
 from holofield.spinor_math import (
+    ONSAGER_BETA_C_2D,
+    ONSAGER_BETA_C_3D,
+    anisotropic_ising_sheet_shunt,
+    cuboctahedral_d3_shell13,
     jia_clamp_cayley_vec,
+    kummer_z2_cubed_parity_sum,
     poincare_to_su2_cayley,
     quat_conj,
     quat_mul,
+    spin_multipole_shell_capacity,
     su2_to_poincare_cayley,
     tangent_project_sd,
+    total_multipole_shell_states,
+    unsold_closed_shell_torque_audit,
+    verify_cuboctahedral_d3_isotropy,
 )
 from holofield.vision import VISION_CLASSES, BinocularS2VisualCortex, encode_rgb_b64
 from holofield.wave_bus import (
@@ -800,10 +809,10 @@ class MarmosetBrain:
                     if g_ahp.cfg.open_throat_v41 and g_ahp.cfg.manifold == "su2":
                         g_ahp.trigger_ahp_recirculation(bool(g_ahp.last_collapse.get("q_acc", 0.0) > 0.75))
                 if self.dmn_cavity is not None and max(sal.values(), default=0.0) <= 0.05:
-                    self.dmn_cavity.step_cavity(
+                    self.sleep.step_quiet_default_mode(
+                        self.dmn_cavity,
                         torch.zeros(16, dtype=torch.float64),
                         torch.full((16,), 0.25, dtype=torch.float64),
-                        holon=self.holons.get("HippocampalHolon"),
                         tap_name="dorsal_where",
                     )
 
@@ -1136,6 +1145,8 @@ class MarmosetBrain:
             "sigma_bilat": round(float(getattr(self.callosal_bridge, "last_sigma_bilat", 0.0)), 6),
             "orthant_coverage": int(self.wave_bus.clifford_tracker.visited_orthants),
             "shtuka_net_charge": int(self.shtuka_tracker.net_leg_charge) if self.shtuka_tracker is not None else 0,
+            "dmn_unicursal_shell": int(self.sleep.dmn_unicursal_shell),
+            "now_buffer_energy": round(float(self.wave_bus.now_buffer.energy()), 6),
             "aspa_ratio": round(
                 float(
                     self._compute_aspa_ratio_fast()
@@ -1184,6 +1195,26 @@ __all__ = [
     "classify_trace_det_portrait",
     "cayley_midpoint_portrait_step",
     "affine_shift_stretch_commutator",
+    "ONSAGER_BETA_C_3D",
+    "ONSAGER_BETA_C_2D",
+    "kummer_z2_cubed_parity_sum",
+    "anisotropic_ising_sheet_shunt",
+    "spin_multipole_shell_capacity",
+    "total_multipole_shell_states",
+    "unsold_closed_shell_torque_audit",
+    "cuboctahedral_d3_shell13",
+    "verify_cuboctahedral_d3_isotropy",
+    "simplex_111_sheet_count",
+    "causal_111_sheet_propagate",
+    "unsold_valence_mobility_mask",
+    "minimax_d7_dimension_cut",
+    "AdditiveLogCouplingRollout",
+    "DENIED_ZPD_LICENSE_PREFIXES",
+    "DENIED_ZPD_LICENSE_EXACT",
+    "is_zpd_license_allowed",
+    "validate_zpd_dataset_license",
+    "tarjan_scc_check",
+    "ZPDDAGCurriculumScheduler",
 ]
 
 
@@ -1334,3 +1365,297 @@ def affine_shift_stretch_commutator(
     """Affine ax+b shift-stretch plasticity commutator: p*(x + b) - (p*x + b) = (p - 1)*b."""
     p = float(stretch_p)
     return p * (x + shift_b) - (p * x + shift_b)
+
+
+def simplex_111_sheet_count(t: int) -> int:
+    """Non-negative simplex slice cardinality S(t) = (t+1)(t+2)/2 for [1,1,1] sheet t."""
+    tv = int(t)
+    if tv < 0:
+        raise ValueError(f"sheet level t must be >= 0, got {tv}")
+    return (tv + 1) * (tv + 2) // 2
+
+
+def causal_111_sheet_propagate(
+    source_3d: Tensor,
+    weights: Tuple[float, float, float] = (0.30, 0.25, 0.20),
+) -> Dict[str, object]:
+    """Body-diagonal [1,1,1] 3-parent causal sheet stencil (zero intra-sheet data race).
+
+    Updates all lattice sites on hyperplane i + j + k == t strictly from sheet t - 1.
+    """
+    if source_3d.dim() != 3:
+        raise ValueError(f"Expected 3D source tensor, got shape {tuple(source_3d.shape)}")
+    nx, ny, nz = (int(d) for d in source_3d.shape)
+    w1, w2, w3 = (float(weights[0]), float(weights[1]), float(weights[2]))
+    src = source_3d.to(dtype=torch.float64)
+    u_par = torch.zeros_like(src)
+    n_sheets = nx + ny + nz - 2
+    grid_i, grid_j, grid_k = torch.meshgrid(
+        torch.arange(nx, device=src.device),
+        torch.arange(ny, device=src.device),
+        torch.arange(nz, device=src.device),
+        indexing="ij",
+    )
+    levels = grid_i + grid_j + grid_k
+    for t in range(max(0, n_sheets)):
+        mask = levels == t
+        coords = mask.nonzero(as_tuple=False)
+        if coords.numel() == 0:
+            continue
+        ci, cj, ck = coords[:, 0], coords[:, 1], coords[:, 2]
+        p1 = torch.where(ci > 0, u_par[(ci - 1).clamp_min(0), cj, ck], torch.zeros_like(src[ci, cj, ck]))
+        p2 = torch.where(cj > 0, u_par[ci, (cj - 1).clamp_min(0), ck], torch.zeros_like(src[ci, cj, ck]))
+        p3 = torch.where(ck > 0, u_par[ci, cj, (ck - 1).clamp_min(0)], torch.zeros_like(src[ci, cj, ck]))
+        u_par[ci, cj, ck] = src[ci, cj, ck] + w1 * p1 + w2 * p2 + w3 * p3
+    return {
+        "u": u_par,
+        "num_sheets": max(0, n_sheets),
+        "weights": (w1, w2, w3),
+        "weight_sum": w1 + w2 + w3,
+    }
+
+
+def unsold_valence_mobility_mask(
+    total_slots: int = 34,
+    closed_shells_l: int = 4,
+    *,
+    dtype: torch.dtype = torch.float64,
+    device: torch.device | str = "cpu",
+) -> Tensor:
+    """Mask marking closed-shell core slots (e.g. 32 warp states) immune (0) vs valence (1)."""
+    n_tot = max(0, int(total_slots))
+    n_core = min(n_tot, total_multipole_shell_states(closed_shells_l))
+    mask = torch.ones((n_tot,), dtype=dtype, device=device)
+    if n_core > 0:
+        mask[:n_core] = 0.0
+    return mask
+
+
+def minimax_d7_dimension_cut(dim: int) -> Dict[str, object]:
+    """Zhou-Liu-Suzuki (arXiv:2612.39689v1) d >= 7 minimax cut at beta=1: min(d-1, 6)."""
+    d_val = int(dim)
+    exponent = min(max(0, d_val - 1), 6)
+    return {
+        "dim": d_val,
+        "exponent": exponent,
+        "below_cut": exponent < 6,
+        "saturated": d_val >= 7,
+    }
+
+
+class AdditiveLogCouplingRollout:
+    """Clean-room additive log-coupling rollout-and-rewind helper (zero premature lock)."""
+
+    def __init__(self, baseline: float = 0.0) -> None:
+        self.baseline = float(baseline)
+        self.value = float(baseline)
+        self._stack: List[float] = []
+
+    def rollout(self, deltas: Sequence[float]) -> float:
+        for d in deltas:
+            df = float(d)
+            self.value += df
+            self._stack.append(df)
+        return self.value
+
+    def rewind(self) -> float:
+        while self._stack:
+            self.value -= self._stack.pop()
+        return self.value
+
+    def compare_rollouts(self, path_a: Sequence[float], path_b: Sequence[float]) -> Dict[str, object]:
+        base = self.value
+        val_a = self.rollout(path_a)
+        rew_a = self.rewind()
+        val_b = self.rollout(path_b)
+        rew_b = self.rewind()
+        return {
+            "baseline": base,
+            "score_a": val_a,
+            "score_b": val_b,
+            "delta_sum_a": sum(float(x) for x in path_a),
+            "delta_sum_b": sum(float(x) for x in path_b),
+            "rank_preserved": ((val_a > val_b) == (sum(float(x) for x in path_a) > sum(float(x) for x in path_b))),
+            "rewind_err": max(abs(rew_a - base), abs(rew_b - base)),
+        }
+
+
+DENIED_ZPD_LICENSE_PREFIXES: Tuple[str, ...] = (
+    "CC-BY-NC",
+    "CC BY-NC",
+    "GPL",
+    "AGPL",
+    "LGPL",
+)
+DENIED_ZPD_LICENSE_EXACT: frozenset[str] = frozenset(
+    {"", "NONE", "NOASSERTION", "UNKNOWN", "PROPRIETARY", "ALL-RIGHTS-RESERVED"}
+)
+
+
+def is_zpd_license_allowed(license_id: Optional[str]) -> bool:
+    """Return False for None, empty, NONE, NOASSERTION, CC-BY-NC*, or any *GPL* license."""
+    if license_id is None:
+        return False
+    norm = " ".join(str(license_id).strip().upper().split())
+    if norm in DENIED_ZPD_LICENSE_EXACT:
+        return False
+    for pref in DENIED_ZPD_LICENSE_PREFIXES:
+        if norm.startswith(pref):
+            return False
+    if "GPL" in norm:
+        return False
+    return True
+
+
+def validate_zpd_dataset_license(license_id: Optional[str]) -> str:
+    """Validate SPDX/label license against clean-room ZPD denylist; raise ValueError if denied."""
+    if not is_zpd_license_allowed(license_id):
+        raise ValueError(
+            f"Denied ZPD dataset license {license_id!r}: rejects CC-BY-NC*, GPL*, NOASSERTION, and NONE."
+        )
+    return str(license_id).strip()
+
+
+def tarjan_scc_check(prereqs: Mapping[str, Iterable[str]]) -> Dict[str, object]:
+    """Iterative Tarjan SCC acyclicity check over prerequisite graph prereqs[node] -> deps."""
+    graph: Dict[str, List[str]] = {}
+    for node, deps in prereqs.items():
+        n_key = str(node)
+        d_list = sorted({str(d) for d in deps})
+        graph[n_key] = d_list
+    for node, d_list in graph.items():
+        for dep in d_list:
+            if dep not in graph:
+                raise ValueError(f"Dangling ZPD prerequisite {dep!r} referenced by {node!r}")
+
+    index_counter = 0
+    indices: Dict[str, int] = {}
+    lowlinks: Dict[str, int] = {}
+    on_stack: Set[str] = set()
+    tarjan_stack: List[str] = []
+    sccs: List[List[str]] = []
+
+    for root in sorted(graph.keys()):
+        if root in indices:
+            continue
+        indices[root] = index_counter
+        lowlinks[root] = index_counter
+        index_counter += 1
+        tarjan_stack.append(root)
+        on_stack.add(root)
+        call_stack: List[Tuple[str, int]] = [(root, 0)]
+
+        while call_stack:
+            v, nb_idx = call_stack[-1]
+            nbs = graph[v]
+            if nb_idx < len(nbs):
+                call_stack[-1] = (v, nb_idx + 1)
+                w = nbs[nb_idx]
+                if w not in indices:
+                    indices[w] = index_counter
+                    lowlinks[w] = index_counter
+                    index_counter += 1
+                    tarjan_stack.append(w)
+                    on_stack.add(w)
+                    call_stack.append((w, 0))
+                elif w in on_stack:
+                    if indices[w] < lowlinks[v]:
+                        lowlinks[v] = indices[w]
+            else:
+                call_stack.pop()
+                if call_stack:
+                    parent = call_stack[-1][0]
+                    if lowlinks[v] < lowlinks[parent]:
+                        lowlinks[parent] = lowlinks[v]
+                if lowlinks[v] == indices[v]:
+                    comp: List[str] = []
+                    while True:
+                        w = tarjan_stack.pop()
+                        on_stack.discard(w)
+                        comp.append(w)
+                        if w == v:
+                            break
+                    sccs.append(sorted(comp))
+
+    cycle_nodes: List[str] = []
+    for comp in sccs:
+        if len(comp) > 1:
+            cycle_nodes.extend(comp)
+        elif len(comp) == 1 and comp[0] in graph[comp[0]]:
+            cycle_nodes.append(comp[0])
+    cycle_nodes = sorted(set(cycle_nodes))
+    return {
+        "is_acyclic": len(cycle_nodes) == 0,
+        "sccs": sccs,
+        "cycle_nodes": cycle_nodes,
+        "num_nodes": len(graph),
+    }
+
+
+class ZPDDAGCurriculumScheduler:
+    """Clean-room monotone finite ZPD DAG frontier helper (Tarjan SCC + license denylist)."""
+
+    def __init__(
+        self,
+        prereqs: Mapping[str, Iterable[str]],
+        *,
+        license_id: str = "Apache-2.0",
+        dataset_name: str = "clean_room_zpd",
+    ) -> None:
+        self.license_id = validate_zpd_dataset_license(license_id)
+        self.dataset_name = str(dataset_name)
+        self.prereqs: Dict[str, frozenset[str]] = {
+            str(k): frozenset(str(d) for d in v) for k, v in prereqs.items()
+        }
+        scc_rep = tarjan_scc_check(self.prereqs)
+        if not bool(scc_rep["is_acyclic"]):
+            raise ValueError(
+                f"ZPD curriculum graph {self.dataset_name!r} contains cycle(s): {scc_rep['cycle_nodes']}"
+            )
+        self.scc_report: Dict[str, object] = scc_rep
+        self.mastered: Set[str] = set()
+        self.history: List[str] = []
+
+    def remaining_count(self) -> int:
+        return len(self.prereqs) - len(self.mastered)
+
+    def frontier(self) -> List[str]:
+        return sorted(
+            node
+            for node, reqs in self.prereqs.items()
+            if node not in self.mastered and reqs <= self.mastered
+        )
+
+    def acquire(self, skills: str | Iterable[str]) -> Dict[str, object]:
+        if isinstance(skills, str):
+            batch = [skills]
+        else:
+            batch = [str(s) for s in skills]
+        batch_u = sorted(set(batch))
+        if not batch_u:
+            raise ValueError("acquire() requires at least 1 unlocked ZPD frontier skill")
+        avail = set(self.frontier())
+        locked = [s for s in batch_u if s not in avail]
+        if locked:
+            raise ValueError(f"Skill(s) not on current ZPD frontier: {locked}")
+        before = self.remaining_count()
+        for s in batch_u:
+            self.mastered.add(s)
+            self.history.append(s)
+        after = self.remaining_count()
+        assert after < before, "Monotone ZPD invariant violated: remaining count did not decrease"
+        return {
+            "acquired": batch_u,
+            "remaining_before": before,
+            "remaining_after": after,
+            "strictly_decreased": after < before,
+            "next_frontier": self.frontier(),
+        }
+
+    def run_to_completion(self) -> List[str]:
+        while self.remaining_count() > 0:
+            fr = self.frontier()
+            if not fr:
+                raise RuntimeError("ZPD frontier stalled unexpectedly on acyclic DAG")
+            self.acquire(fr[0])
+        return list(self.history)

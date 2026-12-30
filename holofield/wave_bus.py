@@ -371,6 +371,13 @@ class HolographicWaveBus(nn.Module):
         self.register_buffer("z_astro", torch.full((n_ganglia,), 1.0, dtype=dtype))
         self.clifford_tracker = CliffordTorusOrthantTracker(window=128)
         self.prime_detector = self.clock.prime_detector
+        self.now_buffer = ComovingNowSkewPadeBuffer(
+            n_taps=16,
+            n_channels=4,
+            gamma_drain=0.25,
+            dt=0.1,
+            dtype=torch.float64,
+        )
         self.sleep_pressure_accum: float = 0.0
         self.last_echo_gain: float = 0.0
 
@@ -403,8 +410,13 @@ class HolographicWaveBus(nn.Module):
         self.field_fast.zero_()
         self.field_slow.zero_()
         self.clock.reset()
+        self.now_buffer.reset()
         self.sleep_pressure_accum = 0.0
         self.last_echo_gain = 0.0
+
+    def step_comoving_now(self, drive_now: Optional[Tensor] = None, steps: int = 1) -> Tensor:
+        """Advance co-moving NOW (s=0) skew-Pade Cayley delay buffer."""
+        return self.now_buffer.step(drive_now=drive_now, steps=steps)
 
     def myelin_delay(self, ganglion_idx: int, v_min: float = 0.5, v_max: float = 2.5) -> Tensor:
         """Compute conduction delay tau_g(M_g) = L_g / (v_min + (v_max - v_min) * M_g)."""
@@ -509,6 +521,7 @@ class HolographicWaveBus(nn.Module):
         bus_energy = float((block_norms * block_norms).mean().item())
         p_delta = 0.05 * (1.0 - r_sync)
         self.sleep_pressure_accum += p_delta
+        self.now_buffer.step(drive_now=0.05 * mean_vec.detach().to(dtype=torch.float64))
 
         # Stage 2: Decoupled ZOH dissipative decay (gamma_slow << gamma_fast)
         self.field_fast = self.field_fast * math.exp(-self.gamma_fast)
@@ -980,6 +993,8 @@ class DefaultModeCavity:
         self.ledger = CavityEnergyLedger(e_active=0.0)
         self.hypotheses_emitted: int = 0
         self.last_proposal_id: int | None = None
+        self.unicursal_shell: int = 0
+        self.unicursal_visited_mask: int = 0
 
     def reset(self, init_field: Tensor | None = None) -> None:
         if init_field is not None:
@@ -990,6 +1005,8 @@ class DefaultModeCavity:
         self.ledger = CavityEnergyLedger(e_active=e0)
         self.hypotheses_emitted = 0
         self.last_proposal_id = None
+        self.unicursal_shell = 0
+        self.unicursal_visited_mask = 0
 
     def step_cavity(
         self,
@@ -1059,6 +1076,10 @@ class DefaultModeCavity:
         elif breached:
             self.hypotheses_emitted += 1
 
+        visited_shell = self.unicursal_shell
+        self.unicursal_visited_mask |= 1 << visited_shell
+        self.unicursal_shell = chartres_unicursal_next(visited_shell)
+
         return {
             "v1_max": v1_max,
             "dtau_ext": dtau_ext,
@@ -1069,6 +1090,9 @@ class DefaultModeCavity:
             "proposal_id": emitted_pid,
             "probe_query": "?" if breached else "",
             "efference_pred": u_next.detach().clone(),
+            "unicursal_shell": visited_shell,
+            "unicursal_next_shell": self.unicursal_shell,
+            "unicursal_visited_count": self.unicursal_visited_mask.bit_count(),
         }
 
 
@@ -1756,7 +1780,148 @@ __all__ = [
     "okham_balance_from_arms",
     "euler_binomial_tail_weights",
     "euler_binomial_damped_sum",
+    "CHARTRES_12_SHELL_NEXT",
+    "CHARTRES_UNICURSAL_ORDER",
+    "chartres_unicursal_next",
+    "chartres_unicursal_orbit",
+    "skew_pade_dissipation_quad",
+    "ComovingNowSkewPadeBuffer",
 ]
+
+
+CHARTRES_12_SHELL_NEXT: Tuple[int, ...] = (5, 8, 1, 2, 3, 6, 7, 4, 9, 10, 11, 0)
+CHARTRES_UNICURSAL_ORDER: Tuple[int, ...] = (0, 5, 6, 7, 4, 3, 2, 1, 8, 9, 10, 11)
+
+
+def chartres_unicursal_next(shell_idx: int) -> int:
+    """12-node Chartres unicursal shell permutation (0 = Witness + 11 concentric shells)."""
+    return CHARTRES_12_SHELL_NEXT[int(shell_idx) % 12]
+
+
+def chartres_unicursal_orbit(start_shell: int = 0, steps: int = 12) -> List[int]:
+    """Return visited shell indices along the dead-end-free 12-shell Chartres cycle."""
+    node = int(start_shell) % 12
+    visited: List[int] = []
+    for _ in range(max(0, int(steps))):
+        visited.append(node)
+        node = chartres_unicursal_next(node)
+    return visited
+
+
+def skew_pade_dissipation_quad(
+    state: Tensor,
+    couplings: Optional[Sequence[float] | Tensor] = None,
+    gamma_drain: float = 0.25,
+) -> Dict[str, float]:
+    """Evaluate <c, (S - gamma E_00) c> == -gamma ||c_0||^2 <= 0 on skew-Pade delay state."""
+    c_t = state.to(dtype=torch.float64)
+    if c_t.dim() == 1:
+        c_mat = c_t.unsqueeze(-1)
+    else:
+        c_mat = c_t
+    n_taps = int(c_mat.shape[0])
+    skew = torch.zeros((n_taps, n_taps), dtype=torch.float64, device=c_mat.device)
+    if couplings is None:
+        s_vals = [1.0] * max(0, n_taps - 1)
+    elif isinstance(couplings, Tensor):
+        s_vals = couplings.detach().reshape(-1).to(dtype=torch.float64).tolist()
+    else:
+        s_vals = [float(v) for v in couplings]
+    for i in range(min(n_taps - 1, len(s_vals))):
+        skew[i, i + 1] = float(s_vals[i])
+        skew[i + 1, i] = -float(s_vals[i])
+    drain = torch.zeros((n_taps, n_taps), dtype=torch.float64, device=c_mat.device)
+    g_val = float(gamma_drain)
+    if n_taps > 0:
+        drain[0, 0] = g_val
+    gen_mat = skew - drain
+    quad_val = float((c_mat * (gen_mat @ c_mat)).sum().item())
+    c0_sq = float((c_mat[0] * c_mat[0]).sum().item()) if n_taps > 0 else 0.0
+    expected = -(g_val * c0_sq)
+    return {
+        "quad_value": quad_val,
+        "expected": expected,
+        "identity_err": abs(quad_val - expected),
+        "passive": quad_val <= 1e-12,
+    }
+
+
+class ComovingNowSkewPadeBuffer:
+    """Passive co-moving NOW (s=0) skew-symmetric Pade [1/1] Cayley delay buffer.
+
+    Generator: G = S - gamma * E_00 (skew-symmetric shift coupling S plus horizon drain
+    at tap 0). Stepped with exact Cayley midpoint propagator (I - 0.5*dt*G)^{-1} (I + 0.5*dt*G),
+    guaranteeing non-increasing passive energy (||c_t||^2 <= ||c_0||^2) for arbitrary rollouts.
+    """
+
+    def __init__(
+        self,
+        n_taps: int = 16,
+        n_channels: int = 4,
+        gamma_drain: float = 0.25,
+        dt: float = 0.1,
+        couplings: Optional[Sequence[float]] = None,
+        dtype: torch.dtype = torch.float64,
+        device: torch.device | str = "cpu",
+    ) -> None:
+        self.n_taps = max(2, int(n_taps))
+        self.n_channels = max(1, int(n_channels))
+        self.gamma_drain = max(0.0, float(gamma_drain))
+        self.dt = max(1e-6, float(dt))
+        self.dtype = dtype
+        self.device = torch.device(device)
+
+        if couplings is None:
+            self.couplings: List[float] = [1.0] * (self.n_taps - 1)
+        else:
+            vals = [float(v) for v in couplings]
+            if len(vals) < self.n_taps - 1:
+                vals = vals + [1.0] * (self.n_taps - 1 - len(vals))
+            self.couplings = vals[: self.n_taps - 1]
+
+        skew = torch.zeros((self.n_taps, self.n_taps), dtype=torch.float64, device=self.device)
+        for i in range(self.n_taps - 1):
+            skew[i, i + 1] = self.couplings[i]
+            skew[i + 1, i] = -self.couplings[i]
+        drain = torch.zeros((self.n_taps, self.n_taps), dtype=torch.float64, device=self.device)
+        drain[0, 0] = self.gamma_drain
+        self.gen_mat = skew - drain
+        eye_n = torch.eye(self.n_taps, dtype=torch.float64, device=self.device)
+        step_f64 = torch.linalg.solve(
+            eye_n - 0.5 * self.dt * self.gen_mat,
+            eye_n + 0.5 * self.dt * self.gen_mat,
+        )
+        self.step_mat = step_f64.to(dtype=dtype)
+        self.state = torch.zeros((self.n_taps, self.n_channels), dtype=dtype, device=self.device)
+
+    @property
+    def nbytes(self) -> int:
+        return int(self.state.numel() * self.state.element_size())
+
+    def reset(self, init_tap0: Optional[Tensor] = None) -> None:
+        self.state.zero_()
+        if init_tap0 is not None:
+            t0 = init_tap0.detach().to(device=self.device, dtype=self.dtype).reshape(-1)
+            n = min(self.n_channels, int(t0.numel()))
+            self.state[0, :n] = t0[:n]
+
+    def energy(self) -> float:
+        return float((self.state * self.state).sum().item())
+
+    def quadratic_dissipation(self, state: Optional[Tensor] = None) -> Dict[str, float]:
+        s_t = self.state if state is None else state
+        return skew_pade_dissipation_quad(s_t, couplings=self.couplings, gamma_drain=self.gamma_drain)
+
+    def step(self, drive_now: Optional[Tensor] = None, *, steps: int = 1) -> Tensor:
+        """Advance passive Cayley midpoint step(s), optionally injecting tap-0 NOW drive."""
+        n_steps = max(1, int(steps))
+        for _ in range(n_steps):
+            if drive_now is not None:
+                d_v = drive_now.detach().to(device=self.device, dtype=self.dtype).reshape(-1)
+                n_c = min(self.n_channels, int(d_v.numel()))
+                self.state[0, :n_c] = self.state[0, :n_c] + self.dt * d_v[:n_c]
+            self.state = self.step_mat @ self.state
+        return self.state
 
 
 def shifted_loxo_rel_32plane_kernel(

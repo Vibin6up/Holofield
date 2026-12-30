@@ -73,8 +73,8 @@ class TestHolofieldLeanV4Invariants(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"lake build failed:\n{proc.stdout}\n{proc.stderr}")
         spec = verify_spec_lock(require_theorems=True, require_olean=True)
         self.assertTrue(spec["ok"], f"SPEC_LOCK failed: {spec}")
-        self.assertEqual(spec["files"], 20)
-        self.assertEqual(spec["theorems"], 124)
+        self.assertEqual(spec["files"], 21)
+        self.assertEqual(spec["theorems"], 133)
         self.assertEqual(spec["lean_version"], "4.14.0")
         self.assertIs(spec["mathlib"], False)
 
@@ -1698,6 +1698,223 @@ class TestHolofieldLeanV4Invariants(unittest.TestCase):
         )
         self.assertAlmostEqual(aspa["axial_stability"], 1.0, places=12)
         self.assertGreater(aspa["aspa_ratio"], 0.5)
+
+    def test_18_ising_layer_j_space_witness_shells_and_comoving_now(self) -> None:
+        """Module 21: 3D->2D Ising sheets, [1,1,1] causal stencil, balanced Kronecker, Lee-Yang split, d=7/ZPD, Unsold shells, D_3=13, J'-space triad & co-moving NOW."""
+        from holofield.connectome import (
+            AdditiveLogCouplingRollout,
+            ZPDDAGCurriculumScheduler,
+            causal_111_sheet_propagate,
+            minimax_d7_dimension_cut,
+            simplex_111_sheet_count,
+            tarjan_scc_check,
+            unsold_valence_mobility_mask,
+            validate_zpd_dataset_license,
+        )
+        from holofield.evidence_ledger import WitnessLeverPoint, steiner_witness_lever_residual
+        from holofield.hemispheres import lee_yang_zero_mode_commitment_split
+        from holofield.neuromodulation import (
+            dehaene_j_space_cone_triad,
+            mean_centered_unembed_project,
+            reward_orthogonal_witness_lock,
+        )
+        from holofield.sleep_controller import HomeostaticSleepController
+        from holofield.holon import Holon
+        from holofield.spinor_math import (
+            ONSAGER_BETA_C_2D,
+            ONSAGER_BETA_C_3D,
+            anisotropic_ising_sheet_shunt,
+            balanced_kronecker_poly_mul,
+            kummer_z2_cubed_parity_sum,
+            spin_multipole_shell_capacity,
+            total_multipole_shell_states,
+            unsold_closed_shell_torque_audit,
+            verify_cuboctahedral_d3_isotropy,
+        )
+        from holofield.wave_bus import (
+            ComovingNowSkewPadeBuffer,
+            DefaultModeCavity,
+            chartres_unicursal_orbit,
+            skew_pade_dissipation_quad,
+        )
+
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+        # 1. Anisotropic 3D->2D Ising decoupling (kz=0) & (Z/2Z)^3 Kummer parity projector
+        h2d = torch.tensor([1.2, -0.7, 0.4, 2.1], dtype=torch.float64, device=dev)
+        cz = torch.tensor([0.8, -1.1, 0.5, 0.3], dtype=torch.float64, device=dev)
+        shunt = anisotropic_ising_sheet_shunt(h2d, cz, k_z=0.0, beta_stack=0.33)
+        self.assertLess(shunt["decoupling_err"], 1e-14)
+        self.assertTrue(bool(shunt["is_laminar_2d"]))
+        self.assertTrue(bool(shunt["onsager_gap_active"]))
+        for a1 in (0, 1):
+            for a2 in (0, 1):
+                for a3 in (0, 1):
+                    expected = 8 if (a1 == 0 and a2 == 0 and a3 == 0) else 0
+                    self.assertEqual(kummer_z2_cubed_parity_sum(a1, a2, a3), expected)
+        self.assertLess(ONSAGER_BETA_C_3D, ONSAGER_BETA_C_2D)
+        self.assertLess(ONSAGER_BETA_C_2D, 2.0 * ONSAGER_BETA_C_3D)
+
+        # 2. Body-diagonal [1,1,1] 3-parent causal sheet parallel update vs sequential exactness
+        n_side = 8
+        u_seq = torch.zeros((n_side, n_side, n_side), dtype=torch.float64, device=dev)
+        src = torch.zeros((n_side, n_side, n_side), dtype=torch.float64, device=dev)
+        src[0, 0, 0] = 1.0
+        src[1, 0, 2] = -0.6
+        src[2, 1, 0] = 0.8
+        w1, w2, w3 = 0.3, 0.25, 0.2
+        for i in range(n_side):
+            for j in range(n_side):
+                for k in range(n_side):
+                    p1 = u_seq[i - 1, j, k] if i > 0 else 0.0
+                    p2 = u_seq[i, j - 1, k] if j > 0 else 0.0
+                    p3 = u_seq[i, j, k - 1] if k > 0 else 0.0
+                    u_seq[i, j, k] = src[i, j, k] + w1 * p1 + w2 * p2 + w3 * p3
+        prop = causal_111_sheet_propagate(src, weights=(w1, w2, w3))
+        self.assertLess(float((u_seq - prop["u"]).abs().max().item()), 1e-13)
+        self.assertLessEqual(float(prop["u"].abs().max().item()), 1.5)
+        self.assertEqual(simplex_111_sheet_count(4), 15)
+
+        # 3. Signed balanced Kronecker single-word polynomial multiplication (negative limbs)
+        a_poly = [-17, 23, -11]
+        b_poly = [19, -13, 7]
+        limbs = balanced_kronecker_poly_mul(a_poly, b_poly, half_radix=1024)
+        naive = [0] * 5
+        for i, ai in enumerate(a_poly):
+            for j, bj in enumerate(b_poly):
+                naive[i + j] += ai * bj
+        self.assertEqual(limbs, naive)
+
+        # 4. Lee-Yang zero-mode spontaneous-magnetization extraction vs Bernstein mean blindness
+        m_spont = 0.72
+        theta = torch.linspace(0.0, 2.0 * math.pi, 17, dtype=torch.float64, device=dev)[:-1]
+        nu_osc = 0.35 * torch.cos(theta) - 0.18 * torch.sin(3.0 * theta) + 0.12 * torch.cos(5.0 * theta)
+        mu = nu_osc.clone()
+        mu[0] += m_spont
+        ly_mu = lee_yang_zero_mode_commitment_split(mu)
+        self.assertLess(abs(float(ly_mu["zero_mode_mass"].item()) - m_spont), 1e-13)
+        seq_alt = torch.tensor([1.4, 0.6, 1.4, 0.6], dtype=torch.float64, device=dev)
+        seq_flat = torch.tensor([1.0, 1.0, 1.0, 1.0], dtype=torch.float64, device=dev)
+        ly_cmp = lee_yang_zero_mode_commitment_split(seq_alt, compare_measure=seq_flat)
+        self.assertLess(float(ly_cmp["mean_diff"].item()), 1e-14)
+        self.assertGreater(float(ly_cmp["parity_diff"].item()), 1.5)
+        self.assertTrue(bool(ly_cmp["bernstein_blind_oscillation"]))
+
+        # 5. Additive log-coupling rollout-and-rewind, d=7 minimax cut & monotone ZPD DAG scheduler
+        roll = AdditiveLogCouplingRollout(baseline=2.5)
+        cmp_r = roll.compare_rollouts([0.4, -0.15, 0.72, -0.05], [0.1, 0.2])
+        self.assertTrue(bool(cmp_r["rank_preserved"]))
+        self.assertLess(float(cmp_r["rewind_err"]), 1e-13)
+        for dim in range(2, 12):
+            cut = minimax_d7_dimension_cut(dim)
+            self.assertEqual(bool(cut["below_cut"]), dim < 7)
+        dag_prereqs = {
+            "gaze_fixation": set(),
+            "phoneme_cv": set(),
+            "object_permanence": {"gaze_fixation"},
+            "syllable_cvc": {"phoneme_cv"},
+            "first_words": {"object_permanence", "syllable_cvc"},
+            "count_to_10": {"first_words"},
+            "add_single_digit": {"count_to_10"},
+            "peano_induction": {"add_single_digit"},
+        }
+        sched = ZPDDAGCurriculumScheduler(dag_prereqs, license_id="Apache-2.0", dataset_name="q14_spine")
+        order = sched.run_to_completion()
+        self.assertEqual(len(order), len(dag_prereqs))
+        self.assertEqual(order[-1], "peano_induction")
+        # Tarjan SCC cycle & self-loop rejection + license denylist
+        self.assertFalse(bool(tarjan_scc_check({"a": {"b"}, "b": {"a"}})["is_acyclic"]))
+        self.assertFalse(bool(tarjan_scc_check({"a": {"a"}})["is_acyclic"]))
+        with self.assertRaises(ValueError):
+            ZPDDAGCurriculumScheduler({"a": {"b"}, "b": {"a"}}, license_id="MIT")
+        for bad_lic in ("CC-BY-NC-4.0", "CC-BY-NC-SA-4.0", "GPL-3.0-only", "LGPL-3.0", "AGPL-3.0", "NOASSERTION", "NONE", None):
+            with self.assertRaises(ValueError):
+                validate_zpd_dataset_license(bad_lic)
+        self.assertEqual(validate_zpd_dataset_license("CC-BY-4.0"), "CC-BY-4.0")
+
+        # 6. Chiral 2(2l+1) = 2,6,10,14 -> 32 warp multipole shells & Unsold zero drift torque
+        caps = [spin_multipole_shell_capacity(ell) for ell in range(4)]
+        self.assertEqual(caps, [2, 6, 10, 14])
+        self.assertEqual(total_multipole_shell_states(4), 32)
+        self.assertEqual(total_multipole_shell_states(8), 128)
+        b_ext = torch.tensor([0.7, -1.2, 0.4], dtype=torch.float64, device=dev)
+        ua = unsold_closed_shell_torque_audit(b_ext)
+        self.assertLess(ua["torque_closed_norm"], 1e-13)
+        self.assertGreater(ua["torque_open_norm"], 0.5)
+        self.assertTrue(bool(ua["closed_immune"]))
+        mob = unsold_valence_mobility_mask(total_slots=34, closed_shells_l=4)
+        self.assertEqual(int((mob == 0.0).sum().item()), 32)
+        self.assertEqual(int((mob == 1.0).sum().item()), 2)
+
+        # 7. Isotropic 13-node cuboctahedral D_3 kissing shell & 7-node planar A_2 slice
+        d3 = verify_cuboctahedral_d3_isotropy(device=dev)
+        self.assertTrue(bool(d3["isotropic"]))
+        self.assertEqual(d3["n_nodes"], 13)
+        self.assertEqual(d3["planar_a2_count"], 7)
+        self.assertLess(d3["dipole_err"], 1e-13)
+        self.assertLess(d3["gram_err"], 1e-13)
+        self.assertLess(d3["quad_err"], 1e-12)
+
+        # 8. Dehaene J'-space mean-centered shift invariance, K=16 cone triad & Steiner lever
+        gen = torch.Generator(device="cpu").manual_seed(20261230)
+        w_u = torch.randn((32, 16), generator=gen, dtype=torch.float64).to(dev)
+        carrier_shift = torch.randn((16,), generator=gen, dtype=torch.float64).to(dev)
+        x_raw = torch.randn((16,), generator=gen, dtype=torch.float64).to(dev)
+        logits_base = mean_centered_unembed_project(w_u, x_raw)["logits"]
+        logits_shifted = mean_centered_unembed_project(w_u + carrier_shift.unsqueeze(0), x_raw)["logits"]
+        self.assertLess(float((logits_base - logits_shifted).abs().max().item()), 1e-12)
+        triad = dehaene_j_space_cone_triad(x_raw, w_unembed=w_u, k_cone=16)
+        self.assertLess(float(triad["recon_err"].item()), 1e-12)
+        self.assertLess(float(triad["kkt_comp_err"].item()), 1e-12)
+        self.assertTrue(bool((triad["cone_alpha"] >= 0.0).all().item()))
+        self.assertTrue(bool((triad["dual_grad"] >= 0.0).all().item()))
+        lp_a = WitnessLeverPoint.from_mass_pos(2.3, [1.0, -2.0, 0.5])
+        lp_b = WitnessLeverPoint.from_mass_pos(4.7, [-0.5, 3.0, 1.2])
+        lp_c = WitnessLeverPoint.from_mass_pos(1.1, [0.4, 0.8, -1.7])
+        lhs_lp = lp_a.merge(lp_b).merge(lp_c)
+        rhs_lp = lp_a.merge(lp_b.merge(lp_c))
+        for fld in ("m", "px", "py", "pz"):
+            self.assertAlmostEqual(getattr(lhs_lp, fld), getattr(rhs_lp, fld), places=12)
+        self.assertEqual(lp_a.merge(lp_b), lp_b.merge(lp_a))
+        # Exact integer-valued associativity
+        li_a, li_b, li_c = WitnessLeverPoint(2, 2, -4, 1), WitnessLeverPoint(5, -3, 6, 4), WitnessLeverPoint(3, 1, 2, -5)
+        self.assertEqual(li_a.merge(li_b).merge(li_c), li_a.merge(li_b.merge(li_c)))
+        p1 = torch.randn((3,), generator=gen, dtype=torch.float64).to(dev)
+        p2 = torch.randn((3,), generator=gen, dtype=torch.float64).to(dev)
+        sr = steiner_witness_lever_residual(2.3, p1, 4.7, p2)
+        self.assertLess(sr["identity_err"], 1e-12)
+        self.assertTrue(bool(sr["nonneg"]))
+
+        # 9. Co-moving NOW (s=0) skew-Pade Cayley delay passivity, 12-node unicursal cycle & Witness norm lock
+        buf = ComovingNowSkewPadeBuffer(n_taps=16, n_channels=1, gamma_drain=0.25, dt=0.1, device=dev)
+        buf.reset(init_tap0=torch.tensor([1.0], dtype=torch.float64, device=dev))
+        q_diss = skew_pade_dissipation_quad(buf.state, couplings=buf.couplings, gamma_drain=0.25)
+        self.assertLess(q_diss["identity_err"], 1e-13)
+        self.assertTrue(bool(q_diss["passive"]))
+        e0 = buf.energy()
+        buf.step(steps=1000)
+        e_end = buf.energy()
+        self.assertLessEqual(e_end, e0 + 1e-12)
+        self.assertGreater(e_end, 1e-4)
+
+        orbit = chartres_unicursal_orbit(0, 12)
+        self.assertEqual(len(set(orbit)), 12)
+        self.assertEqual(chartres_unicursal_orbit(0, 13)[-1], 0)
+        hol_dmn = Holon("DMN-Q14", d_k=16, d_out=16)
+        hol_dmn.attach_tap("default", d_in=16)
+        sc_dmn = HomeostaticSleepController(hol_dmn)
+        cav_dmn = DefaultModeCavity(n_sites=16, dtype=torch.float64)
+        scan = sc_dmn.scan_unicursal_dmn_shells(steps=12, cavity=cav_dmn)
+        self.assertEqual(scan["unique_shells"], 12)
+        self.assertTrue(bool(scan["returned_to_witness"]))
+        self.assertEqual(sc_dmn.astro.nbytes, 96)
+
+        q_vec = torch.tensor([0.5, -0.5, 0.5, 0.5], dtype=torch.float64, device=dev)
+        xi_orth = torch.tensor([0.5, 0.5, 0.0, 0.0], dtype=torch.float64, device=dev)
+        wl = reward_orthogonal_witness_lock(q_vec, xi_orth, project_orthogonal=False, collinear_eta=0.25)
+        self.assertLess(float(wl["q_xi_dot"].abs().item()), 1e-14)
+        self.assertLess(float(wl["norm_lock_err"].item()), 1e-14)
+        self.assertGreater(float(wl["collinear_inflated"].item()), float(wl["q_norm_sq"].item()))
 
 
 if __name__ == "__main__":

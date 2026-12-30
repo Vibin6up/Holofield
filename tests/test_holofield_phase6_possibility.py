@@ -711,9 +711,81 @@ class TestHolofieldPhase6Possibility(unittest.TestCase):
         aspa = compute_aspa_stability_flux(torch.ones((4, 4)), torch.tensor([1.0, 0.0]), torch.tensor([0.0, 1.0]))
         self.assertGreater(aspa["aspa_ratio"], 0.5)
 
+    def test_q14_gate_q16_ising_sheets_j_space_witness_shells_comoving_now_and_zpd(self) -> None:
+        from holofield.connectome import (
+            AdditiveLogCouplingRollout,
+            MarmosetBrain,
+            ZPDDAGCurriculumScheduler,
+            anisotropic_ising_sheet_shunt,
+            causal_111_sheet_propagate,
+            minimax_d7_dimension_cut,
+            unsold_closed_shell_torque_audit,
+            verify_cuboctahedral_d3_isotropy,
+        )
+        from holofield.evidence_ledger import (
+            EvidenceLedger,
+            WitnessLeverPoint,
+            steiner_witness_lever_residual,
+        )
+        from holofield.hemispheres import BilateralCallosalBridge
+        from holofield.neuromodulation import NeuromodulatorQuadrant
+        from holofield.wave_bus import HolographicWaveBus, chartres_unicursal_orbit
+
+        led = EvidenceLedger()
+        gen = torch.Generator(device="cpu").manual_seed(2026123016)
+        w_u = torch.randn((32, 16), generator=gen, dtype=torch.float64)
+        x_v = torch.randn((16,), generator=gen, dtype=torch.float64)
+        triad = led.decompose_j_space_triad(x_v, w_unembed=w_u, k_cone=16)
+        self.assertLess(float(triad["recon_err"].item()), 1e-12)
+        self.assertTrue(bool((triad["cone_alpha"] >= 0.0).all().item()))
+
+        q_v = torch.tensor([0.5, -0.5, 0.5, 0.5], dtype=torch.float64)
+        xi_v = torch.tensor([0.5, 0.5, 0.0, 0.0], dtype=torch.float64)
+        wl_l = led.audit_witness_norm_lock(q_v, xi_v)
+        wl_n = NeuromodulatorQuadrant().witness_orthogonal_probe(q_v, xi_v)
+        self.assertLess(float(wl_l["norm_lock_err"].item()), 1e-14)
+        self.assertLess(float(wl_n["norm_lock_err"].item()), 1e-14)
+        self.assertEqual(NeuromodulatorQuadrant().nbytes, 32)
+
+        la = WitnessLeverPoint.from_mass_pos(1.5, [1.0, 2.0, 3.0])
+        lb = WitnessLeverPoint.from_mass_pos(2.5, [-1.0, 0.5, 2.0])
+        self.assertEqual(la.merge(lb), lb.merge(la))
+        self.assertLess(steiner_witness_lever_residual(1.5, [1.0, 2.0, 3.0], 2.5, [-1.0, 0.5, 2.0])["identity_err"], 1e-12)
+
+        wb = HolographicWaveBus()
+        self.assertEqual(wb.fast_bus_bytes, 512 * 4 * 4)
+        wb.step_comoving_now(drive_now=torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float64))
+        self.assertGreater(wb.now_buffer.energy(), 0.0)
+        self.assertEqual(len(set(chartres_unicursal_orbit(0, 12))), 12)
+
+        bridge = BilateralCallosalBridge()
+        ly = bridge.probe_lee_yang_callosal_split(
+            torch.tensor([1.4, 0.6, 1.4, 0.6], dtype=torch.float64),
+            torch.tensor([1.0, 1.0, 1.0, 1.0], dtype=torch.float64),
+        )
+        self.assertTrue(bool(ly["bernstein_blind_oscillation"]))
+
+        sh = anisotropic_ising_sheet_shunt(torch.ones(4, dtype=torch.float64), torch.ones(4, dtype=torch.float64), k_z=0.0)
+        self.assertTrue(bool(sh["is_laminar_2d"]))
+        self.assertEqual(causal_111_sheet_propagate(torch.ones((3, 3, 3), dtype=torch.float64))["num_sheets"], 7)
+        self.assertTrue(bool(unsold_closed_shell_torque_audit(torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64))["closed_immune"]))
+        self.assertTrue(bool(verify_cuboctahedral_d3_isotropy()["isotropic"]))
+        self.assertTrue(bool(AdditiveLogCouplingRollout(1.0).compare_rollouts([0.5], [0.1])["rank_preserved"]))
+        self.assertTrue(bool(minimax_d7_dimension_cut(7)["saturated"]))
+        sched = ZPDDAGCurriculumScheduler({"a": set(), "b": {"a"}}, license_id="Apache-2.0")
+        self.assertEqual(sched.run_to_completion(), ["a", "b"])
+
+        brain = MarmosetBrain(name="Q14Tel", layer=3, seed=20261230, bilateral_v4=True)
+        self.assertLessEqual(brain.active_core_bytes, 4_456_448)
+        brain.step_brain(saliences={s.name: 0.01 for s in brain.specs})
+        tel = brain.snapshot_telemetry(include_eyes=False)
+        self.assertIn("dmn_unicursal_shell", tel)
+        self.assertIn("now_buffer_energy", tel)
+        self.assertGreaterEqual(int(tel["dmn_unicursal_shell"]), 0)
+
     def test_q6_all_8_falsification_gates_pass(self) -> None:
         res = run_benchmark(n_seeds=10, dequant_audit=True)
-        self.assertEqual(len(res["gates"]), 15)
+        self.assertEqual(len(res["gates"]), 16)
         self.assertTrue(res["all_pass"], f"Failed gates: {[k for k, (ok, _) in res['gates'].items() if not ok]}")
 
 

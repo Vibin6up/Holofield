@@ -640,6 +640,20 @@ class NeuromodulatorQuadrant:
         if isinstance(raw, list) and len(raw) == 8:
             self.buf[:] = np.array([float(x) for x in raw], dtype=np.float32)
 
+    def witness_orthogonal_probe(
+        self,
+        q: Tensor,
+        reward_vec: Tensor,
+        collinear_eta: float = 0.25,
+    ) -> Dict[str, Tensor]:
+        """Project reward/evaluative perturbation orthogonal to C2 Witness q (zero buf bytes)."""
+        return reward_orthogonal_witness_lock(
+            q,
+            reward_vec,
+            project_orthogonal=True,
+            collinear_eta=collinear_eta,
+        )
+
 
 class BeliefSuccessorFeatures:
     """Belief-space Successor Features & GPI (Barreto et al., NeurIPS 2017; exact 4 KiB M_SR)."""
@@ -853,7 +867,169 @@ __all__ = [
     "branchial_cluster_efe_select",
     "transverse_born_steer",
     "transverse_steering_cmi_bits",
+    "mean_centered_unembed_project",
+    "dehaene_j_space_cone_triad",
+    "reward_orthogonal_witness_lock",
 ]
+
+
+def mean_centered_unembed_project(w_unembed: Tensor, x: Tensor) -> Dict[str, Tensor]:
+    """Row-mean-centered unembedding projection (W_U - mean) x.
+
+    Cancels every uniform carrier shift w_u -> w_u + c^T identically before
+    projecting residual stream state x onto centered readout logits.
+    """
+    w = w_unembed
+    xv = x.to(device=w.device, dtype=w.dtype)
+    row_mean = w.mean(dim=0, keepdim=True)
+    w_centered = w - row_mean
+    logits = xv @ w_centered.T
+    return {
+        "row_mean": row_mean,
+        "w_centered": w_centered,
+        "logits": logits,
+    }
+
+
+def dehaene_j_space_cone_triad(
+    x: Tensor,
+    w_unembed: Optional[Tensor] = None,
+    cone_basis: Optional[Tensor] = None,
+    g_axis: Optional[Tensor] = None,
+    k_cone: int = 16,
+) -> Dict[str, Tensor]:
+    """Centered Dehaene J'-space non-negative K-cone triad (J'_content + G_generic + R_automatic).
+
+    Splits activation vector x (..., D) into exact sum j_prime_content + g_generic + r_automatic
+    with non-negative cone weights cone_alpha >= 0, dual residual dual_grad >= 0, and
+    KKT complementarity cone_alpha * dual_grad == 0 (for orthonormal K <= D cone frames).
+    """
+    eps = 1e-12
+    dev = x.device
+    dt = x.dtype
+    d_dim = int(x.shape[-1])
+    k = max(1, int(k_cone))
+
+    # Generic broadcast carrier direction u_gen
+    if g_axis is not None:
+        u_raw = g_axis.to(device=dev, dtype=dt).reshape(d_dim)
+        u_norm = u_raw.norm().clamp_min(eps)
+        u_gen = u_raw / u_norm
+    elif w_unembed is not None:
+        w_m = w_unembed.to(device=dev, dtype=dt).mean(dim=0)
+        if float(w_m.norm().item()) > eps:
+            u_gen = w_m / w_m.norm().clamp_min(eps)
+        else:
+            u_gen = torch.full((d_dim,), 1.0 / math.sqrt(float(d_dim)), dtype=dt, device=dev)
+    else:
+        u_gen = torch.full((d_dim,), 1.0 / math.sqrt(float(d_dim)), dtype=dt, device=dev)
+
+    g_amp = torch.relu((x * u_gen).sum(dim=-1, keepdim=True))
+    g_generic = g_amp * u_gen
+    x_perp = x - g_generic
+
+    # Centered unembedding logits when W_U is supplied
+    logits_centered: Optional[Tensor] = None
+    w_centered: Optional[Tensor] = None
+    if w_unembed is not None:
+        mc = mean_centered_unembed_project(w_unembed.to(device=dev, dtype=dt), x)
+        logits_centered = mc["logits"]
+        w_centered = mc["w_centered"]
+
+    # Build or normalize K x D content cone basis
+    if cone_basis is not None:
+        c_mat = cone_basis.to(device=dev, dtype=dt)
+        k = int(c_mat.shape[0])
+        gram = c_mat @ c_mat.T
+        eye_k = torch.eye(k, dtype=dt, device=dev)
+        is_ortho = (k <= d_dim) and (float((gram - eye_k).abs().max().item()) <= 1e-6)
+    elif d_dim >= k:
+        is_ortho = True
+        if w_centered is not None and int(w_centered.shape[0]) >= k:
+            q_mat, _ = torch.linalg.qr(w_centered[:k].T, mode="reduced")
+            c_mat = q_mat.T.contiguous()
+        else:
+            gen = torch.Generator(device="cpu").manual_seed(2026123016)
+            raw = torch.randn((d_dim, k), generator=gen, dtype=torch.float64)
+            q_mat, _ = torch.linalg.qr(raw, mode="reduced")
+            c_mat = q_mat.T.to(device=dev, dtype=dt).contiguous()
+    else:
+        is_ortho = False
+        gen = torch.Generator(device="cpu").manual_seed(2026123016)
+        raw = torch.randn((k, d_dim), generator=gen, dtype=torch.float64)
+        raw = raw / raw.norm(dim=-1, keepdim=True).clamp_min(eps)
+        c_mat = raw.to(device=dev, dtype=dt).contiguous()
+
+    if is_ortho:
+        z = x_perp @ c_mat.T
+        cone_alpha = torch.relu(z)
+        dual_grad = torch.relu(-z)
+    else:
+        # Non-negative least-squares KKT projected gradient solver: min_{a >= 0} 0.5 ||a C - x_perp||^2
+        gram = c_mat @ c_mat.T
+        lip = float(torch.linalg.norm(gram, ord=2).item())
+        step_lr = 1.0 / max(lip, eps)
+        rhs = x_perp @ c_mat.T
+        cone_alpha = torch.zeros_like(rhs)
+        for _ in range(256):
+            grad = cone_alpha @ gram - rhs
+            cone_alpha = torch.relu(cone_alpha - step_lr * grad)
+        dual_grad = torch.relu(cone_alpha @ gram - rhs)
+
+    j_prime_content = cone_alpha @ c_mat
+    r_automatic = x - j_prime_content - g_generic
+    recon_err = (j_prime_content + g_generic + r_automatic - x).abs().max()
+    kkt_comp_err = (cone_alpha * dual_grad).abs().max()
+
+    out: Dict[str, Tensor] = {
+        "j_prime_content": j_prime_content,
+        "g_generic": g_generic,
+        "r_automatic": r_automatic,
+        "cone_alpha": cone_alpha,
+        "dual_grad": dual_grad,
+        "g_amp": g_amp,
+        "cone_basis": c_mat,
+        "recon_err": recon_err,
+        "kkt_comp_err": kkt_comp_err,
+    }
+    if logits_centered is not None:
+        out["logits_centered"] = logits_centered
+    return out
+
+
+def reward_orthogonal_witness_lock(
+    q: Tensor,
+    xi_perturbation: Tensor,
+    *,
+    project_orthogonal: bool = True,
+    collinear_eta: float = 0.25,
+    eps: float = 1e-12,
+) -> Dict[str, Tensor]:
+    """Reward-orthogonal C2 Witness norm lock: <q, q + xi_orth> == ||q||^2.
+
+    Contrasts an orthogonal Witness probe (<q, xi_orth> == 0) against collinear
+    evaluative bias eta * q (eta > 0, q != 0), which strictly inflates readout.
+    """
+    q_t = q
+    xi_t = xi_perturbation.to(device=q_t.device, dtype=q_t.dtype)
+    q_norm_sq = (q_t * q_t).sum(dim=-1)
+    if project_orthogonal:
+        coeff = (q_t * xi_t).sum(dim=-1, keepdim=True) / q_norm_sq.unsqueeze(-1).clamp_min(float(eps))
+        xi_orth = xi_t - coeff * q_t
+    else:
+        xi_orth = xi_t
+    q_xi_dot = (q_t * xi_orth).sum(dim=-1)
+    witness_readout = (q_t * (q_t + xi_orth)).sum(dim=-1)
+    norm_lock_err = (witness_readout - q_norm_sq).abs()
+    collinear_inflated = (q_t * (q_t + float(collinear_eta) * q_t)).sum(dim=-1)
+    return {
+        "xi_orth": xi_orth,
+        "q_norm_sq": q_norm_sq,
+        "q_xi_dot": q_xi_dot,
+        "witness_readout": witness_readout,
+        "norm_lock_err": norm_lock_err,
+        "collinear_inflated": collinear_inflated,
+    }
 
 
 def transverse_born_steer(

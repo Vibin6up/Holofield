@@ -26,5 +26,6 @@ lean_lib HolofieldInvariants where
     `VortexDipoleSwizzleAndDualPrimeGraph,
     `SpinorLoopedLoxoRelAndLLB,
     `ShtukaJetAndPhaseLoopCollapse,
-    `OctonionicAgencyAndCommunicatingCells
+    `OctonionicAgencyAndCommunicatingCells,
+    `IsingLayerJSpaceAndWitnessShells
   ]

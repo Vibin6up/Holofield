@@ -20,7 +20,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Deque, Dict, List, Tuple
+from typing import Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -34,7 +34,15 @@ from holofield.verify import (
     SurpriseGate,
     write_secure_json,
 )
-from holofield.wave_bus import ghrr_bind, ghrr_similarity, resonator_factorize
+from holofield.wave_bus import (
+    CHARTRES_12_SHELL_NEXT,
+    CHARTRES_UNICURSAL_ORDER,
+    chartres_unicursal_next,
+    chartres_unicursal_orbit,
+    ghrr_bind,
+    ghrr_similarity,
+    resonator_factorize,
+)
 
 
 class AstrocytePurinergicState:
@@ -342,6 +350,8 @@ class HomeostaticSleepController:
         self.cycle_id: int = 0
         self.mode: str = "WAKE"
         self.receipts: List[SleepReceipt] = []
+        self.dmn_unicursal_shell: int = 0
+        self.dmn_unicursal_visited_mask: int = 0
 
     def record_transition(self, trans: EpisodicTransition) -> None:
         """Append a detached FP32 CPU transition into the bounded 256-entry episodic ring."""
@@ -914,14 +924,66 @@ class HomeostaticSleepController:
         phi_goal: float = 0.80,
         tap_name: str = "default",
     ) -> Dict[str, object]:
-        """Delegate quiet-room Default-Mode reflective cavity tick without altering astro bytes."""
-        return cavity.step_cavity(  # type: ignore[attr-defined]
-            psi_ext=psi_ext,
-            holon_chord=holon_chord,
-            phi_goal=phi_goal,
-            holon=self.holon,
-            tap_name=tap_name,
+        """Delegate quiet-room Default-Mode reflective cavity tick along Chartres 12-shell cycle."""
+        shell_now = self.dmn_unicursal_shell
+        self.dmn_unicursal_visited_mask |= 1 << shell_now
+        self.dmn_unicursal_shell = chartres_unicursal_next(shell_now)
+        out = dict(
+            cavity.step_cavity(  # type: ignore[attr-defined]
+                psi_ext=psi_ext,
+                holon_chord=holon_chord,
+                phi_goal=phi_goal,
+                holon=self.holon,
+                tap_name=tap_name,
+            )
         )
+        out["dmn_unicursal_shell"] = shell_now
+        out["dmn_unicursal_next"] = self.dmn_unicursal_shell
+        out["dmn_unicursal_visited"] = self.dmn_unicursal_visited_mask.bit_count()
+        return out
+
+    def scan_unicursal_dmn_shells(
+        self,
+        shell_fields: Optional[Sequence[Tensor] | Tensor] = None,
+        *,
+        steps: int = 12,
+        cavity: Optional[object] = None,
+        phi_goal: float = 0.80,
+        tap_name: str = "default",
+    ) -> Dict[str, object]:
+        """Scan quiet-room DMN shells in Chartres 12-node unicursal Hamiltonian order."""
+        start_shell = self.dmn_unicursal_shell
+        visited: List[int] = []
+        last_out: Optional[Dict[str, object]] = None
+        n_steps = max(0, int(steps))
+        for _ in range(n_steps):
+            shell_idx = self.dmn_unicursal_shell
+            visited.append(shell_idx)
+            if cavity is not None:
+                if shell_fields is not None:
+                    chord = shell_fields[shell_idx % len(shell_fields)]
+                else:
+                    n_s = int(getattr(cavity, "n_sites", 16))
+                    chord = torch.full((n_s,), 0.25, dtype=torch.float64)
+                psi_z = torch.zeros_like(chord)
+                last_out = self.step_quiet_default_mode(
+                    cavity,
+                    psi_z,
+                    chord,
+                    phi_goal=phi_goal,
+                    tap_name=tap_name,
+                )
+            else:
+                self.dmn_unicursal_visited_mask |= 1 << shell_idx
+                self.dmn_unicursal_shell = chartres_unicursal_next(shell_idx)
+        returned = (self.dmn_unicursal_shell == start_shell) if (n_steps > 0 and n_steps % 12 == 0) else False
+        return {
+            "visited_order": visited,
+            "unique_shells": len(set(visited)),
+            "returned_to_witness": returned,
+            "end_shell": self.dmn_unicursal_shell,
+            "last_cavity_output": last_out,
+        }
 
 
 __all__ = [
@@ -932,4 +994,8 @@ __all__ = [
     "SleepReceipt",
     "PythagoreanDriftTracker",
     "HomeostaticSleepController",
+    "CHARTRES_12_SHELL_NEXT",
+    "CHARTRES_UNICURSAL_ORDER",
+    "chartres_unicursal_next",
+    "chartres_unicursal_orbit",
 ]

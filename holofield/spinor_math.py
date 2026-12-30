@@ -798,6 +798,19 @@ __all__ = [
     "octonion_cross7",
     "octonion_associator",
     "octonion_three_body_associator_cut",
+    "ONSAGER_BETA_C_3D",
+    "ONSAGER_BETA_C_2D",
+    "kummer_z2_cubed_parity_sum",
+    "anisotropic_ising_sheet_shunt",
+    "balanced_kronecker_extract",
+    "balanced_kronecker_pack",
+    "balanced_kronecker_unpack",
+    "balanced_kronecker_poly_mul",
+    "spin_multipole_shell_capacity",
+    "total_multipole_shell_states",
+    "unsold_closed_shell_torque_audit",
+    "cuboctahedral_d3_shell13",
+    "verify_cuboctahedral_d3_isotropy",
 ]
 
 
@@ -955,4 +968,202 @@ def octonion_three_body_associator_cut(
         "associator_norm": assoc_norm,
         "gnw_ignited": ignited,
         "threshold": float(ignition_threshold),
+    }
+
+
+ONSAGER_BETA_C_3D: float = 0.221654
+ONSAGER_BETA_C_2D: float = 0.440687
+
+
+def kummer_z2_cubed_parity_sum(a1: int, a2: int, a3: int) -> int:
+    """Exact (Z/2Z)^3 Kummer 8-character sign sum: 8 on all-even triples, 0 otherwise."""
+    p1, p2, p3 = int(a1) % 2, int(a2) % 2, int(a3) % 2
+    total = 0
+    for e1 in (1, -1):
+        s1 = 1 if p1 == 0 else e1
+        for e2 in (1, -1):
+            s2 = 1 if p2 == 0 else e2
+            for e3 in (1, -1):
+                s3 = 1 if p3 == 0 else e3
+                total += s1 * s2 * s3
+    return total
+
+
+def anisotropic_ising_sheet_shunt(
+    h_2d: Tensor,
+    c_z: Tensor,
+    k_z: float = 0.0,
+    beta_stack: float = 0.33,
+) -> Dict[str, object]:
+    """Anisotropic 3D-to-2D Ising sheet decoupling gate (Appendix E, arXiv:2612.31314v1)."""
+    kz_f = float(k_z)
+    bs_f = float(beta_stack)
+    h_3d = h_2d + kz_f * c_z.to(device=h_2d.device, dtype=h_2d.dtype)
+    decoupling_err = float((h_3d - h_2d).abs().max().item())
+    is_laminar_2d = (abs(kz_f) <= 1e-12) and (bs_f < ONSAGER_BETA_C_2D)
+    onsager_gap_active = ONSAGER_BETA_C_3D < bs_f < ONSAGER_BETA_C_2D
+    return {
+        "h_3d": h_3d,
+        "decoupling_err": decoupling_err,
+        "k_z": kz_f,
+        "beta_stack": bs_f,
+        "beta_c_3d": ONSAGER_BETA_C_3D,
+        "beta_c_2d": ONSAGER_BETA_C_2D,
+        "is_laminar_2d": is_laminar_2d,
+        "onsager_gap_active": onsager_gap_active,
+    }
+
+
+def balanced_kronecker_extract(val: int, half_radix: int = 1024) -> Tuple[int, int]:
+    """Extract one signed balanced limb in [-half_radix, half_radix) and carry quotient."""
+    h = int(half_radix)
+    if h <= 0:
+        raise ValueError(f"half_radix must be > 0, got {h}")
+    radix = 2 * h
+    v = int(val)
+    r = ((v + h) % radix) - h
+    q = (v + h) // radix
+    return r, q
+
+
+def balanced_kronecker_pack(coeffs: Sequence[int], half_radix: int = 1024) -> int:
+    """Pack signed polynomial limbs into a single integer word at even radix R = 2 * half_radix."""
+    h = int(half_radix)
+    if h <= 0:
+        raise ValueError(f"half_radix must be > 0, got {h}")
+    radix = 2 * h
+    packed = 0
+    for c in reversed(coeffs):
+        ci = int(c)
+        if not (-h <= ci < h):
+            raise ValueError(f"Coefficient {ci} outside balanced range [{-h}, {h})")
+        packed = ci + radix * packed
+    return packed
+
+
+def balanced_kronecker_unpack(packed: int, n_limbs: int, half_radix: int = 1024) -> List[int]:
+    """Unpack n_limbs signed polynomial coefficients from a balanced Kronecker word."""
+    cur = int(packed)
+    out: List[int] = []
+    for _ in range(max(0, int(n_limbs))):
+        r, cur = balanced_kronecker_extract(cur, half_radix=half_radix)
+        out.append(r)
+    if cur != 0:
+        raise ValueError(f"Non-zero residual carry {cur} after unpacking {n_limbs} limbs")
+    return out
+
+
+def balanced_kronecker_poly_mul(
+    a_coeffs: Sequence[int],
+    b_coeffs: Sequence[int],
+    half_radix: int = 1024,
+) -> List[int]:
+    """Exact signed Cauchy-product polynomial multiply via one balanced Kronecker word multiply."""
+    if not a_coeffs or not b_coeffs:
+        return []
+    pa = balanced_kronecker_pack(a_coeffs, half_radix=half_radix)
+    pb = balanced_kronecker_pack(b_coeffs, half_radix=half_radix)
+    n_out = len(a_coeffs) + len(b_coeffs) - 1
+    return balanced_kronecker_unpack(pa * pb, n_out, half_radix=half_radix)
+
+
+def spin_multipole_shell_capacity(ell: int) -> int:
+    """Chiral spin-doubled multipole shell capacity 2(2*l + 1) = 2, 6, 10, 14, ..."""
+    l_val = int(ell)
+    if l_val < 0:
+        raise ValueError(f"ell must be >= 0, got {l_val}")
+    return 2 * (2 * l_val + 1)
+
+
+def total_multipole_shell_states(num_shells: int) -> int:
+    """Total states across L closed spin-doubled shells: sum_{l=0..L-1} 2(2l+1) = 2 * L^2."""
+    l_n = int(num_shells)
+    if l_n < 0:
+        raise ValueError(f"num_shells must be >= 0, got {l_n}")
+    return 2 * l_n * l_n
+
+
+def unsold_closed_shell_torque_audit(
+    b_field: Tensor,
+    shell_axes: Tensor | None = None,
+    open_axis_idx: int = 0,
+) -> Dict[str, object]:
+    """Unsold (1927) closed-shell zero drift torque vs. open valence lobe torque."""
+    b_v = b_field.to(dtype=torch.float64).reshape(3)
+    if shell_axes is None:
+        axes = torch.eye(3, dtype=torch.float64, device=b_v.device)
+    else:
+        axes = shell_axes.to(dtype=torch.float64, device=b_v.device)
+    m_closed = sum(axes[m] * torch.dot(axes[m], b_v) for m in range(int(axes.shape[0])))
+    torque_closed = torch.linalg.cross(b_v, m_closed)
+    idx_o = int(open_axis_idx) % int(axes.shape[0])
+    m_open = axes[idx_o] * torch.dot(axes[idx_o], b_v)
+    torque_open = torch.linalg.cross(b_v, m_open)
+    return {
+        "torque_closed": torque_closed,
+        "torque_closed_norm": float(torque_closed.norm().item()),
+        "torque_open": torque_open,
+        "torque_open_norm": float(torque_open.norm().item()),
+        "shell_capacities_l4": [spin_multipole_shell_capacity(ell) for ell in range(4)],
+        "warp_states_l4": total_multipole_shell_states(4),
+        "half_mote_states_l8": total_multipole_shell_states(8),
+        "closed_immune": float(torque_closed.norm().item()) < 1e-12,
+    }
+
+
+def cuboctahedral_d3_shell13(
+    dtype: torch.dtype = torch.float64,
+    device: torch.device | str = "cpu",
+) -> Tensor:
+    """Isotropic 13-node (1 + 12) cuboctahedral D_3 kissing shell containing 7-node A_2 slice."""
+    return torch.tensor(
+        [
+            [0, 0, 0],
+            [1, -1, 0], [-1, 1, 0], [1, 0, -1], [-1, 0, 1], [0, 1, -1], [0, -1, 1],
+            [1, 1, 0], [-1, -1, 0], [1, 0, 1], [-1, 0, -1], [0, 1, 1], [0, -1, -1],
+        ],
+        dtype=dtype,
+        device=device,
+    )
+
+
+def verify_cuboctahedral_d3_isotropy(
+    query_3d: Tensor | None = None,
+    *,
+    dtype: torch.dtype = torch.float64,
+    device: torch.device | str = "cpu",
+) -> Dict[str, object]:
+    """Verify exact D_3 13-node balance: A_2=7 slice, 0 dipole, sum v v^T = 8 I_3."""
+    shell = cuboctahedral_d3_shell13(dtype=dtype, device=device)
+    planar_a2_count = int((shell.sum(dim=1) == 0).sum().item())
+    outer_sq = (shell[1:] * shell[1:]).sum(dim=1)
+    outer_norm_sq_two = bool((outer_sq - 2.0).abs().max().item() < 1e-12)
+    dipole_err = float(shell.sum(dim=0).abs().max().item())
+    gram = shell.T @ shell
+    eye3 = torch.eye(3, dtype=dtype, device=device)
+    gram_err = float((gram - 8.0 * eye3).abs().max().item())
+    q_v = (
+        torch.tensor([1.3, -0.7, 2.1], dtype=dtype, device=device)
+        if query_3d is None
+        else query_3d.to(dtype=dtype, device=device).reshape(3)
+    )
+    quad_lhs = float(((shell @ q_v) ** 2).sum().item())
+    quad_rhs = float((8.0 * (q_v * q_v).sum()).item())
+    quad_err = abs(quad_lhs - quad_rhs)
+    return {
+        "shell": shell,
+        "n_nodes": int(shell.shape[0]),
+        "planar_a2_count": planar_a2_count,
+        "outer_norm_sq_two": outer_norm_sq_two,
+        "dipole_err": dipole_err,
+        "gram_err": gram_err,
+        "quad_err": quad_err,
+        "isotropic": (
+            int(shell.shape[0]) == 13
+            and planar_a2_count == 7
+            and outer_norm_sq_two
+            and dipole_err < 1e-12
+            and gram_err < 1e-12
+            and quad_err < 1e-12
+        ),
     }
