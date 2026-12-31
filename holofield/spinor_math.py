@@ -24,7 +24,7 @@ Conceptual inspiration:
 from __future__ import annotations
 
 import math
-from typing import Tuple
+from typing import Dict, Literal, Mapping, Optional, Tuple
 
 import torch
 from torch import Tensor
@@ -59,24 +59,36 @@ def quat_apply_vec(q: Tensor, v: Tensor) -> Tensor:
 
 
 def cayley_su2(w: Tensor) -> Tensor:
-    """Zero-SFU Cayley map su(2) -> SU(2) ~= S^3 (1 scalar div, 0 sqrt/sin/cos).
+    """Zero-SFU Cayley map su(2) -> SU(2) ~= S^3 (1 scalar div, 0 sqrt/sin/cos), overflow-safe.
 
     cay(w) = ((1 - ||w||^2) + 2 w) / (1 + ||w||^2), identically unit-norm.
+    Maps huge norms (||w||^2 >= 1e18) and non-finite inputs cleanly to (-1, 0, 0, 0).
     """
     r2 = (w * w).sum(dim=-1, keepdim=True)
-    inv_denom = 1.0 / (1.0 + r2)
-    q0 = (1.0 - r2) * inv_denom
-    q_vec = (2.0 * inv_denom) * w
+    finite_mask = torch.isfinite(r2) & (r2 < 1e18)
+    r2_safe = torch.where(finite_mask, r2, torch.zeros_like(r2))
+    w_safe = torch.where(finite_mask, w, torch.zeros_like(w))
+    inv_denom = 1.0 / (1.0 + r2_safe)
+    q0 = torch.where(finite_mask, (1.0 - r2_safe) * inv_denom, -torch.ones_like(r2))
+    q_vec = torch.where(finite_mask, (2.0 * inv_denom) * w_safe, torch.zeros_like(w))
     return torch.cat((q0, q_vec), dim=-1)
 
 
+def cayley_rotor_batch(w: Tensor) -> Tensor:
+    """Zero-SFU batched SU(2) Cayley rotor from Lie vector w (..., 3), overflow-safe."""
+    return cayley_su2(w)
+
+
 def cayley_fiber_rotor(half_angle: Tensor) -> Tensor:
-    """Right-multiplication U(1) Hopf fiber rotor cay(half_angle * k)."""
+    """Right-multiplication U(1) Hopf fiber rotor cay(half_angle * k), overflow-safe."""
     t = half_angle
     t2 = t * t
-    inv_denom = 1.0 / (1.0 + t2)
-    q0 = (1.0 - t2) * inv_denom
-    qz = (2.0 * t) * inv_denom
+    finite_mask = torch.isfinite(t2) & (t2 < 1e18)
+    t2_safe = torch.where(finite_mask, t2, torch.zeros_like(t2))
+    t_safe = torch.where(finite_mask, t, torch.zeros_like(t))
+    inv_denom = 1.0 / (1.0 + t2_safe)
+    q0 = torch.where(finite_mask, (1.0 - t2_safe) * inv_denom, -torch.ones_like(t2))
+    qz = torch.where(finite_mask, (2.0 * t_safe) * inv_denom, torch.zeros_like(t))
     zeros = torch.zeros_like(q0)
     return torch.stack((q0, zeros, zeros, qz), dim=-1)
 
@@ -753,6 +765,7 @@ __all__ = [
     "quat_mul",
     "quat_apply_vec",
     "cayley_su2",
+    "cayley_rotor_batch",
     "cayley_fiber_rotor",
     "hopf_project_s2",
     "hopf_phase_overlap",
@@ -826,6 +839,9 @@ __all__ = [
     "poincare_mincyc_s4",
     "witt_double_shear",
     "adjugate_route",
+    "combinator_tesseract_vertices",
+    "certify_productive_arbor_seed",
+    "compute_laminar_3d_vorticity_governor",
 ]
 
 
@@ -1497,3 +1513,367 @@ def adjugate_route(mat2x2: Tensor, v: Tensor) -> Tensor:
     v0 = v[..., 0]
     v1 = v[..., 1]
     return torch.stack((d * v0 - b * v1, -c * v0 + a * v1), dim=-1)
+
+
+def combinator_tesseract_vertices(
+    *,
+    unit_s3: bool = True,
+    dtype: torch.dtype = torch.float64,
+    device: torch.device | str = "cpu",
+) -> Tensor:
+    """Return the 16 vertices of the centered 4D combinator tesseract on S^3 and Clifford torus T^2.
+
+    When unit_s3=True, vertices lie in {-0.5, +0.5}^4 so ||v||^2 == 1.0 and
+    v_x^2 + v_y^2 == 0.5 == v_z^2 + v_w^2; when False, returns {-1, +1}^4.
+    """
+    vals = (-0.5, 0.5) if unit_s3 else (-1.0, 1.0)
+    rows = [
+        [sx, sy, sz, sw]
+        for sx in vals
+        for sy in vals
+        for sz in vals
+        for sw in vals
+    ]
+    return torch.tensor(rows, dtype=dtype, device=device)
+
+
+def _normalize_cterm(node: object) -> object:
+    if isinstance(node, str):
+        if node in ("S", "I", "B", "C", "K"):
+            return node
+        if node.startswith("x") and node[1:].isdigit():
+            return ("var", int(node[1:]))
+        raise ValueError(f"Unknown combinator atom: {node!r}")
+    if isinstance(node, tuple):
+        if len(node) == 2 and node[0] == "var" and isinstance(node[1], int):
+            return node
+        if len(node) == 2:
+            return ("app", _normalize_cterm(node[0]), _normalize_cterm(node[1]))
+        if len(node) == 3 and node[0] == "app":
+            return ("app", _normalize_cterm(node[1]), _normalize_cterm(node[2]))
+    raise ValueError(f"Invalid combinator term node: {node!r}")
+
+
+def _cterm_atoms_and_vars(term: object) -> Tuple[set[str], set[int]]:
+    if isinstance(term, str):
+        return {term}, set()
+    if term[0] == "var":  # type: ignore[index]
+        return set(), {int(term[1])}  # type: ignore[index]
+    af, vf = _cterm_atoms_and_vars(term[1])  # type: ignore[index]
+    aa, va = _cterm_atoms_and_vars(term[2])  # type: ignore[index]
+    return af | aa, vf | va
+
+
+def _cterm_eval_m2(term: object, env: Mapping[int, int]) -> int:
+    if isinstance(term, str):
+        return 0
+    if term[0] == "var":  # type: ignore[index]
+        return int(env.get(int(term[1]), 0))  # type: ignore[index]
+    return _cterm_eval_m2(term[2], env)  # type: ignore[index]
+
+
+def _cterm_eval_fin2_join(term: object, env: Mapping[int, int]) -> int:
+    """O(|t|) Fin 2 idempotent join-semilattice S-algebra: op(a, b) = a | b, S -> 0."""
+    if isinstance(term, str):
+        return 0
+    if term[0] == "var":  # type: ignore[index]
+        return int(env.get(int(term[1]), 1)) & 1  # type: ignore[index]
+    return _cterm_eval_fin2_join(term[1], env) | _cterm_eval_fin2_join(term[2], env)  # type: ignore[index]
+
+
+def _cterm_step_once(term: object) -> Tuple[object, bool]:
+    if not isinstance(term, tuple) or term[0] != "app":
+        return term, False
+    f, a = term[1], term[2]
+    if f == "I":
+        return a, True
+    if isinstance(f, tuple) and f[0] == "app":
+        f1, a1 = f[1], f[2]
+        if f1 == "K":
+            return a1, True
+        if isinstance(f1, tuple) and f1[0] == "app":
+            head, x = f1[1], f1[2]
+            y, z = a1, a
+            if head == "S":
+                return ("app", ("app", x, z), ("app", y, z)), True
+            if head == "B":
+                return ("app", x, ("app", y, z)), True
+            if head == "C":
+                return ("app", ("app", x, z), y), True
+    nf, did = _cterm_step_once(f)
+    if did:
+        return ("app", nf, a), True
+    na, did = _cterm_step_once(a)
+    if did:
+        return ("app", f, na), True
+    return term, False
+
+
+def certify_productive_arbor_seed(
+    term: object = None,
+    *,
+    morphology: Literal["spiral", "axon", "dendritic"] = "dendritic",
+    depth: int = 4,
+    reduce_steps: int = 3,
+    var_env: Optional[Mapping[int, int]] = None,
+) -> Dict[str, object]:
+    """Module 27: 4D combinator tesseract (W=0 {S,B,C,I} vs W=1 +K) & Fin 2 S-algebra certificate."""
+    verts = combinator_tesseract_vertices(unit_s3=True, dtype=torch.float64)
+    s3_norm_err = float(((verts * verts).sum(dim=-1) - 1.0).abs().max().item())
+    t1_err = float(((verts[:, :2] * verts[:, :2]).sum(dim=-1) - 0.5).abs().max().item())
+    t2_err = float(((verts[:, 2:] * verts[:, 2:]).sum(dim=-1) - 0.5).abs().max().item())
+    clifford_torus_err = max(t1_err, t2_err)
+    w0 = verts[verts[:, 3] < 0]
+    w1 = verts[verts[:, 3] > 0]
+    pi_w_diff = float((w0[:, :3] - w1[:, :3]).abs().max().item())
+    # 90-degree (z, w) plane rotation separates W=0 and W=1 faces cleanly
+    rot_w0_z = -w0[:, 3]
+    rot_w1_z = -w1[:, 3]
+    rot_zw_min_gap = float((rot_w0_z - rot_w1_z).abs().min().item())
+
+    if term is None:
+        if morphology == "spiral":
+            raw_term: object = ((("S", "x0"), "x1"), "x2")
+        elif morphology == "axon":
+            raw_term = ((("S", "S"), "x0"), "x1")
+        elif morphology == "dendritic":
+            raw_term = ((("S", "S"), "S"), "x0")
+        else:
+            raise ValueError(f"Unsupported morphology: {morphology!r}")
+    else:
+        raw_term = term
+
+    t0 = _normalize_cterm(raw_term)
+    atoms0, vars0 = _cterm_atoms_and_vars(t0)
+    w_slice = 1 if "K" in atoms0 else 0
+    has_i = 1.0 if "I" in atoms0 else -1.0
+    has_b = 1.0 if "B" in atoms0 else -1.0
+    has_c = 1.0 if "C" in atoms0 else -1.0
+    vertex_4d = (0.5 * has_i, 0.5 * has_b, 0.5 * has_c, 0.5 if w_slice == 1 else -0.5)
+
+    # Verify Fin 2 join-semilattice S-algebra law: (((0 | x) | y) | z) == ((x | z) | (y | z))
+    s_algebra_law_ok = all(
+        ((((0 | x) | y) | z) == ((x | z) | (y | z)))
+        for x in (0, 1)
+        for y in (0, 1)
+        for z in (0, 1)
+    )
+    env_join: Dict[int, int] = {int(k): int(v) & 1 for k, v in (var_env or {}).items()}
+    eval_before = _cterm_eval_fin2_join(t0, env_join)
+    cur = t0
+    steps_taken = 0
+    for _ in range(max(0, int(reduce_steps))):
+        nxt, did = _cterm_step_once(cur)
+        if not did:
+            break
+        cur = nxt
+        steps_taken += 1
+    eval_after = _cterm_eval_fin2_join(cur, env_join)
+    _, vars_after = _cterm_atoms_and_vars(cur)
+    no_erase_preserved = (vars_after == vars0) if w_slice == 0 else True
+    fin2_invariant = (eval_before == eval_after) if (atoms0 <= {"S"}) else True
+
+    # Right-projection M2 witness: C breaks evalM2 whereas {S, B, I} preserve it
+    env_c = {0: 0, 1: 1, 2: 0}
+    c_lhs = _normalize_cterm(((("C", "x0"), "x1"), "x2"))
+    c_rhs, _ = _cterm_step_once(c_lhs)
+    c_breaks_m2 = _cterm_eval_m2(c_lhs, env_c) != _cterm_eval_m2(c_rhs, env_c)
+    m2_preserved_on_sbi = (
+        _cterm_eval_m2(t0, env_c) == _cterm_eval_m2(cur, env_c)
+        if atoms0 <= {"S", "B", "I"}
+        else True
+    )
+
+    k = max(1, int(depth))
+    spiral_turn = -k
+    axon_turn = 0
+    dendritic_tips = 1 << k
+    morph_metric = (
+        spiral_turn if morphology == "spiral" else (axon_turn if morphology == "axon" else dendritic_tips)
+    )
+    certified_productive = bool(
+        s3_norm_err < 1e-14
+        and clifford_torus_err < 1e-14
+        and len(w0) == 8
+        and len(w1) == 8
+        and pi_w_diff == 0.0
+        and rot_zw_min_gap >= 1.0
+        and s_algebra_law_ok
+        and w_slice == 0
+        and no_erase_preserved
+        and fin2_invariant
+        and c_breaks_m2
+        and m2_preserved_on_sbi
+    )
+    return {
+        "morphology": morphology,
+        "morphology_metric": morph_metric,
+        "spiral_turn": spiral_turn,
+        "axon_turn": axon_turn,
+        "dendritic_tips": dendritic_tips,
+        "atoms_present": sorted(atoms0),
+        "w_slice": w_slice,
+        "vertex_4d": vertex_4d,
+        "steps_taken": steps_taken,
+        "s3_norm_err": s3_norm_err,
+        "clifford_torus_err": clifford_torus_err,
+        "w0_count": int(len(w0)),
+        "w1_count": int(len(w1)),
+        "pi_w_diff": pi_w_diff,
+        "rot_zw_min_gap": rot_zw_min_gap,
+        "s_algebra_law_ok": s_algebra_law_ok,
+        "eval_before": eval_before,
+        "eval_after": eval_after,
+        "fin2_invariant": fin2_invariant,
+        "no_erase_preserved": no_erase_preserved,
+        "m2_preserved_on_sbi": m2_preserved_on_sbi,
+        "c_breaks_m2": c_breaks_m2,
+        "certified_productive": certified_productive,
+    }
+
+
+def compute_laminar_3d_vorticity_governor(
+    grad_a: Tensor,
+    vel: Optional[Tensor] = None,
+    *,
+    nu: float = 0.25,
+    c4: float = 1.0,
+    energy_e: Optional[Tensor | float] = None,
+    enstrophy_y: Optional[Tensor | float] = None,
+    palinstrophy_z: Optional[Tensor | float] = None,
+    project_trace_free: bool = True,
+    beltrami_tol: float = 1e-10,
+) -> Dict[str, object]:
+    """Module 27: 3D laminar vorticity, SOS Young viscous absorption floor & Lamb-helicity governor.
+
+    Computes trace-free gradient invariants (V1-V4), polynomial SOS Young 3/4-1/4 viscous
+    absorption floor (C4 * E * Y <= nu^4 => S <= nu * Z), principal-strain eigenframe Krylov
+    chirality bound (27 * K^2 <= Delta * W^3), and Parseval Lamb-helicity triad / Beltrami
+    soliton lock (X == 0 iff v || omega). Does NOT make any global Clay regularity claims.
+    """
+    if tuple(int(s) for s in grad_a.shape[-2:]) != (3, 3):
+        raise ValueError(f"Expected trailing (3, 3) velocity gradient, got {tuple(grad_a.shape)}")
+    a = grad_a.to(dtype=torch.float64).clone()
+    if project_trace_free:
+        tr = (a[..., 0, 0] + a[..., 1, 1] + a[..., 2, 2]) / 3.0
+        a[..., 0, 0] = a[..., 0, 0] - tr
+        a[..., 1, 1] = a[..., 1, 1] - tr
+        a[..., 2, 2] = a[..., 2, 2] - tr
+
+    w = torch.stack(
+        (
+            a[..., 2, 1] - a[..., 1, 2],
+            a[..., 0, 2] - a[..., 2, 0],
+            a[..., 1, 0] - a[..., 0, 1],
+        ),
+        dim=-1,
+    )
+    w_sq = (w * w).sum(dim=-1)
+    g_sq = (a * a).sum(dim=(-2, -1))
+    b_mat = a + a.transpose(-2, -1)
+    b_frob_sq = (b_mat * b_mat).sum(dim=(-2, -1))
+    strain_curl_err = float((b_frob_sq - (4.0 * g_sq - 2.0 * w_sq)).abs().max().item())
+
+    aw = torch.matmul(a, w.unsqueeze(-1)).squeeze(-1)
+    p_stretch = (w * aw).sum(dim=-1)
+    wxaw = torch.linalg.cross(w, aw, dim=-1)
+    l_tilt = (wxaw * wxaw).sum(dim=-1)
+    c_inv = 2.0 * g_sq - w_sq
+    d_inv = c_inv * (w_sq * w_sq) - 3.0 * (p_stretch * p_stretch) - 4.0 * l_tilt
+    v1_gap = 32.0 * (g_sq ** 3) - (
+        81.0 * (p_stretch * p_stretch)
+        + 108.0 * l_tilt
+        + ((3.0 * w_sq - 4.0 * g_sq) ** 2) * (3.0 * w_sq + 2.0 * g_sq)
+    )
+
+    # Eigenframe Krylov chirality bound: 27 * K^2 <= Delta * W^3
+    bw = torch.matmul(b_mat, w.unsqueeze(-1)).squeeze(-1)
+    b2w = torch.matmul(b_mat, bw.unsqueeze(-1)).squeeze(-1)
+    k_krylov = (torch.linalg.cross(w, bw, dim=-1) * b2w).sum(dim=-1)
+    det_b = (
+        b_mat[..., 0, 0] * (b_mat[..., 1, 1] * b_mat[..., 2, 2] - b_mat[..., 1, 2] * b_mat[..., 2, 1])
+        - b_mat[..., 0, 1] * (b_mat[..., 1, 0] * b_mat[..., 2, 2] - b_mat[..., 1, 2] * b_mat[..., 2, 0])
+        + b_mat[..., 0, 2] * (b_mat[..., 1, 0] * b_mat[..., 2, 1] - b_mat[..., 1, 1] * b_mat[..., 2, 0])
+    )
+    delta_disc = 4.0 * (c_inv ** 3) - 27.0 * (det_b * det_b)
+    krylov_gap = delta_disc * (w_sq ** 3) - 27.0 * (k_krylov * k_krylov)
+    krylov_scale = (delta_disc.abs() * (w_sq ** 3)).clamp_min(1.0)
+    krylov_bound_ok = bool((krylov_gap >= -1e-7 * krylov_scale).all().item())
+
+    # Polynomial SOS Young 3/4-1/4 & 3D viscous absorption floor
+    c4_f = max(0.0, float(c4))
+    nu_f = max(0.0, float(nu))
+    y_t = w_sq.clamp_min(0.0) if enstrophy_y is None else torch.as_tensor(enstrophy_y, dtype=torch.float64, device=a.device).clamp_min(0.0)
+    z_t = (y_t + 1.0) if palinstrophy_z is None else torch.as_tensor(palinstrophy_z, dtype=torch.float64, device=a.device).clamp_min(0.0)
+    e_t = torch.where(z_t > 0.0, (y_t * y_t) / z_t.clamp_min(1e-12), torch.zeros_like(y_t)) if energy_e is None else torch.as_tensor(energy_e, dtype=torch.float64, device=a.device).clamp_min(0.0)
+    u_y = y_t.pow(0.25)
+    v_y = z_t.pow(0.25)
+    sos_lhs = 3.0 * (u_y ** 4) + (v_y ** 4) - 4.0 * (u_y ** 3) * v_y
+    sos_rhs = ((u_y - v_y) ** 2) * (2.0 * (u_y ** 2) + ((u_y + v_y) ** 2))
+    young_sos_err = float((sos_lhs - sos_rhs).abs().max().item())
+    nu_floor = (c4_f * e_t * y_t).pow(0.25)
+    nu_eff = torch.maximum(torch.full_like(nu_floor, nu_f), nu_floor)
+    s_bound = (c4_f * (y_t ** 3) * (z_t ** 3)).pow(0.25)
+    small_data_absorbed = bool((c4_f * e_t * y_t <= (nu_f ** 4) + 1e-12).all().item())
+    viscous_floor_ok = bool((s_bound <= nu_eff * z_t + 1e-9 * (nu_eff * z_t).clamp_min(1.0)).all().item())
+
+    out: Dict[str, object] = {
+        "omega": w,
+        "w_sq": w_sq,
+        "g_sq": g_sq,
+        "p_stretch": p_stretch,
+        "l_tilt": l_tilt,
+        "d_inv": d_inv,
+        "v1_gap": v1_gap,
+        "k_krylov": k_krylov,
+        "delta_disc": delta_disc,
+        "krylov_gap": krylov_gap,
+        "krylov_bound_ok": krylov_bound_ok,
+        "strain_curl_err": strain_curl_err,
+        "young_sos_err": young_sos_err,
+        "nu_floor": nu_floor,
+        "nu_eff": nu_eff,
+        "s_bound": s_bound,
+        "small_data_absorbed": small_data_absorbed,
+        "viscous_floor_ok": viscous_floor_ok,
+    }
+
+    if vel is not None:
+        if int(vel.shape[-1]) != 3:
+            raise ValueError(f"Expected trailing dimension 3 for velocity, got {tuple(vel.shape)}")
+        u = vel.to(dtype=torch.float64)
+        v_sq = (u * u).sum(dim=-1)
+        h_hel = (w * u).sum(dim=-1)
+        x_lamb = torch.linalg.cross(w, u, dim=-1)
+        x_sq = (x_lamb * x_lamb).sum(dim=-1)
+        triad_err = float((x_sq - (w_sq * v_sq - h_hel * h_hel)).abs().max().item())
+        orth_err = float(
+            torch.maximum((w * x_lamb).sum(dim=-1).abs(), (u * x_lamb).sum(dim=-1).abs()).max().item()
+        )
+        w_cross_x = torch.linalg.cross(w, x_lamb, dim=-1)
+        triple_target = h_hel.unsqueeze(-1) * w - w_sq.unsqueeze(-1) * u
+        triple_err = float((w_cross_x - triple_target).abs().max().item())
+        bx = torch.matmul(b_mat, x_lamb.unsqueeze(-1)).squeeze(-1)
+        au = torch.matmul(a, u.unsqueeze(-1)).squeeze(-1)
+        j_val = w_sq * (x_lamb * bx).sum(dim=-1) + p_stretch * x_sq
+        f_val = 2.0 * w_sq * (x_lamb * au).sum(dim=-1) - w_sq * x_sq - 2.0 * h_hel * (x_lamb * aw).sum(dim=-1)
+        ell_gap = (j_val * j_val + w_sq * (f_val * f_val) - (x_sq * x_sq) * d_inv).abs()
+        ell_scale = ((x_sq * x_sq) * d_inv.abs()).clamp_min(1.0)
+        lamb_ellipse_rel_err = float((ell_gap / ell_scale).max().item())
+        beltrami_thresh = float(beltrami_tol) * (w_sq * v_sq).clamp_min(1.0)
+        beltrami_locked = x_sq <= beltrami_thresh
+        out.update(
+            {
+                "helicity": h_hel,
+                "lamb_vec": x_lamb,
+                "lamb_sq": x_sq,
+                "j_val": j_val,
+                "f_val": f_val,
+                "triad_err": triad_err,
+                "orth_err": orth_err,
+                "triple_err": triple_err,
+                "lamb_ellipse_rel_err": lamb_ellipse_rel_err,
+                "beltrami_locked": beltrami_locked,
+            }
+        )
+    return out

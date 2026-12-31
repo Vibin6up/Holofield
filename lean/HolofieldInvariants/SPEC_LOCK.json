@@ -221,26 +221,36 @@
       "poincare_mincyc_s4_zero_sfu_rational_norm_single_pole_pin_and_feedback_rank",
       "weil_finite_jet_truncation_and_fermat_65537_division_free_jetring_bound",
       "clifford_permutation_phase_class_bucketing_42x_reduction_and_koszul_jacobi"
+    ],
+    "BiphasicCombinatorTesseractAnd3DLaminarVorticity.lean": [
+      "tesseract_16_vertices_simultaneous_s3_and_clifford_torus_lock",
+      "nonerasing_w0_three_axis_conservation_cube_independence",
+      "starling_bohm_arbor_three_morphologies_and_finite_algebra_certificate",
+      "laminar_2d_vs_3d_vortex_stretching_dichotomy_and_scaling_gap",
+      "polynomial_sos_young_34_14_and_3d_viscous_absorption_floor",
+      "principal_strain_eigenframe_krylov_chirality_volume_bound",
+      "lamb_vector_helicity_ellipse_and_beltrami_soliton_lock",
+      "witness_v1_v2_v3_v4_trace_free_3d_gradients_sharp"
     ]
   },
   "files": {
     "SU2CayleyNorm.lean": "89424ef8f73de22de5d686f1047bd8073eec276288c69694ef7b1b47b5c90cf8",
     "JointNullspace.lean": "2299c8de79f66d069f5fbb75ed2c00842650ae013181e97291e32215595ad4da",
-    "RNSClockPeriod.lean": "6c93fa9b0dec900400cc04b9ae1ed23ab830fe2f80dc10ac1d4713366311559a",
+    "RNSClockPeriod.lean": "b67f017a8aef148f054ab59712c65c05a1b42fee6e8152be2673adf0422bdafa",
     "GudermannianBridge.lean": "adf8cc34edbb5af247bd949624f1620264709b0e5f2c6c7521c289136300fa39",
     "CnoidalQuadrature.lean": "d49131ddccfd382189946e1e83a649bd9189b71267167be05200ec7b212997a5",
     "DarkSectorAndHolonomy.lean": "06be5b5de6eb6c23bd96e1d65b71066afe7804db61a6376dc94036f3c47cef53",
     "CompetingHazardAndQQ.lean": "472b9eff24f6a9d129aca60b88bf7c14710ed2e83dd9a87d2fe8c524e42314c0",
     "BilateralSheafAndBAC.lean": "bfdb881c7cefb7688fd4fbdf715508df022589bbadb1326810e9e9c5b8573734",
     "FLINTAndIkedaStencils.lean": "5fc604efedbc6714852d5f777c3431f03c160e7e04db8891ec02d701a89df821",
-    "SpacetimeAndCausalDiamond.lean": "3c013dbe6695609ae2745a2be6685c105b93174f3b312116160023d0846e26cd",
-    "ModularLanglandsAndContextuality.lean": "db440392e97b62fce7eb45babecf76d5e4fc8e3e1fd71803614c1aafa1e3996b",
-    "GenesisPrimeTensionAndCayleyPassivity.lean": "984513f378764bb6a85b4af425255e1df78e065b8748ce0d2b050f264ffea7c7",
+    "SpacetimeAndCausalDiamond.lean": "8665b734e5fdc63941fbf8da21dd3730089bc6b3c3f3eeffa4fe502a756b2474",
+    "ModularLanglandsAndContextuality.lean": "e13afefb70dfc7a863f855aecf458e179fde1c79d55c6d6f5b528a94f2ae277b",
+    "GenesisPrimeTensionAndCayleyPassivity.lean": "8ee3af06402a253cb2e651d28f0e68ff68327405118ad6f4070545caceb2749b",
     "ChiralDMAndVariationalPhi4.lean": "2dd24bd30fb954397cb9533ee89e0e6128c0ee599114e259e5c5d280c05eb7f0",
     "HarmonicChordAndNestedCavity.lean": "8f2c41caf3b328dbddcc974ccf319e1b110fb3998f8d153b09004feecea54823",
-    "VernierPLLAndTelescopingNucleus.lean": "f13ce2d789a018b45f43f74d2b62b5a1556f0f240684c3e206fabe578e591f98",
-    "BilateralZeroDivisorAndCliffordErgodicity.lean": "fd7a777e1595d82ee6a88111fbdee943104ea9a8d8c1b085904beffaf0179b58",
-    "VortexDipoleSwizzleAndDualPrimeGraph.lean": "e6f7812550e16dca82a6b2ba4d970ffdf9f21388126a6a0be7ca59884e99d375",
+    "VernierPLLAndTelescopingNucleus.lean": "675325864b9236d275943d90546a2863409ae7eecc6e4fe85a8224367dc47364",
+    "BilateralZeroDivisorAndCliffordErgodicity.lean": "ebf5d5b1511fe2612161525596ced27ccfef5ae2a971259e94ac22f4c6d0e685",
+    "VortexDipoleSwizzleAndDualPrimeGraph.lean": "2478721f1fa99b3f50727b9d769c70876569796be29f6f874869a6beb8bc25d1",
     "SpinorLoopedLoxoRelAndLLB.lean": "45ad8979d8d59f69ec618093c8e73c5438ea4b49b3332a38c77cf771e9078700",
     "ShtukaJetAndPhaseLoopCollapse.lean": "a4bb4f1a57cf9763e74e085a2ab0baa425dfe388c4c88909f15b932a6d8c140a",
     "OctonionicAgencyAndCommunicatingCells.lean": "be07bc1b3dc343f9cda58a8657b595033eb638b88531cb8d42de2fe01d69a9e9",
@@ -249,6 +259,7 @@
     "OzakiGramFreeGenomicTernaryAndGodement.lean": "fbdc73c36545d6011c34003a94937e525b3e1fbdb71320f9277094b75cbf174c",
     "HypergridPascalGrayAndAnchoring.lean": "ace745f2f3e7e5ab4a29c8ceafe63f21b0b2aab810c0179c44fa8418dbb33643",
     "HalfAddressZeroCarryAndPlasticitySafety.lean": "42d3fa7c80fc3d781dc29950a374eca99b910822aa86154201522ec696ded325",
-    "QuaternionicHopfMinCycAndFermatJetRing.lean": "1628e2ee55aa36529361533894ceffdc28c1756e83e9a3b98591979e602f06ef"
+    "QuaternionicHopfMinCycAndFermatJetRing.lean": "1628e2ee55aa36529361533894ceffdc28c1756e83e9a3b98591979e602f06ef",
+    "BiphasicCombinatorTesseractAnd3DLaminarVorticity.lean": "dc53e9feb2b47cd00217c0a2985176a67b0859db3403ab797ca1071624de407b"
   }
 }

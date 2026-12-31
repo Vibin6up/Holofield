@@ -940,13 +940,165 @@ class CleverHansAuditor:
 
 DEFAULT_LEAN_DIR: Path = Path(__file__).resolve().parent.parent / "lean" / "HolofieldInvariants"
 
+BANNED_LEAN_TOKENS: Tuple[str, ...] = (
+    "sorry",
+    "admit",
+    "axiom",
+    "unsafe",
+    "extern",
+    "implemented_by",
+    "native_decide",
+    "bv_decide",
+    "csimp",
+    "opaque",
+    "elab",
+    "macro",
+    "syntax",
+    "set_option",
+    "partial",
+)
+
+BANNED_LEAN_PATTERNS: Tuple[Tuple[str, str], ...] = (
+    ("local instance", r"\blocal\s+instance\b"),
+    ("attribute [instance]", r"\battribute\s*\[\s*[^\]]*\binstance\b[^\]]*\]"),
+    ("#eval", r"(?<![A-Za-z0-9_'])#eval\b"),
+)
+
+ALLOWED_LEAN_AXIOMS: frozenset[str] = frozenset({"propext", "Quot.sound", "Classical.choice"})
+
+
+def strip_lean_comments(txt: str) -> str:
+    """Strip nested Lean 4 block comments (`/- ... -/`) and line comments (`-- ...`).
+
+    Raises ValueError on unclosed nested block comments.
+    """
+    out: List[str] = []
+    i = 0
+    n = len(txt)
+    depth = 0
+    while i < n:
+        ch2 = txt[i : i + 2]
+        if ch2 == "/-":
+            depth += 1
+            i += 2
+        elif ch2 == "-/" and depth > 0:
+            depth -= 1
+            i += 2
+            if depth == 0:
+                out.append(" ")
+        elif depth == 0 and ch2 == "--":
+            j = txt.find("\n", i)
+            i = n if j == -1 else j
+        elif depth == 0:
+            out.append(txt[i])
+            i += 1
+        else:
+            if txt[i] == "\n":
+                out.append("\n")
+            i += 1
+    if depth != 0:
+        raise ValueError("unclosed nested block comment '/-'")
+    return "".join(out)
+
+
+def find_lake() -> str | None:
+    """Locate Lean's `lake` binary on PATH or `~/.elan/bin/lake`."""
+    found = shutil.which("lake")
+    if found:
+        return found
+    elan_lake = Path.home() / ".elan" / "bin" / "lake"
+    return str(elan_lake) if elan_lake.exists() else None
+
+
+def _extract_lakefile_roots(target_dir: Path) -> List[str]:
+    lf = target_dir / "lakefile.lean"
+    if not lf.exists():
+        return []
+    code = strip_lean_comments(lf.read_text(encoding="utf-8"))
+    m = re.search(r"roots\s*:=\s*#\[([^\]]*)\]", code, flags=re.DOTALL)
+    if not m:
+        return []
+    return re.findall(r"`([A-Za-z0-9_]+)", m.group(1))
+
+
+def verify_clean_axioms(lean_dir: str | Path | None = None) -> Dict[str, object]:
+    """Run live `#print axioms` on every locked theorem via `lake env lean --stdin`."""
+    target_dir = DEFAULT_LEAN_DIR if lean_dir is None else Path(lean_dir)
+    lake = find_lake()
+    if lake is None:
+        return {"ok": False, "reason": "lake not installed"}
+    lock_path = target_dir / "SPEC_LOCK.json"
+    if not lock_path.exists():
+        return {"ok": False, "reason": "SPEC_LOCK.json missing"}
+    lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    theorems_map = lock.get("theorems", {})
+    lines: List[str] = []
+    expected_count = 0
+    for fname in sorted(theorems_map.keys()):
+        mod = fname.replace(".lean", "")
+        lines.append(f"import {mod}")
+    for fname in sorted(theorems_map.keys()):
+        mod = fname.replace(".lean", "")
+        for tname in theorems_map[fname]:
+            lines.append(f"#print axioms Holofield.{mod}.{tname}")
+            expected_count += 1
+    env = {**os.environ, "PATH": f"{Path(lake).parent}:{os.environ.get('PATH', '')}"}
+    proc = subprocess.run(
+        [lake, "env", "lean", "--stdin"],
+        cwd=str(target_dir),
+        env=env,
+        input="\n".join(lines) + "\n",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return {
+            "ok": False,
+            "reason": "axiom audit failed",
+            "stdout": proc.stdout,
+            "stderr": proc.stderr,
+        }
+    merged_lines: List[str] = []
+    for raw in proc.stdout.splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        if merged_lines and not s.startswith("'"):
+            merged_lines[-1] = merged_lines[-1] + " " + s
+        else:
+            merged_lines.append(s)
+    bad: List[Dict[str, object]] = []
+    seen = 0
+    for line in merged_lines:
+        m_dep = re.match(r"'([^']+)'\s+depends on axioms:\s*\[([^\]]*)\]", line)
+        m_none = re.match(r"'([^']+)'\s+does not depend on any axioms", line)
+        if m_dep:
+            seen += 1
+            ax = [a.strip() for a in m_dep.group(2).split(",") if a.strip()]
+            disallowed = [a for a in ax if a not in ALLOWED_LEAN_AXIOMS]
+            if disallowed:
+                bad.append({"theorem": m_dep.group(1), "disallowed": disallowed})
+        elif m_none:
+            seen += 1
+    if seen != expected_count:
+        return {"ok": False, "reason": f"axiom count mismatch: seen={seen} expected={expected_count}"}
+    if bad:
+        return {"ok": False, "reason": f"disallowed axioms detected: {bad[:5]}", "bad": bad}
+    return {
+        "ok": True,
+        "audited_theorems": seen,
+        "allowed_axioms": sorted(ALLOWED_LEAN_AXIOMS),
+    }
+
 
 def verify_spec_lock(
     lean_dir: str | Path | None = None,
     require_theorems: bool = True,
     require_olean: bool = False,
+    audit_axioms: Optional[bool] = None,
 ) -> Dict[str, object]:
-    """Verify Lean 4.14.0 SPEC_LOCK.json SHA-256 digests, banned tokens, theorems & .olean builds."""
+    """Verify Lean 4.14.0 SPEC_LOCK.json digests, construct bans, roots, .olean mtimes & axioms."""
     target_dir = DEFAULT_LEAN_DIR if lean_dir is None else Path(lean_dir)
     lock_path = target_dir / "SPEC_LOCK.json"
     if not lock_path.exists():
@@ -954,6 +1106,23 @@ def verify_spec_lock(
     lock = json.loads(lock_path.read_text(encoding="utf-8"))
     files_map = lock.get("files", {})
     theorems_map = lock.get("theorems", {})
+    if set(files_map.keys()) != set(theorems_map.keys()):
+        return {"ok": False, "reason": "files/theorems key mismatch in SPEC_LOCK.json"}
+
+    try:
+        lake_roots = _extract_lakefile_roots(target_dir)
+    except ValueError as exc:
+        return {"ok": False, "reason": f"invalid lakefile.lean: {exc}"}
+    if lake_roots:
+        if len(lake_roots) != len(set(lake_roots)):
+            return {"ok": False, "reason": "duplicate entries in lakefile.lean roots"}
+        expected_roots = {fn.replace(".lean", "") for fn in files_map.keys()}
+        if set(lake_roots) != expected_roots:
+            return {
+                "ok": False,
+                "reason": f"lakefile roots mismatch: extra={sorted(set(lake_roots) - expected_roots)} missing={sorted(expected_roots - set(lake_roots))}",
+            }
+
     total_theorems = 0
     for fname, expected_sha in files_map.items():
         fp = target_dir / fname
@@ -963,37 +1132,54 @@ def verify_spec_lock(
         if actual != expected_sha:
             return {"ok": False, "reason": f"SHA-256 mismatch on {fname}"}
         txt = fp.read_text(encoding="utf-8")
-        # Strip both block comments and line comments before checking banned tokens & theorems
-        no_block = re.sub(r"/-.*?-/", "", txt, flags=re.DOTALL)
-        code_only = re.sub(r"--.*", "", no_block)
-        for banned in ("sorry", "admit", "axiom"):
-            if re.search(rf"\b{banned}\b", code_only):
-                return {"ok": False, "reason": f"banned token '{banned}' in {fname}"}
+        try:
+            code_only = strip_lean_comments(txt)
+        except ValueError as exc:
+            return {"ok": False, "reason": f"{exc} in {fname}"}
+        for banned in BANNED_LEAN_TOKENS:
+            if re.search(rf"\b{re.escape(banned)}\b", code_only):
+                return {"ok": False, "reason": f"banned construct '{banned}' in {fname}"}
+        for label, pat in BANNED_LEAN_PATTERNS:
+            if re.search(pat, code_only):
+                return {"ok": False, "reason": f"banned construct '{label}' in {fname}"}
         if require_theorems:
-            for tname in theorems_map.get(fname, []):
-                if not re.search(rf"\btheorem\s+{re.escape(str(tname))}\b", code_only):
+            expected_thms = [str(t) for t in theorems_map.get(fname, [])]
+            for tname in expected_thms:
+                if not re.search(rf"\btheorem\s+{re.escape(tname)}\b", code_only):
                     return {"ok": False, "reason": f"missing theorem '{tname}' in {fname}"}
                 total_theorems += 1
+            public_thms = re.findall(r"(?m)^(?!\s*private\b)[^\n]*?\btheorem\s+([A-Za-z0-9_']+)\b", code_only)
+            extra = sorted(set(public_thms) - set(expected_thms))
+            if extra:
+                return {"ok": False, "reason": f"unlocked theorem(s) {extra} in {fname}"}
         if require_olean:
             olean = target_dir / ".lake" / "build" / "lib" / fname.replace(".lean", ".olean")
             if not olean.exists():
                 return {"ok": False, "reason": f"missing compiled artifact {olean.name}"}
-    return {
+            if olean.stat().st_mtime + 1e-3 < fp.stat().st_mtime:
+                return {"ok": False, "reason": f"stale compiled artifact {olean.name}"}
+    res: Dict[str, object] = {
         "ok": True,
         "files": len(files_map),
         "theorems": total_theorems,
         "lean_version": lock.get("lean_version"),
         "mathlib": bool(lock.get("mathlib", False)),
     }
+    do_audit = (bool(require_olean) and find_lake() is not None) if audit_axioms is None else bool(audit_axioms)
+    if do_audit:
+        ax = verify_clean_axioms(lean_dir=target_dir)
+        res["clean_axioms"] = bool(ax.get("ok"))
+        res["audited_theorems"] = ax.get("audited_theorems", 0)
+        if not ax.get("ok"):
+            res["ok"] = False
+            res["reason"] = ax.get("reason", "axiom audit failed")
+    return res
 
 
-def run_lean_lake_build(lean_dir: str | Path | None = None) -> Dict[str, object]:
-    """Run offline Lean `lake build` and validate SPEC_LOCK.json + compiled .olean artifacts."""
+def run_lean_lake_build(lean_dir: str | Path | None = None, audit_axioms: bool = True) -> Dict[str, object]:
+    """Run offline Lean `lake build`, validate SPEC_LOCK.json + .olean mtimes, and audit axioms."""
     target_dir = DEFAULT_LEAN_DIR if lean_dir is None else Path(lean_dir)
-    lake = shutil.which("lake")
-    if lake is None:
-        elan_lake = Path.home() / ".elan" / "bin" / "lake"
-        lake = str(elan_lake) if elan_lake.exists() else None
+    lake = find_lake()
     if lake is None:
         return {"ok": False, "reason": "lake not installed"}
     env = {**os.environ, "PATH": f"{Path(lake).parent}:{os.environ.get('PATH', '')}"}
@@ -1013,7 +1199,12 @@ def run_lean_lake_build(lean_dir: str | Path | None = None) -> Dict[str, object]
             "stdout": proc.stdout,
             "stderr": proc.stderr,
         }
-    return verify_spec_lock(lean_dir=target_dir, require_theorems=True, require_olean=True)
+    return verify_spec_lock(
+        lean_dir=target_dir,
+        require_theorems=True,
+        require_olean=True,
+        audit_axioms=bool(audit_axioms),
+    )
 
 
 def prng_replacement_audit(
@@ -1082,6 +1273,12 @@ def prng_replacement_audit(
 __all__ = [
     "LOCKED_EVAL_SEEDS_10",
     "DEFAULT_LEAN_DIR",
+    "BANNED_LEAN_TOKENS",
+    "BANNED_LEAN_PATTERNS",
+    "ALLOWED_LEAN_AXIOMS",
+    "strip_lean_comments",
+    "find_lake",
+    "verify_clean_axioms",
     "verify_spec_lock",
     "run_lean_lake_build",
     "prng_replacement_audit",

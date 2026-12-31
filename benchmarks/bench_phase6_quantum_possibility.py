@@ -1930,6 +1930,64 @@ def _eval_q20_hopf_s4_mincyc_witt_adjugate_vacuum_cubature84_and_modular_cert(se
     }
 
 
+def _eval_q21_biphasic_combinator_tesseract_arbor_and_3d_laminar_vorticity(seed: int) -> Dict[str, float]:
+    """Q-21 (Module 27): Overflow-safe Cayley rotors, 4D combinator tesseract & Fin 2
+    S-algebra productive arbor certificate, and 3D laminar vorticity / Lamb-helicity governor."""
+    from holofield.spinor_math import (
+        cayley_fiber_rotor,
+        cayley_rotor_batch,
+        certify_productive_arbor_seed,
+        compute_laminar_3d_vorticity_governor,
+    )
+
+    gen = torch.Generator(device="cpu").manual_seed(int(seed) + 21000)
+
+    # 1. Overflow-safe Cayley rotors
+    w_big = torch.tensor([[1e20, 0.0, 0.0], [float("inf"), 1.0, 0.0], [0.25, -0.5, 0.1]], dtype=torch.float64)
+    r_big = cayley_rotor_batch(w_big)
+    t_big = torch.tensor([1e20, float("inf"), 0.5], dtype=torch.float64)
+    f_big = cayley_fiber_rotor(t_big)
+    cay_ok = 1.0 if (
+        bool(torch.isfinite(r_big).all().item())
+        and bool(torch.isfinite(f_big).all().item())
+        and float((r_big.norm(dim=-1) - 1.0).abs().max().item()) < 1e-12
+        and float((f_big.norm(dim=-1) - 1.0).abs().max().item()) < 1e-12
+    ) else 0.0
+
+    # 2. 4D combinator tesseract & Fin 2 S-algebra productive arbor certificates
+    arbor_ok = 1.0
+    for morph in ("spiral", "axon", "dendritic"):
+        rep = certify_productive_arbor_seed(morphology=morph, depth=4)
+        if not bool(rep["certified_productive"]):
+            arbor_ok = 0.0
+    k_rep = certify_productive_arbor_seed((("K", "x0"), "x1"))
+    if not (int(k_rep["w_slice"]) == 1 and not bool(k_rep["certified_productive"])):
+        arbor_ok = 0.0
+
+    # 3. 3D laminar vorticity, SOS Young viscous floor, eigenframe Krylov & Lamb-helicity ellipse
+    grad_a = torch.randn((256, 3, 3), generator=gen, dtype=torch.float64)
+    vel = torch.randn((256, 3), generator=gen, dtype=torch.float64)
+    gov = compute_laminar_3d_vorticity_governor(grad_a, vel, nu=0.25, c4=1.0)
+    # Beltrami helical lock witness: v || omega => X == 0
+    a_bel = torch.tensor([[0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]], dtype=torch.float64)
+    u_par = torch.tensor([2.5, 0.0, 0.0], dtype=torch.float64)
+    u_perp = torch.tensor([0.0, 2.5, 0.0], dtype=torch.float64)
+    gov_par = compute_laminar_3d_vorticity_governor(a_bel, u_par)
+    gov_perp = compute_laminar_3d_vorticity_governor(a_bel, u_perp)
+    bel_ok = 1.0 if (bool(gov_par["beltrami_locked"].item()) and not bool(gov_perp["beltrami_locked"].item())) else 0.0
+
+    return {
+        "cay_ok": cay_ok,
+        "arbor_ok": arbor_ok,
+        "young_err": float(gov["young_sos_err"]),
+        "visc_ok": 1.0 if bool(gov["viscous_floor_ok"]) else 0.0,
+        "kry_ok": 1.0 if bool(gov["krylov_bound_ok"]) else 0.0,
+        "triad_err": float(gov["triad_err"]),
+        "ell_err": float(gov["lamb_ellipse_rel_err"]),
+        "bel_ok": bel_ok,
+    }
+
+
 def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, object]:
     seeds = list(LOCKED_EVAL_SEEDS_10[: max(1, min(10, int(n_seeds)))])
     q1_a, q1_c = [], []
@@ -1951,6 +2009,7 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
     q18_res: List[Dict[str, float]] = []
     q19_res: List[Dict[str, float]] = []
     q20_res: List[Dict[str, float]] = []
+    q21_res: List[Dict[str, float]] = []
     q1_bytes = 24
 
     for sd in seeds:
@@ -2006,6 +2065,7 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
         q18_res.append(_eval_q18_ozaki_gram_free_genomic_ternary_godement_and_naturality(sd))
         q19_res.append(_eval_q19_hypergrid_2k_minus_1_pascal_gray_pl_shear_and_char2(sd))
         q20_res.append(_eval_q20_hopf_s4_mincyc_witt_adjugate_vacuum_cubature84_and_modular_cert(sd))
+        q21_res.append(_eval_q21_biphasic_combinator_tesseract_arbor_and_3d_laminar_vorticity(sd))
 
     r8 = _eval_q08_hardware_and_lean()
 
@@ -2073,8 +2133,8 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
             and bool(r8["sm86_zero_stack"])
             and bool(r8["sm86_diwd_zero_sfu"])
             and bool(r8["lean_ok"])
-            and int(r8["lean_files"]) == 26
-            and int(r8["lean_theorems"]) == 167,
+            and int(r8["lean_files"]) == 27
+            and int(r8["lean_theorems"]) == 175,
             f"L2={int(r8['active_bytes']):,}B, out_r={float(r8['outlier_ratio']):.2f}, w8a8={float(r8['w8a8_drop_pp']):.2f}pp, spill=0, zero_sfu={r8['sm86_diwd_zero_sfu']}, lean={r8['lean_files']}/{r8['lean_theorems']}",
         ),
         "Q-09": (
@@ -2294,10 +2354,21 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
             and min(r["mod_ok"] for r in q20_res) == 1.0,
             f"hopf={max(r['h_inv_err'] for r in q20_res):.1e}, mincyc={max(r['mc_pin_err'] for r in q20_res):.1e}, witt={max(r['witt_err'] for r in q20_res):.1e}, vac=0, cub84={max(r['cub_err'] for r in q20_res):.1e}, sf={max(r['sf_err'] for r in q20_res):.1e}, mod=ok",
         ),
+        "Q-21": (
+            min(r["cay_ok"] for r in q21_res) == 1.0
+            and min(r["arbor_ok"] for r in q21_res) == 1.0
+            and max(r["young_err"] for r in q21_res) < 1e-10
+            and min(r["visc_ok"] for r in q21_res) == 1.0
+            and min(r["kry_ok"] for r in q21_res) == 1.0
+            and max(r["triad_err"] for r in q21_res) < 1e-11
+            and max(r["ell_err"] for r in q21_res) < 1e-10
+            and min(r["bel_ok"] for r in q21_res) == 1.0,
+            f"cay=ok, arbor=ok, young={max(r['young_err'] for r in q21_res):.1e}, visc=ok, kry=ok, ell={max(r['ell_err'] for r in q21_res):.1e}, bel=ok",
+        ),
     }
 
     all_pass = all(ok for ok, _ in gates.values())
-    print(f"=== Holofield v5.1 QCPF Phase 6 Benchmark ({len(seeds)} seeds, dequant={dequant_audit}) ===")
+    print(f"=== Holofield v5.2 QCPF Phase 6 Benchmark ({len(seeds)} seeds, dequant={dequant_audit}) ===")
     for gid, (ok, msg) in gates.items():
         status = "PASS" if ok else "FAIL"
         print(f"  [{status}] {gid}: {msg}")

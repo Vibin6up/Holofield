@@ -30,7 +30,7 @@ from pathlib import Path
 import torch
 
 from holofield.spinor_math import cayley_fiber_rotor, hopf_project_s2, quat_mul
-from holofield.verify import verify_spec_lock
+from holofield.verify import verify_clean_axioms, verify_spec_lock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LEAN_DIR = REPO_ROOT / "lean" / "HolofieldInvariants"
@@ -73,10 +73,15 @@ class TestHolofieldLeanV4Invariants(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"lake build failed:\n{proc.stdout}\n{proc.stderr}")
         spec = verify_spec_lock(require_theorems=True, require_olean=True)
         self.assertTrue(spec["ok"], f"SPEC_LOCK failed: {spec}")
-        self.assertEqual(spec["files"], 26)
-        self.assertEqual(spec["theorems"], 167)
+        self.assertEqual(spec["files"], 27)
+        self.assertEqual(spec["theorems"], 175)
         self.assertEqual(spec["lean_version"], "4.14.0")
         self.assertIs(spec["mathlib"], False)
+        self.assertIs(spec.get("clean_axioms"), True)
+        self.assertEqual(spec.get("audited_theorems"), 175)
+        ax = verify_clean_axioms()
+        self.assertTrue(ax["ok"], f"Live #print axioms audit failed: {ax}")
+        self.assertEqual(ax["audited_theorems"], 175)
 
     def test_v4_02_planted_mutation_antivacuity(self) -> None:
         lake = _find_lake()
@@ -97,7 +102,34 @@ class TestHolofieldLeanV4Invariants(unittest.TestCase):
             actual_sha = hashlib.sha256(cq.read_bytes()).hexdigest()
             self.assertNotEqual(actual_sha, lock["files"]["CnoidalQuadrature.lean"])
 
-            # 2. Banned placeholder token detection
+            # 2. Banned placeholder / compiler-trust construct detection (incl. native_decide)
+            for label, snippet, extra_thm in (
+                ("native_decide", "\ntheorem planted_nd : 1 = 1 := by native_decide\n", ["planted_nd"]),
+                ("#eval", "\n#eval 1 + 1\n", []),
+                ("local instance", "\nlocal instance : Inhabited Nat := ⟨0⟩\n", []),
+                ("attribute [instance]", "\nattribute [instance] Nat.instAdd\n", []),
+            ):
+                mut_txt = orig + snippet
+                cq.write_text(mut_txt, encoding="utf-8")
+                tlock = json.loads((tmp / "SPEC_LOCK.json").read_text(encoding="utf-8"))
+                tlock["files"]["CnoidalQuadrature.lean"] = hashlib.sha256(cq.read_bytes()).hexdigest()
+                if extra_thm:
+                    tlock["theorems"]["CnoidalQuadrature.lean"] = tlock["theorems"]["CnoidalQuadrature.lean"] + extra_thm
+                (tmp / "SPEC_LOCK.json").write_text(json.dumps(tlock), encoding="utf-8")
+                bad_res = verify_spec_lock(lean_dir=tmp, require_theorems=True, require_olean=False, audit_axioms=False)
+                self.assertFalse(bad_res["ok"], f"Planted {label} unexpectedly passed!")
+                self.assertIn(label, str(bad_res["reason"]))
+
+            # 2a. Nested block comments mentioning banned tokens must NOT false-positive
+            nested_ok_txt = orig + "\n/- outer /- native_decide sorry -/ still comment -/\n"
+            cq.write_text(nested_ok_txt, encoding="utf-8")
+            nlock = dict(lock)
+            nlock["files"] = dict(lock["files"])
+            nlock["files"]["CnoidalQuadrature.lean"] = hashlib.sha256(cq.read_bytes()).hexdigest()
+            (tmp / "SPEC_LOCK.json").write_text(json.dumps(nlock), encoding="utf-8")
+            ok_nested = verify_spec_lock(lean_dir=tmp, require_theorems=True, require_olean=False, audit_axioms=False)
+            self.assertTrue(ok_nested["ok"], f"Nested block comment false-positived: {ok_nested}")
+
             code_with_placeholder = orig + "\nexample : True := by sorry\n"
             code_only = re.sub(r"--.*", "", code_with_placeholder)
             self.assertIsNotNone(re.search(r"\bsorry\b", code_only))
@@ -109,7 +141,7 @@ class TestHolofieldLeanV4Invariants(unittest.TestCase):
             tampered_lock["files"] = dict(lock["files"])
             tampered_lock["files"]["CnoidalQuadrature.lean"] = hashlib.sha256(cq.read_bytes()).hexdigest()
             (tmp / "SPEC_LOCK.json").write_text(json.dumps(tampered_lock), encoding="utf-8")
-            res_missing = verify_spec_lock(lean_dir=tmp, require_theorems=True)
+            res_missing = verify_spec_lock(lean_dir=tmp, require_theorems=True, audit_axioms=False)
             self.assertFalse(res_missing["ok"])
             self.assertIn("missing theorem", str(res_missing["reason"]))
             (tmp / "SPEC_LOCK.json").write_text(json.dumps(lock), encoding="utf-8")
@@ -2626,6 +2658,83 @@ class TestHolofieldLeanV4Invariants(unittest.TestCase):
         qcomm = lambda u, v: _qmul_quat(u, v) - _qmul_quat(v, u)
         jac = qcomm(qa, qcomm(qb, qc)) + qcomm(qb, qcomm(qc, qa)) + qcomm(qc, qcomm(qa, qb))
         self.assertLess(float(jac.abs().max().item()), 1e-12)
+
+    def test_24_biphasic_combinator_tesseract_arbor_and_3d_laminar_vorticity(self) -> None:
+        """Verify Module 27: overflow-safe Cayley rotors, 16-vertex 4D combinator tesseract
+        on S^3 & Clifford torus T^2, Fin 2 S-algebra productive arbor certificate, and
+        3D laminar vorticity / SOS Young floor / eigenframe Krylov / V1-V4 Lamb-helicity."""
+        from holofield.spinor_math import (
+            cayley_fiber_rotor,
+            cayley_rotor_batch,
+            cayley_su2,
+            certify_productive_arbor_seed,
+            combinator_tesseract_vertices,
+            compute_laminar_3d_vorticity_governor,
+        )
+
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        gen = torch.Generator(device="cpu").manual_seed(20270227)
+
+        # 0. Overflow-safe Cayley rotors (huge norms & +/-inf -> unit south pole, 0 NaNs)
+        w_huge = torch.tensor([[1e20, 0.0, 0.0], [float("inf"), -2.0, 1.0], [0.1, -0.3, 0.2]], dtype=torch.float64, device=dev)
+        r_huge = cayley_rotor_batch(w_huge)
+        self.assertTrue(bool(torch.isfinite(r_huge).all().item()))
+        self.assertTrue(torch.equal(r_huge, cayley_su2(w_huge)))
+        self.assertLess(float((r_huge.norm(dim=-1) - 1.0).abs().max().item()), 1e-12)
+        self.assertEqual(float(r_huge[0, 0].item()), -1.0)
+        f_huge = cayley_fiber_rotor(torch.tensor([1e20, -float("inf"), 0.5], dtype=torch.float64, device=dev))
+        self.assertTrue(bool(torch.isfinite(f_huge).all().item()))
+        self.assertLess(float((f_huge.norm(dim=-1) - 1.0).abs().max().item()), 1e-12)
+
+        # 1. All 16 tesseract vertices lie simultaneously on S^3 and flat Clifford torus T^2
+        verts = combinator_tesseract_vertices(unit_s3=True, dtype=torch.float64, device=dev)
+        self.assertEqual(tuple(verts.shape), (16, 4))
+        self.assertLess(float(((verts ** 2).sum(dim=-1) - 1.0).abs().max().item()), 1e-14)
+        self.assertLess(float(((verts[:, :2] ** 2).sum(dim=-1) - 0.5).abs().max().item()), 1e-14)
+        self.assertLess(float(((verts[:, 2:] ** 2).sum(dim=-1) - 0.5).abs().max().item()), 1e-14)
+        for morph, expected in (("spiral", -4), ("axon", 0), ("dendritic", 16)):
+            rep = certify_productive_arbor_seed(morphology=morph, depth=4)
+            self.assertTrue(bool(rep["certified_productive"]))
+            self.assertEqual(int(rep["morphology_metric"]), expected)
+            self.assertTrue(bool(rep["c_breaks_m2"]))
+            self.assertTrue(bool(rep["fin2_invariant"]))
+            self.assertEqual(int(rep["w_slice"]), 0)
+        k_rep = certify_productive_arbor_seed((("K", "x0"), "x1"))
+        self.assertEqual(int(k_rep["w_slice"]), 1)
+        self.assertFalse(bool(k_rep["certified_productive"]))
+
+        # 2. Pure polynomial SOS Young 3/4-1/4 & 3D viscous absorption barrier (4,096 draws)
+        u_y = torch.rand((4096,), generator=gen, dtype=torch.float64).to(dev) * 5.0
+        v_y = torch.rand((4096,), generator=gen, dtype=torch.float64).to(dev) * 5.0
+        sos_lhs = 3.0 * u_y ** 4 + v_y ** 4 - 4.0 * u_y ** 3 * v_y
+        sos_rhs = (u_y - v_y) ** 2 * (2.0 * u_y ** 2 + (u_y + v_y) ** 2)
+        self.assertLess(float((sos_lhs - sos_rhs).abs().max().item()), 1e-9)
+        self.assertGreaterEqual(float(sos_lhs.min().item()), -1e-12)
+
+        # 3. 3D trace-free V1-V4 inequalities & Lamb-helicity ellipse (2,048 draws)
+        a_rand = torch.randn((2048, 3, 3), generator=gen, dtype=torch.float64).to(dev)
+        vel = torch.randn((2048, 3), generator=gen, dtype=torch.float64).to(dev)
+        gov = compute_laminar_3d_vorticity_governor(a_rand, vel, nu=0.25, c4=1.0)
+        self.assertLess(float(gov["strain_curl_err"]), 1e-11)
+        self.assertGreaterEqual(float(gov["d_inv"].min().item()), -1e-9)
+        self.assertGreaterEqual(float(gov["v1_gap"].min().item()), -1e-8)
+        self.assertLess(float(gov["young_sos_err"]), 1e-10)
+        self.assertTrue(bool(gov["viscous_floor_ok"]))
+        self.assertTrue(bool(gov["krylov_bound_ok"]))
+        self.assertLess(float(gov["triad_err"]), 1e-11)
+        self.assertLess(float(gov["orth_err"]), 1e-11)
+        self.assertLess(float(gov["triple_err"]), 1e-11)
+        self.assertLess(float(gov["lamb_ellipse_rel_err"]), 1e-10)
+
+        # Beltrami helical lock witness: v || omega => X == 0
+        a_bel = torch.tensor([[0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]], dtype=torch.float64, device=dev)
+        self.assertTrue(bool(compute_laminar_3d_vorticity_governor(a_bel, torch.tensor([2.5, 0.0, 0.0], dtype=torch.float64, device=dev))["beltrami_locked"].item()))
+        self.assertFalse(bool(compute_laminar_3d_vorticity_governor(a_bel, torch.tensor([0.0, 2.5, 0.0], dtype=torch.float64, device=dev))["beltrami_locked"].item()))
+
+        # V2/V3 exact K = 512 chirality witness on A3mid
+        a_mid = torch.tensor([[2.0, 2.0, 0.0], [2.0, -1.0, 1.0], [0.0, 3.0, -1.0]], dtype=torch.float64, device=dev)
+        gov_mid = compute_laminar_3d_vorticity_governor(a_mid)
+        self.assertAlmostEqual(float(gov_mid["k_krylov"].item()), 512.0, delta=1e-9)
 
 
 if __name__ == "__main__":

@@ -23,7 +23,7 @@ from typing import Dict, Tuple
 import numpy as np
 import torch
 
-__version__ = "5.1.0"
+__version__ = "5.2.0"
 
 DEFAULT_RNG_STREAMS: Tuple[str, ...] = ("env", "agent_a", "agent_b", "audit", "sleep")
 EVAL_SPLIT_DOMAINS: Tuple[str, ...] = ("train", "calib", "val", "test")
@@ -82,9 +82,24 @@ class SplitStreamRNG:
         return {domain: _derive_seed(self.seed, f"split:{domain}") for domain in EVAL_SPLIT_DOMAINS}
 
 
+from holofield.spinor_math import (
+    cayley_fiber_rotor,
+    cayley_rotor_batch,
+    cayley_su2,
+    certify_productive_arbor_seed,
+    combinator_tesseract_vertices,
+    compute_laminar_3d_vorticity_governor,
+)
+
 __all__ = [
     "__version__",
     "DEFAULT_RNG_STREAMS",
     "EVAL_SPLIT_DOMAINS",
     "SplitStreamRNG",
+    "cayley_su2",
+    "cayley_rotor_batch",
+    "cayley_fiber_rotor",
+    "combinator_tesseract_vertices",
+    "certify_productive_arbor_seed",
+    "compute_laminar_3d_vorticity_governor",
 ]

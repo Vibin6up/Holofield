@@ -32,5 +32,6 @@ lean_lib HolofieldInvariants where
     `OzakiGramFreeGenomicTernaryAndGodement,
     `HypergridPascalGrayAndAnchoring,
     `HalfAddressZeroCarryAndPlasticitySafety,
-    `QuaternionicHopfMinCycAndFermatJetRing
+    `QuaternionicHopfMinCycAndFermatJetRing,
+    `BiphasicCombinatorTesseractAnd3DLaminarVorticity
   ]
