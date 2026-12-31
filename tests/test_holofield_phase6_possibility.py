@@ -1032,19 +1032,28 @@ class TestHolofieldPhase6Possibility(unittest.TestCase):
             compute_laminar_3d_vorticity_governor,
         )
 
-        self.assertEqual(holofield.__version__, "5.2.0")
+        self.assertEqual(holofield.__version__, "5.3.0")
         w_inf = torch.tensor([[1e20, 0.0, 0.0], [float("inf"), 0.0, 0.0]], dtype=torch.float64)
         self.assertTrue(bool(torch.isfinite(cayley_rotor_batch(w_inf)).all().item()))
         self.assertTrue(bool(torch.isfinite(cayley_fiber_rotor(torch.tensor([1e20, float("inf")], dtype=torch.float64))).all().item()))
         self.assertEqual(tuple(combinator_tesseract_vertices().shape), (16, 4))
         self.assertTrue(bool(certify_productive_arbor_seed(morphology="dendritic", depth=3)["certified_productive"]))
         self.assertFalse(bool(certify_productive_arbor_seed((("K", "x0"), "x1"))["certified_productive"]))
+        self.assertEqual(certify_productive_arbor_seed(term_tokens=("T", ("T", "S")))["morphology"], "non_productive")
+        self.assertEqual(certify_productive_arbor_seed(term_tokens=("T", "T", "S"))["morphology"], "non_productive")
         a_mid = torch.tensor([[2.0, 2.0, 0.0], [2.0, -1.0, 1.0], [0.0, 3.0, -1.0]], dtype=torch.float64)
         gov = compute_laminar_3d_vorticity_governor(a_mid, torch.tensor([1.0, 5.0, 5.0], dtype=torch.float64))
         self.assertAlmostEqual(float(gov["k_krylov"].item()), 512.0, delta=1e-9)
         self.assertTrue(bool(gov["krylov_bound_ok"]))
         self.assertTrue(bool(gov["viscous_floor_ok"]))
-        self.assertLess(float(gov["lamb_ellipse_rel_err"]), 1e-10)
+        self.assertLess(float(gov["lamb_ellipse_rel_err"]), 1e-12)
+        gov0 = compute_laminar_3d_vorticity_governor(
+            torch.zeros((1, 3), dtype=torch.float64),
+            torch.tensor([[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 8.0]]], dtype=torch.float64),
+            torch.tensor([[0.0, 0.0, 1.0]], dtype=torch.float64),
+            viscous_nu=0.5,
+        )
+        self.assertFalse(bool(gov0["viscous_absorption_ok"]))
 
     def test_q6_all_8_falsification_gates_pass(self) -> None:
         res = run_benchmark(n_seeds=10, dequant_audit=True)

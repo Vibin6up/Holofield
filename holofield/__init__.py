@@ -23,7 +23,7 @@ from typing import Dict, Tuple
 import numpy as np
 import torch
 
-__version__ = "5.2.0"
+__version__ = "5.3.0"
 
 DEFAULT_RNG_STREAMS: Tuple[str, ...] = ("env", "agent_a", "agent_b", "audit", "sleep")
 EVAL_SPLIT_DOMAINS: Tuple[str, ...] = ("train", "calib", "val", "test")
@@ -90,6 +90,12 @@ from holofield.spinor_math import (
     combinator_tesseract_vertices,
     compute_laminar_3d_vorticity_governor,
 )
+from holofield.spinor_muon import (
+    half_address_27_27_pack,
+    half_address_27_27_roundtrip,
+    half_address_27_27_tables,
+    half_address_27_27_unpack,
+)
 
 __all__ = [
     "__version__",
@@ -102,4 +108,8 @@ __all__ = [
     "combinator_tesseract_vertices",
     "certify_productive_arbor_seed",
     "compute_laminar_3d_vorticity_governor",
+    "half_address_27_27_tables",
+    "half_address_27_27_pack",
+    "half_address_27_27_unpack",
+    "half_address_27_27_roundtrip",
 ]

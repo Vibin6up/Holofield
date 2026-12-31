@@ -590,6 +590,10 @@ __all__ = [
     "gram_free_lie_preconditioner_step",
     "pack_base3_6tap_10bit",
     "unpack_base3_6tap_10bit",
+    "half_address_27_27_tables",
+    "half_address_27_27_pack",
+    "half_address_27_27_unpack",
+    "half_address_27_27_roundtrip",
     "odd_ternary_deadzone_snap",
     "expm_paterson_stockmeyer_packed",
     "cayley_retract_packed",
@@ -723,24 +727,69 @@ def gram_free_lie_preconditioner_step(
     return p_next.to(dtype=p_mat.dtype)
 
 
-def pack_base3_6tap_10bit(deltas: Tensor) -> Tensor:
+_HALF_ADDR_27_CACHE: Dict[Tuple[str, Optional[int]], Tuple[Tensor, Tensor]] = {}
+
+
+def half_address_27_27_tables(device: torch.device | str) -> Tuple[Tensor, Tensor]:
+    """Return cached per-device (pow3_i32, lut27_i32) tables for 27+27 base-3 split decoding."""
+    dev = torch.device(device)
+    key = (dev.type, dev.index)
+    hit = _HALF_ADDR_27_CACHE.get(key)
+    if hit is not None:
+        return hit
+    pow3 = torch.tensor([1, 3, 9], dtype=torch.int32, device=dev)
+    idx27 = torch.arange(27, dtype=torch.int32, device=dev)
+    lut27 = torch.stack([(idx27 % 3) - 1, ((idx27 // 3) % 3) - 1, ((idx27 // 9) % 3) - 1], dim=-1)
+    _HALF_ADDR_27_CACHE[key] = (pow3, lut27)
+    return pow3, lut27
+
+
+def half_address_27_27_pack(trits_6: Tensor) -> Tensor:
+    """Device-native 6-tap base-3 -> 10-bit code (lo + 27 * hi) with zero host syncs."""
+    pow3, _ = half_address_27_27_tables(trits_6.device)
+    t = (trits_6 + 1).clamp(0, 2).to(torch.int32)
+    lo = (t[..., :3] * pow3).sum(dim=-1)
+    hi = (t[..., 3:] * pow3).sum(dim=-1)
+    return (lo + 27 * hi).to(torch.int32)
+
+
+def half_address_27_27_unpack(codes: Tensor) -> Tensor:
+    """Device-native 10-bit code -> 6 ternary taps via cached 27+27 split LUT (zero host syncs)."""
+    _, lut27 = half_address_27_27_tables(codes.device)
+    c = codes.to(torch.int64).clamp(0, 728)
+    return torch.cat([lut27[c % 27], lut27[c // 27]], dim=-1)
+
+
+def half_address_27_27_roundtrip(trits_6: Tensor) -> Tuple[Tensor, Tensor]:
+    """Device-native 6-tap base-3 -> 10-bit -> 27+27 split LUT roundtrip (cached LUTs, zero .cpu())."""
+    packed = half_address_27_27_pack(trits_6)
+    rec = half_address_27_27_unpack(packed)
+    return packed, rec
+
+
+def pack_base3_6tap_10bit(deltas: Tensor, *, validate: bool = True) -> Tensor:
     """Losslessly pack 6 ternary synaptic deltas in {-1, 0, +1} into a 10-bit base-3 integer (< 729)."""
     d_i = deltas.to(dtype=torch.int64)
     if int(d_i.shape[-1]) != 6:
         raise ValueError(f"Expected trailing dimension 6 for base-3 packing, got {tuple(d_i.shape)}")
-    if bool(((d_i < -1) | (d_i > 1)).any().item()):
+    if validate and bool(((d_i < -1) | (d_i > 1)).any().item()):
         raise ValueError("Ternary deltas must lie strictly in {-1, 0, +1}")
-    pows = torch.tensor([1, 3, 9, 27, 81, 243], dtype=torch.int64, device=d_i.device)
-    return ((d_i + 1) * pows).sum(dim=-1)
+    pow3, _ = half_address_27_27_tables(d_i.device)
+    p3 = pow3.to(dtype=torch.int64)
+    t = d_i + 1
+    lo = (t[..., :3] * p3).sum(dim=-1)
+    hi = (t[..., 3:] * p3).sum(dim=-1)
+    return lo + 27 * hi
 
 
-def unpack_base3_6tap_10bit(codes: Tensor) -> Tensor:
-    """Inverse of pack_base3_6tap_10bit recovering exact 6-tap ternary deltas in {-1, 0, +1}."""
+def unpack_base3_6tap_10bit(codes: Tensor, *, validate: bool = True) -> Tensor:
+    """Inverse of pack_base3_6tap_10bit recovering exact 6-tap ternary deltas via cached 27+27 LUT."""
     c_i = codes.to(dtype=torch.int64)
-    if bool(((c_i < 0) | (c_i >= 729)).any().item()):
+    if validate and bool(((c_i < 0) | (c_i >= 729)).any().item()):
         raise ValueError("Base-3 6-tap codes must lie in [0, 728]")
-    pows = (1, 3, 9, 27, 81, 243)
-    return torch.stack([((c_i // p) % 3) - 1 for p in pows], dim=-1)
+    _, lut27 = half_address_27_27_tables(c_i.device)
+    lut64 = lut27.to(dtype=torch.int64)
+    return torch.cat([lut64[c_i % 27], lut64[c_i // 27]], dim=-1)
 
 
 def odd_ternary_deadzone_snap(delta: Tensor, tau: float) -> Tensor:

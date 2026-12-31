@@ -176,28 +176,53 @@ def _eval_q02_dequant(seed: int) -> Dict[str, float]:
     d_om_zero = torch.zeros((1,), dtype=torch.float64)
     u_0 = bridge.u_call_rl[0:1]
 
+    # Real computed sequential dephased Markov channel: T(q)_{ij} = |U(q)_{ij}|^2
+    def _markov_mat(q: torch.Tensor) -> torch.Tensor:
+        qq = q.reshape(4)
+        a = qq[0] * qq[0] + qq[3] * qq[3]
+        b = qq[1] * qq[1] + qq[2] * qq[2]
+        return torch.stack((torch.stack((a, b)), torch.stack((b, a))))
+
+    t_u0 = _markov_mat(u_0)
+    t_qx = _markov_mat(q_x)
+    t_qy = _markov_mat(q_y)
+    t_id = _markov_mat(q_id)
+    t_neg = _markov_mat(q_neg)
+    e0_mk = torch.tensor([1.0, 0.0], dtype=torch.float64)
+    mk_protos = [
+        t_u0 @ (t_qy @ (t_qx @ e0_mk)),
+        t_u0 @ (t_qx @ (t_qy @ e0_mk)),
+        t_u0 @ (t_id @ e0_mk),
+        t_u0 @ (t_neg @ e0_mk),
+    ]
+    markov_order_asym = float((mk_protos[0] - mk_protos[1]).abs().max().item())
+
     for t in range(n_trials):
         kind = t % 4  # 0: X*Y, 1: Y*X, 2: +I, 3: -I (2*pi spinor holonomy)
         noise = 0.08 * torch.randn((1, 4), generator=g, dtype=torch.float64)
         psi0 = q_id + noise
         psi0 = psi0 / psi0.norm(dim=-1, keepdim=True)
+        p0_mk = torch.stack((
+            psi0[0, 0] * psi0[0, 0] + psi0[0, 3] * psi0[0, 3],
+            psi0[0, 1] * psi0[0, 1] + psi0[0, 2] * psi0[0, 2],
+        ))
         # Full SU(2) unitary propagation routed through live BilateralCallosalBridge (zero hopf erasure!)
         if kind == 0:
             s_full = bridge.transport_su2(quat_mul(q_y, quat_mul(q_x, psi0)), d_om_zero, direction="r2l")
             s_ab = quat_mul(q_x, quat_mul(q_x, psi0))  # [U_i, U_j] == 0 abelian swap
-            s_mk = torch.tensor([[0.5, 0.5, 0.0, 0.0]], dtype=torch.float64) + 0.05 * noise
+            p_mk = t_u0 @ (t_qy @ (t_qx @ p0_mk))
         elif kind == 1:
             s_full = bridge.transport_su2(quat_mul(q_x, quat_mul(q_y, psi0)), d_om_zero, direction="r2l")
             s_ab = quat_mul(q_x, quat_mul(q_x, psi0))
-            s_mk = torch.tensor([[0.5, 0.5, 0.0, 0.0]], dtype=torch.float64) + 0.05 * noise
+            p_mk = t_u0 @ (t_qx @ (t_qy @ p0_mk))
         elif kind == 2:
             s_full = bridge.transport_su2(quat_mul(q_id, psi0), d_om_zero, direction="r2l")
             s_ab = quat_mul(q_id, psi0)
-            s_mk = torch.tensor([[1.0, 0.0, 0.0, 0.0]], dtype=torch.float64) + 0.05 * noise
+            p_mk = t_u0 @ (t_id @ p0_mk)
         else:
             s_full = bridge.transport_su2(quat_mul(q_neg, psi0), d_om_zero, direction="r2l")
             s_ab = quat_mul(q_id, psi0)  # abelian ignores Z_2 sign
-            s_mk = torch.tensor([[1.0, 0.0, 0.0, 0.0]], dtype=torch.float64) + 0.05 * noise
+            p_mk = t_u0 @ (t_neg @ p0_mk)
 
         # Transported sheaf prototypes for exact 4-way classification
         protos = [
@@ -214,8 +239,8 @@ def _eval_q02_dequant(seed: int) -> Dict[str, float]:
         dists_ab = [float((s_ab - p).norm().item()) for p in protos]
         hits_abelian += int(int(np.argmin(dists_ab)) == kind)
 
-        # Control 2: Pure Markov omega = 1 (symmetric probability transition forgets order & phase)
-        dists_mk = [float((s_mk - p).norm().item()) for p in protos]
+        # Control 2: Real computed Pure Markov dephased channel forgets order & phase
+        dists_mk = [float((p_mk - mp).norm().item()) for mp in mk_protos]
         hits_markov += int(int(np.argmin(dists_mk)) == kind)
 
         # Control 3: Hopf S^2 SO(3) quotient erases 2*pi spinor sign (+I vs -I) & U(1) fiber
@@ -256,6 +281,7 @@ def _eval_q02_dequant(seed: int) -> Dict[str, float]:
         "abelian_acc": hits_abelian / float(n_trials),
         "markov_acc": hits_markov / float(n_trials),
         "hopf_acc": hits_hopf / float(n_trials),
+        "markov_order_asym": markov_order_asym,
         "max_abs_qq": float(qq.abs().max().item()),
     }
 
@@ -1963,11 +1989,34 @@ def _eval_q21_biphasic_combinator_tesseract_arbor_and_3d_laminar_vorticity(seed:
     k_rep = certify_productive_arbor_seed((("K", "x0"), "x1"))
     if not (int(k_rep["w_slice"]) == 1 and not bool(k_rep["certified_productive"])):
         arbor_ok = 0.0
+    # Recursive CTerm AST checks: non-S-headed terms must be rejected as "non_productive"
+    if (
+        certify_productive_arbor_seed(term_tokens=("S", "T", "T"))["morphology"] != "dendritic"
+        or certify_productive_arbor_seed(term_tokens=(("S", "T"), "T"))["morphology"] != "dendritic"
+        or certify_productive_arbor_seed(term_tokens=("S", "T", "n"))["morphology"] != "axon"
+        or certify_productive_arbor_seed(term_tokens=("S", "T"))["morphology"] != "spiral"
+        or certify_productive_arbor_seed(term_tokens=("T", ("T", "S")))["morphology"] != "non_productive"
+        or certify_productive_arbor_seed(term_tokens=("T", "T", "S"))["morphology"] != "non_productive"
+        or bool(certify_productive_arbor_seed(term_tokens=("T", ("T", "S")))["certified_productive"])
+        or bool(certify_productive_arbor_seed(term_tokens=("T", "T", "S"))["certified_productive"])
+    ):
+        arbor_ok = 0.0
 
     # 3. 3D laminar vorticity, SOS Young viscous floor, eigenframe Krylov & Lamb-helicity ellipse
     grad_a = torch.randn((256, 3, 3), generator=gen, dtype=torch.float64)
     vel = torch.randn((256, 3), generator=gen, dtype=torch.float64)
     gov = compute_laminar_3d_vorticity_governor(grad_a, vel, nu=0.25, c4=1.0)
+    # v == 0 with large strain S >> nu * Z MUST fail viscous_absorption_ok
+    v_zero = torch.zeros((1, 3), dtype=torch.float64)
+    om_unit = torch.tensor([[0.0, 0.0, 1.0]], dtype=torch.float64)
+    s_big = torch.tensor([[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 8.0]]], dtype=torch.float64)
+    gov_zero = compute_laminar_3d_vorticity_governor(v_zero, s_big, om_unit, viscous_nu=0.5)
+    v0_guard_ok = 1.0 if (
+        float(gov_zero["energy_e"]) == 0.0
+        and not bool(gov_zero["viscous_absorption_ok"])
+        and float(gov_zero["recommended_damp_scale"]) < 1.0
+        and float(gov_zero["lamb_ellipse_rel_err"]) < 1e-12
+    ) else 0.0
     # Beltrami helical lock witness: v || omega => X == 0
     a_bel = torch.tensor([[0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]], dtype=torch.float64)
     u_par = torch.tensor([2.5, 0.0, 0.0], dtype=torch.float64)
@@ -1981,6 +2030,7 @@ def _eval_q21_biphasic_combinator_tesseract_arbor_and_3d_laminar_vorticity(seed:
         "arbor_ok": arbor_ok,
         "young_err": float(gov["young_sos_err"]),
         "visc_ok": 1.0 if bool(gov["viscous_floor_ok"]) else 0.0,
+        "v0_guard_ok": v0_guard_ok,
         "kry_ok": 1.0 if bool(gov["krylov_bound_ok"]) else 0.0,
         "triad_err": float(gov["triad_err"]),
         "ell_err": float(gov["lamb_ellipse_rel_err"]),
@@ -1991,7 +2041,7 @@ def _eval_q21_biphasic_combinator_tesseract_arbor_and_3d_laminar_vorticity(seed:
 def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, object]:
     seeds = list(LOCKED_EVAL_SEEDS_10[: max(1, min(10, int(n_seeds)))])
     q1_a, q1_c = [], []
-    q2_s, q2_ab, q2_mk, q2_hp, q2_qq = [], [], [], [], []
+    q2_s, q2_ab, q2_mk, q2_hp, q2_qq, q2_mk_asym = [], [], [], [], [], []
     q3_boost, q3_fa, q3_ood = [], [], []
     q4_v4, q4_v3 = [], []
     q5_bi, q5_sy = [], []
@@ -2023,6 +2073,7 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
         q2_mk.append(r2["markov_acc"])
         q2_hp.append(r2["hopf_acc"])
         q2_qq.append(r2["max_abs_qq"])
+        q2_mk_asym.append(r2["markov_order_asym"])
 
         r3 = _eval_q03_bac_priming(sd)
         q3_boost.append(r3["priming_boost"])
@@ -2094,8 +2145,9 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
         ),
         "Q-02": (
             (np.mean(q2_s) - max(np.mean(q2_ab), np.mean(q2_mk), np.mean(q2_hp))) >= 0.15
-            and max(q2_qq) <= 0.03,
-            f"SU(2)={np.mean(q2_s):.3f} vs ab={np.mean(q2_ab):.3f}/mk={np.mean(q2_mk):.3f}/hopf={np.mean(q2_hp):.3f}, max|QQ|={max(q2_qq):.2e}",
+            and max(q2_qq) <= 0.03
+            and max(q2_mk_asym) < 1e-12,
+            f"SU(2)={np.mean(q2_s):.3f} vs ab={np.mean(q2_ab):.3f}/mk={np.mean(q2_mk):.3f}/hopf={np.mean(q2_hp):.3f}, max|QQ|={max(q2_qq):.2e}, mk_asym={max(q2_mk_asym):.1e}",
         ),
         "Q-03": (
             np.mean(q3_boost) >= 0.10 and max(q3_fa) <= 0.01 and np.mean(q3_ood) >= 0.95,
@@ -2359,16 +2411,17 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
             and min(r["arbor_ok"] for r in q21_res) == 1.0
             and max(r["young_err"] for r in q21_res) < 1e-10
             and min(r["visc_ok"] for r in q21_res) == 1.0
+            and min(r["v0_guard_ok"] for r in q21_res) == 1.0
             and min(r["kry_ok"] for r in q21_res) == 1.0
             and max(r["triad_err"] for r in q21_res) < 1e-11
-            and max(r["ell_err"] for r in q21_res) < 1e-10
+            and max(r["ell_err"] for r in q21_res) < 1e-12
             and min(r["bel_ok"] for r in q21_res) == 1.0,
-            f"cay=ok, arbor=ok, young={max(r['young_err'] for r in q21_res):.1e}, visc=ok, kry=ok, ell={max(r['ell_err'] for r in q21_res):.1e}, bel=ok",
+            f"cay=ok, arbor=ok, young={max(r['young_err'] for r in q21_res):.1e}, visc=ok, v0=fail_closed, kry=ok, ell={max(r['ell_err'] for r in q21_res):.1e}, bel=ok",
         ),
     }
 
     all_pass = all(ok for ok, _ in gates.values())
-    print(f"=== Holofield v5.2 QCPF Phase 6 Benchmark ({len(seeds)} seeds, dequant={dequant_audit}) ===")
+    print(f"=== Holofield v5.3 QCPF Phase 6 Benchmark ({len(seeds)} seeds, dequant={dequant_audit}) ===")
     for gid, (ok, msg) in gates.items():
         status = "PASS" if ok else "FAIL"
         print(f"  [{status}] {gid}: {msg}")

@@ -102,23 +102,55 @@ class TestHolofieldLeanV4Invariants(unittest.TestCase):
             actual_sha = hashlib.sha256(cq.read_bytes()).hexdigest()
             self.assertNotEqual(actual_sha, lock["files"]["CnoidalQuadrature.lean"])
 
-            # 2. Banned placeholder / compiler-trust construct detection (incl. native_decide)
+            # 2. Banned placeholder / compiler-trust / comment-escape construct detection
             for label, snippet, extra_thm in (
                 ("native_decide", "\ntheorem planted_nd : 1 = 1 := by native_decide\n", ["planted_nd"]),
+                ("str_escape", '\ndef trap : String := "/-"\ntheorem planted_esc : 1 = 1 := by native_decide\n', ["planted_esc"]),
+                ("str_quote_escape", '\ndef trap2 : String := "-- \\" /- "\ntheorem planted_esc2 : True := by sorry\n', ["planted_esc2"]),
+                ("opaque", "\nopaque badOpaque : Nat\n", []),
                 ("#eval", "\n#eval 1 + 1\n", []),
+                ("elab", '\nelab "bad" : tactic => pure ()\n', []),
+                ("import Lean", "\nimport Lean\n", []),
+                ("macro_rules", "\nmacro_rules | `(1) => `(2)\n", []),
+                ("initialize", "\ninitialize pure ()\n", []),
                 ("local instance", "\nlocal instance : Inhabited Nat := ⟨0⟩\n", []),
                 ("attribute [instance]", "\nattribute [instance] Nat.instAdd\n", []),
+                ("unlocked theorem", "\n  @[simp] protected theorem sneaked_public : 1 = 1 := rfl\n", []),
             ):
                 mut_txt = orig + snippet
                 cq.write_text(mut_txt, encoding="utf-8")
-                tlock = json.loads((tmp / "SPEC_LOCK.json").read_text(encoding="utf-8"))
+                tlock = json.loads(json.dumps(lock))
                 tlock["files"]["CnoidalQuadrature.lean"] = hashlib.sha256(cq.read_bytes()).hexdigest()
                 if extra_thm:
                     tlock["theorems"]["CnoidalQuadrature.lean"] = tlock["theorems"]["CnoidalQuadrature.lean"] + extra_thm
                 (tmp / "SPEC_LOCK.json").write_text(json.dumps(tlock), encoding="utf-8")
                 bad_res = verify_spec_lock(lean_dir=tmp, require_theorems=True, require_olean=False, audit_axioms=False)
                 self.assertFalse(bad_res["ok"], f"Planted {label} unexpectedly passed!")
-                self.assertIn(label, str(bad_res["reason"]))
+                if label in ("str_escape", "str_quote_escape"):
+                    self.assertIn("banned construct", str(bad_res["reason"]))
+                else:
+                    self.assertIn(label, str(bad_res["reason"]))
+
+            # 2-meta. Tampered lakefile.lean must fail closed (meta_files SHA-256 + moreLeanArgs ban)
+            cq.write_text(orig, encoding="utf-8")
+            (tmp / "SPEC_LOCK.json").write_text(json.dumps(lock), encoding="utf-8")
+            lf_path = tmp / "lakefile.lean"
+            lf_orig = lf_path.read_text(encoding="utf-8")
+            lf_path.write_text(lf_orig + "\n-- tampered\n", encoding="utf-8")
+            lf_tamper = verify_spec_lock(lean_dir=tmp, require_theorems=True, require_olean=False, audit_axioms=False)
+            self.assertFalse(lf_tamper["ok"])
+            self.assertIn("lakefile.lean", str(lf_tamper["reason"]))
+
+            lf_more = lf_orig + '\ndef extra := "moreLeanArgs"\n'
+            lf_path.write_text(lf_more, encoding="utf-8")
+            mlock = json.loads(json.dumps(lock))
+            mlock["meta_files"]["lakefile.lean"] = hashlib.sha256(lf_path.read_bytes()).hexdigest()
+            (tmp / "SPEC_LOCK.json").write_text(json.dumps(mlock), encoding="utf-8")
+            lf_args_res = verify_spec_lock(lean_dir=tmp, require_theorems=True, require_olean=False, audit_axioms=False)
+            self.assertFalse(lf_args_res["ok"])
+            self.assertIn("moreLeanArgs", str(lf_args_res["reason"]))
+            lf_path.write_text(lf_orig, encoding="utf-8")
+            (tmp / "SPEC_LOCK.json").write_text(json.dumps(lock), encoding="utf-8")
 
             # 2a. Nested block comments mentioning banned tokens must NOT false-positive
             nested_ok_txt = orig + "\n/- outer /- native_decide sorry -/ still comment -/\n"
@@ -2702,6 +2734,14 @@ class TestHolofieldLeanV4Invariants(unittest.TestCase):
         k_rep = certify_productive_arbor_seed((("K", "x0"), "x1"))
         self.assertEqual(int(k_rep["w_slice"]), 1)
         self.assertFalse(bool(k_rep["certified_productive"]))
+        # Recursive CTerm AST classification (flat tuples folded left-associatively)
+        self.assertEqual(certify_productive_arbor_seed(term_tokens=("S", "T", "T"))["morphology"], "dendritic")
+        self.assertEqual(certify_productive_arbor_seed(term_tokens=(("S", "T"), "T"))["morphology"], "dendritic")
+        self.assertEqual(certify_productive_arbor_seed(term_tokens=("S", "T", "n"))["morphology"], "axon")
+        self.assertEqual(certify_productive_arbor_seed(term_tokens=("S", "T"))["morphology"], "spiral")
+        self.assertEqual(certify_productive_arbor_seed(term_tokens=("T", ("T", "S")))["morphology"], "non_productive")
+        self.assertEqual(certify_productive_arbor_seed(term_tokens=("T", "T", "S"))["morphology"], "non_productive")
+        self.assertFalse(bool(certify_productive_arbor_seed(term_tokens=("T", "T", "S"))["certified_productive"]))
 
         # 2. Pure polynomial SOS Young 3/4-1/4 & 3D viscous absorption barrier (4,096 draws)
         u_y = torch.rand((4096,), generator=gen, dtype=torch.float64).to(dev) * 5.0
@@ -2735,6 +2775,58 @@ class TestHolofieldLeanV4Invariants(unittest.TestCase):
         a_mid = torch.tensor([[2.0, 2.0, 0.0], [2.0, -1.0, 1.0], [0.0, 3.0, -1.0]], dtype=torch.float64, device=dev)
         gov_mid = compute_laminar_3d_vorticity_governor(a_mid)
         self.assertAlmostEqual(float(gov_mid["k_krylov"].item()), 512.0, delta=1e-9)
+
+        # v == 0 with large strain S >> nu * Z MUST fail viscous_absorption_ok
+        v_zero = torch.zeros((1, 3), dtype=torch.float64, device=dev)
+        om_unit = torch.tensor([[0.0, 0.0, 1.0]], dtype=torch.float64, device=dev)
+        s_big = torch.tensor([[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 8.0]]], dtype=torch.float64, device=dev)
+        gov0 = compute_laminar_3d_vorticity_governor(v_zero, s_big, om_unit, viscous_nu=0.5)
+        self.assertEqual(float(gov0["energy_e"]), 0.0)
+        self.assertGreater(float(gov0["stretching_s"]), float(gov0["viscous_nu"]) * float(gov0["enstrophy_z"]))
+        self.assertFalse(bool(gov0["viscous_absorption_ok"]))
+        self.assertLess(float(gov0["recommended_damp_scale"]), 1.0)
+        self.assertLess(float(gov0["lamb_ellipse_residual"]), 1e-12)
+
+    def test_25_full_stack_closed_loop_and_zero_timed_loop_item_syncs(self) -> None:
+        """Verify cached half-address 27+27 LUTs, full-stack benchmark & zero timed-loop .item() calls."""
+        import ast
+        from benchmarks.bench_holofield_full_stack import run_full_stack_holofield_benchmark
+        from holofield.spinor_muon import half_address_27_27_roundtrip, half_address_27_27_tables
+
+        t1 = half_address_27_27_tables("cpu")
+        t2 = half_address_27_27_tables("cpu")
+        self.assertIs(t1[0], t2[0])
+        self.assertIs(t1[1], t2[1])
+        trits = torch.randint(-1, 2, (256, 6), dtype=torch.int32)
+        _, rec = half_address_27_27_roundtrip(trits)
+        self.assertTrue(torch.equal(rec, trits))
+
+        rep = run_full_stack_holofield_benchmark(device="auto", quick=True)
+        self.assertTrue(rep["ok"], f"Full-stack Holofield benchmark failed: {rep}")
+        self.assertTrue(rep["chuklanov_controls"]["beats_all_3_controls"])
+        self.assertEqual(rep["nonfinite_ticks"], 0)
+        self.assertTrue(rep["half_addr_27_27_exact"])
+        self.assertTrue(rep["viscous_absorption_ok"])
+        self.assertLess(rep["cubature_84_deg7_rel_err"], 1e-12)
+
+        src = (REPO_ROOT / "benchmarks" / "bench_holofield_full_stack.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        timed_loops = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.For)
+            and isinstance(node.iter, ast.Call)
+            and isinstance(node.iter.func, ast.Name)
+            and node.iter.func.id == "range"
+            and len(node.iter.args) == 1
+            and isinstance(node.iter.args[0], ast.Name)
+            and node.iter.args[0].id == "n_ticks"
+        ]
+        self.assertEqual(len(timed_loops), 1)
+        item_calls = [
+            n for n in ast.walk(timed_loops[0])
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "item"
+        ]
+        self.assertEqual(len(item_calls), 0, "Timed GPU loop must contain zero .item() syncs!")
 
 
 if __name__ == "__main__":

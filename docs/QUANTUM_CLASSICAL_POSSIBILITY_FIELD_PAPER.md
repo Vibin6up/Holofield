@@ -18,7 +18,7 @@ limitations under the License.
 
 **Author:** Michael Rainwater  
 **Authoring Workspace:** [`Vibin6up/QCPF`](https://github.com/Vibin6up/QCPF) — Quantum–Classical Possibility Fields (Applied Implementation Workspace: `Vibin6up/Holofield`)  
-**Document Type:** Formal Unifying Theoretical Paper (Release `v2.2.0` — Final Pure-Kernel Formally Verified Theoretical Lock for `Holofield v4.0–v5.2`)  
+**Document Type:** Formal Unifying Theoretical Paper (Release `v2.3.0` — Adversarial Red-Team Hardened Pure-Kernel Theoretical Lock for `Holofield v4.0–v5.3`)  
 **Date:** December 30, 2026  
 **Parent Specifications:** [`../MISSION.md`](../MISSION.md) · [`../BLUEPRINT.md`](../BLUEPRINT.md) · [`../QUANTUM_HOLOFIELD_MASTER_BUILD.md`](../QUANTUM_HOLOFIELD_MASTER_BUILD.md)  
 **Epistemic Status:** Strictly functional mathematical unification and testable computational priors. Makes **zero** claims of machine consciousness and **zero** claims of unshielded macroscopic ionic qubits in wet biological cortex.  
@@ -508,7 +508,7 @@ To double effective brain capacity on consumer GPUs without degrading mathematic
 1. **2D Hypergrid `t1 + t2 - 1` Spanning-Tree Anchor Skeleton & Depth-2 `canonChain2` Recovery (Ciceksiz et al., `arXiv:2604.12641`; Dunn, 2026):** Induced-$V_2$-free bipartite saturation stops strictly at `t1 + t2 - 1` (`511` vs. `65,536` = **`128.3x` reduction** at `[256]x[256]`), supporting uniform depth-2 additive log-gain and non-Abelian `SU(2)` flat-gauge recovery without multi-hop `BF16` drift.
 2. **Pascal Lax Gray Shear & Zero-Shock Neurogenesis Stabilization (Bustillo Vazquez, `arXiv:2612.47110v1`):** Signed binomial inverse $P^{-1}[i,j] = (-1)^{i-j}\binom{i}{j}$ guarantees strict prefix invariance under `n -> m` growth (`0.0` retraining shock on leading coordinates) while remaining sensitive to causal stream ordering.
 3. **Clamped Lower-Triangular 3D PL Shear & Source-Positive DAG Wave-Fronts:** Division-free `clampR` shears form exact two-sided bijections with bounded collar displacement `[-r, r]`; strict depth descent blocks cycles and enforces associative wave-front schedule invariance.
-4. **Characteristic-2 Center-Collapse vs. Odd Mod-3 Ternary & `192 GiB` / `128 GiB` Unlocks:** Mod-2 collapses `tr(I_2) = 0` and all traceless `2x2` matrices onto a degenerate nilpotent cone whereas mod-3 preserves `tr(I_2) = 2 != 0`; `128 + 64 = 192 GiB` unlocks full `6 B/n` `NF4` `86.06B` with `44 GiB` headroom, and solo `128 GiB` fits `86.11B` Genomic-Ternary with `24 GiB` free.
+4. **Characteristic-2 Center-Collapse vs. Odd Mod-3 Ternary & `192 GiB` / `128 GiB` Unlocks:** Mod-2 collapses `tr(I_2) = 0` and all traceless `2x2` matrices onto a degenerate nilpotent cone whereas mod-3 preserves `tr(I_2) = 2 != 0`; `128 + 64 = 192 GiB` unlocks full `6 B/n` `NF4` `86.06B` with `44 GiB` headroom, and solo single-PC `128 GiB` (`1× 3090`, `20.5 GiB` VRAM = `1.375B` hot, `15.705B` warm cortical + `69.03B` cerebellum = **`92.10 GiB <= 93 GiB`**) fits `86.11B` Genomic-Ternary with **`~20 GiB` free headroom**.
 
 ### 6.14 Half-Address Zero-Carry Packing, Plasticity Safety, 84-Node `Δ_5` Cubature, Bilateral Quaternionic Hopf `S^4`, `MinCyc S^4` & Fermat-`65537` Jet-Ring (`Holofield v5.1` / `QCPF v2.1.0`)
 
@@ -748,11 +748,11 @@ This work builds directly on open research and clean-room conceptual foundations
   author      = {Rainwater, Michael},
   title       = {Biphasic Spinor--Soliton Possibility Fields: Unifying Classical Soliton Mechanics, Modular Cnoidal Gauge Forks, Open-Quantum Lindblad Collapse, and Bilateral Ephaptic Neurodynamics in Bounded-Memory Neural Networks},
   institution = {6upLabs / Vibin6up},
-  number      = {QCPF-v2.2.0},
+  number      = {QCPF-v2.3.0},
   year        = {2026},
   month       = dec,
-  note        = {GitHub Release v2.2.0; 27 zero-Mathlib, zero-native_decide Lean 4.14.0 modules (175 pure-kernel theorems) and 24 verification suites},
-  url         = {https://github.com/Vibin6up/QCPF/releases/tag/v2.2.0}
+  note        = {GitHub Release v5.3.0 (Holofield) / v2.3.0 (QCPF); 27 zero-Mathlib, zero-native_decide Lean 4.14.0 modules (175 pure-kernel theorems, adversarial red-team tightened, meta_files-locked), 21/21 Phase-6 gates, and unified full-stack benchmark},
+  url         = {https://github.com/Vibin6up/Holofield/releases/tag/v5.3.0}
 }
 ```
 

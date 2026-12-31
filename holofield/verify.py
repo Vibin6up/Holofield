@@ -953,15 +953,19 @@ BANNED_LEAN_TOKENS: Tuple[str, ...] = (
     "opaque",
     "elab",
     "macro",
+    "macro_rules",
     "syntax",
     "set_option",
     "partial",
+    "initialize",
+    "builtin_initialize",
 )
 
 BANNED_LEAN_PATTERNS: Tuple[Tuple[str, str], ...] = (
     ("local instance", r"\blocal\s+instance\b"),
     ("attribute [instance]", r"\battribute\s*\[\s*[^\]]*\binstance\b[^\]]*\]"),
     ("#eval", r"(?<![A-Za-z0-9_'])#eval\b"),
+    ("import Lean", r"\bimport\s+Lean\b"),
 )
 
 ALLOWED_LEAN_AXIOMS: frozenset[str] = frozenset({"propext", "Quot.sound", "Classical.choice"})
@@ -970,15 +974,33 @@ ALLOWED_LEAN_AXIOMS: frozenset[str] = frozenset({"propext", "Quot.sound", "Class
 def strip_lean_comments(txt: str) -> str:
     """Strip nested Lean 4 block comments (`/- ... -/`) and line comments (`-- ...`).
 
-    Raises ValueError on unclosed nested block comments.
+    Tracks double-quoted string literals (with backslash escapes) when outside comments
+    so tokens like `"-- \\" /- "` cannot bypass comment stripping.
+    Raises ValueError on unclosed string literals or unclosed nested block comments.
     """
     out: List[str] = []
     i = 0
     n = len(txt)
     depth = 0
+    in_str = False
     while i < n:
+        if in_str:
+            ch = txt[i]
+            if ch == "\\" and i + 1 < n:
+                out.append(txt[i : i + 2])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            out.append(ch)
+            i += 1
+            continue
         ch2 = txt[i : i + 2]
-        if ch2 == "/-":
+        if depth == 0 and txt[i] == '"':
+            in_str = True
+            out.append('"')
+            i += 1
+        elif ch2 == "/-":
             depth += 1
             i += 2
         elif ch2 == "-/" and depth > 0:
@@ -996,6 +1018,8 @@ def strip_lean_comments(txt: str) -> str:
             if txt[i] == "\n":
                 out.append("\n")
             i += 1
+    if in_str:
+        raise ValueError("unclosed string literal")
     if depth != 0:
         raise ValueError("unclosed nested block comment '/-'")
     return "".join(out)
@@ -1113,15 +1137,43 @@ def verify_spec_lock(
         lake_roots = _extract_lakefile_roots(target_dir)
     except ValueError as exc:
         return {"ok": False, "reason": f"invalid lakefile.lean: {exc}"}
-    if lake_roots:
-        if len(lake_roots) != len(set(lake_roots)):
-            return {"ok": False, "reason": "duplicate entries in lakefile.lean roots"}
-        expected_roots = {fn.replace(".lean", "") for fn in files_map.keys()}
-        if set(lake_roots) != expected_roots:
-            return {
-                "ok": False,
-                "reason": f"lakefile roots mismatch: extra={sorted(set(lake_roots) - expected_roots)} missing={sorted(expected_roots - set(lake_roots))}",
-            }
+    if not lake_roots:
+        return {"ok": False, "reason": "lakefile.lean missing or defines no roots"}
+    if len(lake_roots) != len(set(lake_roots)):
+        return {"ok": False, "reason": "duplicate entries in lakefile.lean roots"}
+    expected_roots = {fn.replace(".lean", "") for fn in files_map.keys()}
+    if set(lake_roots) != expected_roots:
+        return {
+            "ok": False,
+            "reason": f"lakefile roots mismatch: extra={sorted(set(lake_roots) - expected_roots)} missing={sorted(expected_roots - set(lake_roots))}",
+        }
+
+    meta_files = lock.get("meta_files", {})
+    if not isinstance(meta_files, dict):
+        return {"ok": False, "reason": "invalid meta_files in SPEC_LOCK.json"}
+    for meta_name in ("lakefile.lean", "lean-toolchain"):
+        if meta_name not in meta_files:
+            return {"ok": False, "reason": f"missing meta_files entry for {meta_name}"}
+        mp = target_dir / meta_name
+        if not mp.exists():
+            return {"ok": False, "reason": f"missing {meta_name}"}
+        actual_meta_sha = hashlib.sha256(mp.read_bytes()).hexdigest()
+        if actual_meta_sha != meta_files[meta_name]:
+            return {"ok": False, "reason": f"SHA-256 mismatch on {meta_name}"}
+
+    lf_path = target_dir / "lakefile.lean"
+    try:
+        lf_code = strip_lean_comments(lf_path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        return {"ok": False, "reason": f"{exc} in lakefile.lean"}
+    for banned in BANNED_LEAN_TOKENS:
+        if re.search(rf"\b{re.escape(banned)}\b", lf_code):
+            return {"ok": False, "reason": f"banned construct '{banned}' in lakefile.lean"}
+    for label, pat in BANNED_LEAN_PATTERNS:
+        if re.search(pat, lf_code):
+            return {"ok": False, "reason": f"banned construct '{label}' in lakefile.lean"}
+    if re.search(r"\bmoreLeanArgs\b", lf_code):
+        return {"ok": False, "reason": "banned construct 'moreLeanArgs' in lakefile.lean"}
 
     total_theorems = 0
     for fname, expected_sha in files_map.items():
@@ -1148,7 +1200,10 @@ def verify_spec_lock(
                 if not re.search(rf"\btheorem\s+{re.escape(tname)}\b", code_only):
                     return {"ok": False, "reason": f"missing theorem '{tname}' in {fname}"}
                 total_theorems += 1
-            public_thms = re.findall(r"(?m)^(?!\s*private\b)[^\n]*?\btheorem\s+([A-Za-z0-9_']+)\b", code_only)
+            public_thms = re.findall(
+                r"(?m)^\s*(?:@\[[^\]]*\]\s*)*(?:protected\s+)?theorem\s+([A-Za-z0-9_']+)\b",
+                code_only,
+            )
             extra = sorted(set(public_thms) - set(expected_thms))
             if extra:
                 return {"ok": False, "reason": f"unlocked theorem(s) {extra} in {fname}"}

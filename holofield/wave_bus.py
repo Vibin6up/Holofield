@@ -2605,13 +2605,21 @@ def real_branch_transport_merge(
     }
 
 
+_SIMPLEX5_CUB84_CACHE: Dict[Tuple[str, torch.dtype, str, Optional[int]], Tuple[Tensor, Tensor]] = {}
+
+
 def _simplex5_cubature84_nodes(
     *,
     coords: Literal["barycentric", "odd_lattice"] = "barycentric",
     dtype: torch.dtype = torch.float64,
     device: torch.device | str = "cpu",
 ) -> Tuple[Tensor, Tensor]:
-    """Generate the 84 nodes (1+6+21+56 <= 3*32 CUDA warps) and exact degree-7 Delta_5 weights."""
+    """Generate/cache the 84 nodes (1+6+21+56 <= 3*32 CUDA warps) and exact degree-7 Delta_5 weights."""
+    dev = torch.device(device)
+    key = (coords, dtype, dev.type, dev.index)
+    hit = _SIMPLEX5_CUB84_CACHE.get(key)
+    if hit is not None:
+        return hit
     c_coeffs = (-220.0, 66.0, -12.0, 1.0)
     denom_exact = float(64 * math.factorial(12))
     nodes: List[List[float]] = []
@@ -2635,10 +2643,12 @@ def _simplex5_cubature84_nodes(
 
     for d_ord in range(4):
         _gen(d_ord, 0, [], d_ord)
-    return (
-        torch.tensor(nodes, dtype=dtype, device=device),
-        torch.tensor(weights, dtype=dtype, device=device),
+    pair = (
+        torch.tensor(nodes, dtype=dtype, device=dev),
+        torch.tensor(weights, dtype=dtype, device=dev),
     )
+    _SIMPLEX5_CUB84_CACHE[key] = pair
+    return pair
 
 
 def simplex5_cubature84(
