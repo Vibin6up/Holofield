@@ -25,7 +25,7 @@ All code here is implemented clean-room from first principles in pure PyTorch (C
 from __future__ import annotations
 
 import math
-from typing import Iterable, Literal, Optional, Sequence
+from typing import Callable, Dict, Iterable, List, Literal, Optional, Sequence
 
 import torch
 import torch.nn as nn
@@ -598,6 +598,13 @@ __all__ = [
     "SpinorMuon",
     "higham_coupled_ns_inv_sqrt",
     "mp2s_half_power_step",
+    "start_frozen_regulated_adapter_step",
+    "fp_resolvent_solve",
+    "fp_resolvent_implicit_grad",
+    "check_int8_int32_l1_overflow_guard",
+    "offset_balanced_unsigned_ternary_gemm",
+    "modular_right_inverse_mod_p",
+    "certify_modular_right_inverse",
 ]
 
 
@@ -833,3 +840,248 @@ def mp2s_half_power_step(
     if stochastic_round_bf16:
         return philox_stochastic_round_bf16(w_next, seed=philox_seed, step=philox_step)
     return w_next.to(dtype=orig_dtype)
+
+
+def start_frozen_regulated_adapter_step(
+    core_update: Tensor,
+    counterterm: Tensor,
+    *,
+    eta: float = 1e-6,
+    transport_fn: Optional[Callable[[Tensor, float], Tensor]] = None,
+) -> Dict[str, Tensor]:
+    """Start-Frozen regulated-adapter parity guard.
+
+    Ensures counterterm subtractions share the exact regulated transport T_eta used on the
+    plastic core update so no phantom -C unlearning drift leaks through.
+    """
+    e = float(eta)
+    t_fn = (lambda z, eps: z / (1.0 + float(eps))) if transport_fn is None else transport_fn
+    if e == 0.0:
+        reg_u = t_fn(core_update, 0.0)
+        return {
+            "regulated_update": reg_u,
+            "unregulated_update": reg_u,
+            "target_t0": reg_u,
+            "phantom_drift": torch.zeros_like(reg_u),
+        }
+    scaled_c = counterterm / e
+    regulated_diff = t_fn(scaled_c + core_update, e) - t_fn(scaled_c, e)
+    unregulated_diff = t_fn(scaled_c + core_update, e) - t_fn(scaled_c, 0.0)
+    target_t0 = t_fn(core_update, 0.0)
+    return {
+        "regulated_update": regulated_diff,
+        "unregulated_update": unregulated_diff,
+        "target_t0": target_t0,
+        "phantom_drift": unregulated_diff - target_t0,
+    }
+
+
+def fp_resolvent_solve(a_mat: Tensor, *, cube_zero: bool = False) -> Tensor:
+    """Compute resolvent Y = (I + A)^{-1}, or exact I - A + A^2 when cube_zero=True (A^3 = 0)."""
+    d = int(a_mat.shape[-1])
+    eye = torch.eye(d, dtype=a_mat.dtype, device=a_mat.device).expand_as(a_mat)
+    if cube_zero:
+        return eye - a_mat + torch.matmul(a_mat, a_mat)
+    return torch.linalg.solve(eye + a_mat, eye)
+
+
+def fp_resolvent_implicit_grad(y_resolvent: Tensor, da: Tensor) -> Tensor:
+    """h^2 != 0-tolerant two-sided implicit fixed-point gradient: dy = -y @ da @ y."""
+    return -torch.matmul(torch.matmul(y_resolvent, da), y_resolvent)
+
+
+def check_int8_int32_l1_overflow_guard(
+    w_int: Tensor,
+    *,
+    x_max: int = 256,
+    bias_max: int = 256,
+    max_macs: int = 16384,
+    strict: bool = False,
+) -> Dict[str, object]:
+    """Pre-accumulation INT8 -> INT32 L1 overflow guard (16,384 MACs before flush)."""
+    int32_max = (1 << 31) - 1
+    w_abs = w_int.to(dtype=torch.int64).abs()
+    col_l1 = w_abs.sum(dim=-1)
+    max_row_l1 = int(col_l1.max().item()) if col_l1.numel() > 0 else 0
+    max_mac_bound = int(bias_max) + max_row_l1 * int(x_max)
+    worst_16k_bound = int(bias_max) + int(max_macs) * 128 * int(x_max)
+    safe = (max_mac_bound < int32_max) and (worst_16k_bound < int32_max)
+    if strict and not safe:
+        raise OverflowError(
+            f"INT32 L1 overflow guard failed: bound={max_mac_bound}, worst_16k={worst_16k_bound}, max={int32_max}"
+        )
+    return {
+        "safe": safe,
+        "max_row_l1": max_row_l1,
+        "max_mac_bound": max_mac_bound,
+        "worst_16k_bound": worst_16k_bound,
+        "int32_max": int32_max,
+    }
+
+
+def offset_balanced_unsigned_ternary_gemm(
+    w_ternary: Tensor,
+    x_int: Tensor,
+    *,
+    slice_cols: int = 36,
+) -> Tensor:
+    """Offset-balanced unsigned {0, 1, 2} ternary GEMM with <=36-column suffix-checkpoint fold."""
+    w_i = w_ternary.to(dtype=torch.int64)
+    x_i = x_int.to(dtype=torch.int64)
+    cols = int(w_i.shape[-1])
+    step = max(1, min(36, int(slice_cols)))
+    w_u = w_i + 1
+    if x_i.ndim == 1:
+        acc = torch.zeros((w_i.shape[0],), dtype=torch.int64, device=w_i.device)
+        x_sum = torch.zeros((), dtype=torch.int64, device=w_i.device)
+        for end in range(cols, 0, -step):
+            start = max(0, end - step)
+            acc = acc + torch.matmul(w_u[:, start:end], x_i[start:end])
+            x_sum = x_sum + x_i[start:end].sum()
+        return acc - x_sum
+    acc = torch.zeros((w_i.shape[0], x_i.shape[1]), dtype=torch.int64, device=w_i.device)
+    x_sum = torch.zeros((1, x_i.shape[1]), dtype=torch.int64, device=w_i.device)
+    for end in range(cols, 0, -step):
+        start = max(0, end - step)
+        acc = acc + torch.matmul(w_u[:, start:end], x_i[start:end, :])
+        x_sum = x_sum + x_i[start:end, :].sum(dim=0, keepdim=True)
+    return acc - x_sum
+
+
+def _to_int_matrix(mat: Tensor | Sequence[Sequence[int]]) -> List[List[int]]:
+    if isinstance(mat, Tensor):
+        return [[int(v) for v in row] for row in mat.detach().cpu().to(dtype=torch.int64).tolist()]
+    return [[int(v) for v in row] for row in mat]
+
+
+def modular_right_inverse_mod_p(
+    a_mat: Tensor | Sequence[Sequence[int]],
+    p: int = 257,
+) -> List[List[int]]:
+    """Compute right inverse B (n x m) with A @ B == I_m (mod p) via pure integer Gauss-Jordan."""
+    p_mod = int(p)
+    if p_mod < 2:
+        raise ValueError(f"Modulus p must be >= 2, got {p}")
+    a_rows = _to_int_matrix(a_mat)
+    m = len(a_rows)
+    if m == 0:
+        return []
+    n = len(a_rows[0])
+    if n < m or any(len(r) != n for r in a_rows):
+        raise ValueError(f"Expected rectangular m x n matrix with m <= n, got {m} x {n}")
+    # Work on A^T (n x m) or row-reduce A directly by finding m pivot columns
+    a_red = [[x % p_mod for x in row] for row in a_rows]
+    aug = [a_red[i] + [1 if i == j else 0 for j in range(m)] for i in range(m)]
+    piv_cols: List[int] = []
+    used_cols: set[int] = set()
+    for r_i in range(m):
+        piv_c: Optional[int] = None
+        piv_r: Optional[int] = None
+        for c in range(n):
+            if c in used_cols:
+                continue
+            for rr in range(r_i, m):
+                val = aug[rr][c]
+                if val != 0 and math.gcd(val, p_mod) == 1:
+                    piv_c = c
+                    piv_r = rr
+                    break
+            if piv_c is not None:
+                break
+        if piv_c is None or piv_r is None:
+            raise ValueError(f"Matrix is not full row rank modulo {p_mod}")
+        aug[r_i], aug[piv_r] = aug[piv_r], aug[r_i]
+        inv_p = pow(aug[r_i][piv_c], -1, p_mod)
+        aug[r_i] = [(v * inv_p) % p_mod for v in aug[r_i]]
+        for rr in range(m):
+            if rr != r_i and aug[rr][piv_c] != 0:
+                fac = aug[rr][piv_c]
+                aug[rr] = [(aug[rr][c] - fac * aug[r_i][c]) % p_mod for c in range(n + m)]
+        piv_cols.append(piv_c)
+        used_cols.add(piv_c)
+    b_out = [[0 for _ in range(m)] for _ in range(n)]
+    for i, c in enumerate(piv_cols):
+        for j in range(m):
+            b_out[c][j] = aug[i][n + j]
+    return b_out
+
+
+def certify_modular_right_inverse(
+    a_mat: Tensor | Sequence[Sequence[int]],
+    b_mat: Optional[Tensor | Sequence[Sequence[int]]] = None,
+    p: int = 257,
+) -> Dict[str, object]:
+    """Base-2^32 packed integer modular right-inverse rank certificate (0 FP64 SVD).
+
+    Verifies A' B' == I_m + p Q row-by-row over exact Python integers with zero-carry
+    limb guard n * (p - 1)^2 < 2^32.
+    """
+    p_mod = int(p)
+    base_l0 = 1 << 32
+    a_rows = _to_int_matrix(a_mat)
+    m = len(a_rows)
+    n = len(a_rows[0]) if m > 0 else 0
+    if m == 0 or n < m or any(len(r) != n for r in a_rows):
+        return {
+            "certified": False,
+            "m": m,
+            "n": n,
+            "p": p_mod,
+            "base": base_l0,
+            "zero_carry_safe": False,
+            "b_mod_p": [],
+            "b_packed": [],
+            "lhs_rows": [],
+            "rhs_rows": [],
+        }
+    a_red = [[x % p_mod for x in row] for row in a_rows]
+    if b_mat is None:
+        b_red = modular_right_inverse_mod_p(a_red, p=p_mod)
+    else:
+        b_raw = _to_int_matrix(b_mat)
+        if len(b_raw) != n or any(len(r) != m for r in b_raw):
+            return {
+                "certified": False,
+                "m": m,
+                "n": n,
+                "p": p_mod,
+                "base": base_l0,
+                "zero_carry_safe": False,
+                "b_mod_p": [],
+                "b_packed": [],
+                "lhs_rows": [],
+                "rhs_rows": [],
+            }
+        b_red = [[x % p_mod for x in row] for row in b_raw]
+    zero_carry_safe = (n * (p_mod - 1) * (p_mod - 1)) < base_l0
+    b_pack = [sum(b_red[k][j] * (base_l0 ** j) for j in range(m)) for k in range(n)]
+    lhs_rows: List[int] = []
+    rhs_rows: List[int] = []
+    all_ok = zero_carry_safe
+    for i in range(m):
+        lhs = sum(a_red[i][k] * b_pack[k] for k in range(n))
+        q_row: List[int] = []
+        for j in range(m):
+            dot_ij = sum(a_red[i][k] * b_red[k][j] for k in range(n))
+            target = 1 if i == j else 0
+            diff = dot_ij - target
+            if diff < 0 or (diff % p_mod) != 0:
+                all_ok = False
+            q_row.append(diff // p_mod)
+        rhs = (base_l0 ** i) + p_mod * sum(q_row[j] * (base_l0 ** j) for j in range(m))
+        lhs_rows.append(lhs)
+        rhs_rows.append(rhs)
+        if lhs != rhs:
+            all_ok = False
+    return {
+        "certified": all_ok,
+        "m": m,
+        "n": n,
+        "p": p_mod,
+        "base": base_l0,
+        "zero_carry_safe": zero_carry_safe,
+        "b_mod_p": b_red,
+        "b_packed": b_pack,
+        "lhs_rows": lhs_rows,
+        "rhs_rows": rhs_rows,
+    }

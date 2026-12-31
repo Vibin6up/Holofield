@@ -34,9 +34,13 @@ from torch import Tensor
 from holofield.evidence_ledger import EpistemicQuestion, EvidenceLedger
 from holofield.neuromodulation import transverse_born_steer, transverse_steering_cmi_bits
 from holofield.wave_bus import (
+    augmentation_ideal_vacuum_guard,
     naturality_prism_predict,
     naturality_prism_split_defect,
     pack_maybe_spinor_sparse,
+    real_branch_transport_merge,
+    simplex5_cubature84,
+    transport_branch_to_base_b0,
     unpack_maybe_spinor_sparse,
 )
 from holofield.spinor_math import (
@@ -52,6 +56,7 @@ from holofield.spinor_math import (
     poincare_to_su2_cayley,
     quat_conj,
     quat_mul,
+    quaternionic_hopf_s4,
     su2_to_poincare_cayley,
 )
 
@@ -1062,6 +1067,11 @@ __all__ = [
     "unpack_maybe_spinor_sparse",
     "naturality_prism_predict",
     "naturality_prism_split_defect",
+    "augmentation_ideal_vacuum_guard",
+    "transport_branch_to_base_b0",
+    "real_branch_transport_merge",
+    "simplex5_cubature84",
+    "quaternionic_hopf_s4",
 ]
 
 

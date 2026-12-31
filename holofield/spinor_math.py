@@ -822,6 +822,10 @@ __all__ = [
     "clamped_pl_shear_3d",
     "clamped_pl_unshear_3d",
     "char2_center_collapse_vs_ternary_diagnostic",
+    "quaternionic_hopf_s4",
+    "poincare_mincyc_s4",
+    "witt_double_shear",
+    "adjugate_route",
 ]
 
 
@@ -1403,3 +1407,93 @@ def char2_center_collapse_vs_ternary_diagnostic(
         "all_traceless_collapsed_mod2": nilpotent_hits == total_traceless,
         "koszul_parity_involution_ok": koszul_involution_ok,
     }
+
+
+def quaternionic_hopf_s4(
+    psi_l: Tensor,
+    psi_r: Tensor,
+    *,
+    eps: float = 1e-12,
+) -> Tensor:
+    """Zero-SFU bilateral quaternionic Hopf S^3_L x S^3_R -> S^4 readout (1 div, 0 SFUs).
+
+    Maps (psi_l, psi_r) -> (2 * conj(psi_l) * psi_r, phi_l - phi_r) / (phi_l + phi_r),
+    which is invariant under diagonal left-SU(2) drift (g * psi_l, g * psi_r) and retains
+    the relative Z_2 spinor sign (psi_l, -psi_r) -> (-v4, x5).
+    """
+    phi_l = (psi_l * psi_l).sum(dim=-1, keepdim=True)
+    phi_r = (psi_r * psi_r).sum(dim=-1, keepdim=True)
+    inv_d = 1.0 / (phi_l + phi_r).clamp_min(float(eps))
+    v4 = 2.0 * quat_mul(quat_conj(psi_l), psi_r)
+    x5 = phi_l - phi_r
+    return torch.cat((v4, x5), dim=-1) * inv_d
+
+
+def poincare_mincyc_s4(u: Tensor, t: Tensor | float) -> Tensor:
+    """Zero-SFU rational Poincare-ball MinCyc S^4 loop map D^3 x R -> S^4 (1 div, 0 SFUs).
+
+    Pins boundary points ||u|| == 1 to the single north pole (0, 0, 0, 0, 1) across all
+    loop phases t, eliminating factor-of-2 Bott doubling.
+    """
+    if int(u.shape[-1]) != 3:
+        raise ValueError(f"Expected trailing dimension 3 for Poincare ball u, got {tuple(u.shape)}")
+    u2 = (u * u).sum(dim=-1, keepdim=True)
+    t_ten = torch.as_tensor(t, dtype=u.dtype, device=u.device)
+    if t_ten.ndim == u.ndim - 1:
+        t_ten = t_ten.unsqueeze(-1)
+    t_ten = t_ten.expand(u2.shape)
+    a = 1.0 - u2
+    b = 1.0 + u2
+    t2 = t_ten * t_ten
+    a2 = a * a
+    b2 = b * b
+    inv_d = 1.0 / ((1.0 + t2) * b2)
+    c0 = 2.0 * t_ten * a * b
+    c_vec = 4.0 * t2 * a * u
+    c4 = b2 + t2 * (b2 - 2.0 * a2)
+    return torch.cat((c0, c_vec, c4), dim=-1) * inv_d
+
+
+def witt_double_shear(
+    x: Tensor,
+    y: Tensor,
+    z: Tensor,
+    b: Tensor,
+) -> Tuple[Tensor, Tensor, Tensor]:
+    """Zero-SFU orthogonal polynomial Witt double-shear preserving 2xy + ||z||^2.
+
+    Returns (x, y + b^T z - 0.5 ||b||^2 x, z - b x).
+    """
+    if z.ndim == 0:
+        b_sq = b * b
+        bt_z = b * z
+        return x, y + bt_z - 0.5 * b_sq * x, z - b * x
+    if x.ndim == z.ndim and int(x.shape[-1]) == 1:
+        bt_z = (b * z).sum(dim=-1, keepdim=True)
+        b_sq = (b * b).sum(dim=-1, keepdim=True)
+        return x, y + bt_z - 0.5 * b_sq * x, z - b * x
+    if x.ndim == z.ndim - 1:
+        bt_z = (b * z).sum(dim=-1)
+        b_sq = (b * b).sum(dim=-1)
+        return x, y + bt_z - 0.5 * b_sq * x, z - b * x.unsqueeze(-1)
+    raise ValueError(
+        f"Incompatible shapes for witt_double_shear: x={tuple(x.shape)}, y={tuple(y.shape)}, z={tuple(z.shape)}, b={tuple(b.shape)}"
+    )
+
+
+def adjugate_route(mat2x2: Tensor, v: Tensor) -> Tensor:
+    """Division-free 2x2 adjugate routing (0 NaNs on rank-deficient batches).
+
+    Satisfies adjugate_route(M, M @ v) == det(M)[..., None] * v.
+    """
+    if tuple(int(s) for s in mat2x2.shape[-2:]) != (2, 2):
+        raise ValueError(f"Expected trailing (2, 2) matrix, got {tuple(mat2x2.shape)}")
+    if int(v.shape[-1]) != 2:
+        raise ValueError(f"Expected trailing dimension 2 vector, got {tuple(v.shape)}")
+    a = mat2x2[..., 0, 0]
+    b = mat2x2[..., 0, 1]
+    c = mat2x2[..., 1, 0]
+    d = mat2x2[..., 1, 1]
+    v0 = v[..., 0]
+    v1 = v[..., 1]
+    return torch.stack((d * v0 - b * v1, -c * v0 + a * v1), dim=-1)

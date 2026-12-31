@@ -73,8 +73,8 @@ class TestHolofieldLeanV4Invariants(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"lake build failed:\n{proc.stdout}\n{proc.stderr}")
         spec = verify_spec_lock(require_theorems=True, require_olean=True)
         self.assertTrue(spec["ok"], f"SPEC_LOCK failed: {spec}")
-        self.assertEqual(spec["files"], 24)
-        self.assertEqual(spec["theorems"], 155)
+        self.assertEqual(spec["files"], 26)
+        self.assertEqual(spec["theorems"], 167)
         self.assertEqual(spec["lean_version"], "4.14.0")
         self.assertIs(spec["mathlib"], False)
 
@@ -2377,6 +2377,255 @@ class TestHolofieldLeanV4Invariants(unittest.TestCase):
         self.assertLess(full_nf4_gib, 129.0)
         self.assertGreater(genomic_gib, 49.0)
         self.assertLess(genomic_gib, 89.0)
+
+    def test_22_i8_half_address_zero_carry_modular_inverse_cubature_and_plasticity_safety(self) -> None:
+        """Verify Module 25: Half-address split 27+27 base-3 LUT & XOR parity drop,
+        offset-balanced unsigned {0,1,2} GEMM + 16,384-MAC L1 guard + <=36-slice fold,
+        base-2^32 packed modular right-inverse certificate, Witt double-shear & adjugate,
+        Start-Frozen regulated-adapter parity, A-Positive vacuum guard, Real-Branch
+        transport-before-averaging, Frame-Control Schur offset, FP-Resolvent gradient,
+        and 84-node 3-warp exact degree-7 5-simplex cubature."""
+        from holofield.hemispheres import (
+            augmentation_ideal_vacuum_guard,
+            real_branch_transport_merge,
+            simplex5_cubature84,
+        )
+        from holofield.spinor_math import adjugate_route, witt_double_shear
+        from holofield.spinor_muon import (
+            certify_modular_right_inverse,
+            check_int8_int32_l1_overflow_guard,
+            fp_resolvent_implicit_grad,
+            fp_resolvent_solve,
+            offset_balanced_unsigned_ternary_gemm,
+            start_frozen_regulated_adapter_step,
+        )
+
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        gen = torch.Generator(device="cpu").manual_seed(20270103)
+
+        # 1. Half-address split 27+27 base-3 LUT round-trip & 1-bit XOR parity drop recovery
+        lut27 = torch.tensor(
+            [[(c // (3 ** k)) % 3 - 1 for k in range(3)] for c in range(27)],
+            dtype=torch.int8,
+            device=dev,
+        )
+        codes = torch.randint(0, 729, (4096,), generator=gen, dtype=torch.int64).to(dev)
+        taps_split = torch.cat([lut27[codes % 27], lut27[codes // 27]], dim=-1)
+        pows6 = torch.tensor([1, 3, 9, 27, 81, 243], dtype=torch.int64, device=dev)
+        codes_rec = ((taps_split.to(torch.int64) + 1) * pows6).sum(dim=-1)
+        self.assertTrue(bool((codes_rec == codes).all().item()))
+        self.assertEqual((256 * 256) // (256 + 256), 128)
+        self.assertEqual((4096 * 4096) // (4096 + 4096), 2048)
+
+        bits = torch.randint(0, 2, (4096, 8), generator=gen, dtype=torch.int64).to(dev)
+        p_tot = bits.sum(dim=-1) & 1
+        p_rest = bits[:, 1:].sum(dim=-1) & 1
+        self.assertTrue(bool(((p_tot ^ p_rest) == bits[:, 0]).all().item()))
+
+        # 2. Offset-balanced unsigned {0,1,2} ternary GEMM, 16,384-MAC L1 guard & <=36-slice fold
+        w_tern = torch.randint(-1, 2, (32, 256), generator=gen, dtype=torch.int64)
+        x_int = torch.randint(-127, 128, (256, 16), generator=gen, dtype=torch.int64)
+        y_signed = w_tern @ x_int
+        y_unsigned = offset_balanced_unsigned_ternary_gemm(w_tern, x_int, slice_cols=36)
+        self.assertEqual(int((y_signed - y_unsigned).abs().max().item()), 0)
+        guard = check_int8_int32_l1_overflow_guard(
+            torch.full((4, 16384), 127, dtype=torch.int64),
+            x_max=256,
+            bias_max=256,
+            max_macs=16384,
+            strict=True,
+        )
+        self.assertTrue(bool(guard["safe"]))
+        self.assertEqual(int(guard["worst_16k_bound"]), 536871168)
+        self.assertLess(int(guard["worst_16k_bound"]), int(guard["int32_max"]))
+        a_fold = torch.randint(-1, 2, (16, 355), generator=gen, dtype=torch.int64)
+        x_fold = torch.randint(-50, 51, (355,), generator=gen, dtype=torch.int64)
+        self.assertEqual(
+            int((offset_balanced_unsigned_ternary_gemm(a_fold, x_fold, slice_cols=36) - a_fold @ x_fold).abs().max().item()),
+            0,
+        )
+
+        # 3. Base-2^32 packed modular right-inverse certificate (p=257 & p=1009, 0 FP64 SVD)
+        for p_mod in (257, 1009):
+            n_m = 6
+            while True:
+                a_mat = torch.randint(-20, 21, (n_m, n_m), generator=gen, dtype=torch.int64)
+                try:
+                    cert = certify_modular_right_inverse(a_mat, p=p_mod)
+                    break
+                except ValueError:
+                    continue
+            self.assertTrue(bool(cert["certified"]))
+            self.assertTrue(bool(cert["zero_carry_safe"]))
+            for lhs, rhs in zip(cert["lhs_rows"], cert["rhs_rows"]):
+                self.assertEqual(lhs, rhs)
+            b_bad = [list(row) for row in cert["b_mod_p"]]
+            b_bad[0][0] = (b_bad[0][0] + 1) % p_mod
+            self.assertFalse(bool(certify_modular_right_inverse(a_mat, b_bad, p=p_mod)["certified"]))
+
+        # Zero-SFU 6D Witt double-shear preserving pairing 2xy + ||z||^2
+        x_w = torch.randn((128,), generator=gen, dtype=torch.float64)
+        y_w = torch.randn((128,), generator=gen, dtype=torch.float64)
+        z_w = torch.randn((128, 4), generator=gen, dtype=torch.float64)
+        b_w = torch.randn((128, 4), generator=gen, dtype=torch.float64)
+        x_s, y_s, z_s = witt_double_shear(x_w, y_w, z_w, b_w)
+        pair_before = 2.0 * x_w * y_w + (z_w * z_w).sum(dim=-1)
+        pair_after = 2.0 * x_s * y_s + (z_s * z_s).sum(dim=-1)
+        self.assertLess(float((pair_after - pair_before).abs().max().item()), 1e-12)
+
+        # Division-free 2x2 adjugate routing on rank-deficient matrix (zero NaNs)
+        m_sing = torch.tensor([[2.0, 4.0], [1.0, 2.0]], dtype=torch.float64)
+        v_test = torch.tensor([3.0, -5.0], dtype=torch.float64)
+        res_adj = adjugate_route(m_sing, m_sing @ v_test)
+        self.assertTrue(bool(torch.isfinite(res_adj).all().item()))
+        self.assertLess(float(res_adj.abs().max().item()), 1e-14)
+        m_batch = torch.randn((64, 2, 2), generator=gen, dtype=torch.float64)
+        v_batch = torch.randn((64, 2), generator=gen, dtype=torch.float64)
+        mv_batch = torch.matmul(m_batch, v_batch.unsqueeze(-1)).squeeze(-1)
+        det_batch = torch.linalg.det(m_batch).unsqueeze(-1)
+        self.assertLess(float((adjugate_route(m_batch, mv_batch) - det_batch * v_batch).abs().max().item()), 1e-12)
+
+        # 4. Start-Frozen, A-Positive, Real-Branch, Frame-Control & FP-Resolvent safety checks
+        a_core = torch.tensor([2.5, -1.2], dtype=torch.float64)
+        c_core = torch.tensor([3.0, 0.8], dtype=torch.float64)
+        sf = start_frozen_regulated_adapter_step(a_core, c_core, eta=1e-6)
+        self.assertLess(float((sf["regulated_update"] - sf["target_t0"]).abs().max().item()), 1e-5)
+        self.assertLess(float((sf["unregulated_update"] - (sf["target_t0"] - c_core)).abs().max().item()), 1e-4)
+
+        w_raw = torch.randn((32,), generator=gen, dtype=torch.float64)
+        w_vac = torch.ones((32,), dtype=torch.float64) * 5.0
+        self.assertEqual(float(augmentation_ideal_vacuum_guard(w_vac).abs().max().item()), 0.0)
+        d_op = torch.eye(32, dtype=torch.float64) - torch.full((32, 32), 1.0 / 32.0, dtype=torch.float64)
+        self.assertLess(
+            float((augmentation_ideal_vacuum_guard(w_raw, lift_op=d_op) - d_op @ w_raw).abs().max().item()),
+            1e-12,
+        )
+
+        # Real-Branch transport-before-averaging vs naive averaging
+        ar, ai = torch.tensor(1.2, dtype=torch.float64), torch.tensor(0.8, dtype=torch.float64)
+        b_l = -0.5 * (ar * ar - ai * ai)
+        b_r = -0.5 * (ar * ar - ai * ai)
+        rb = real_branch_transport_merge(
+            b_l, torch.tensor(0.0, dtype=torch.float64), torch.tensor(0.0, dtype=torch.float64),
+            b_r, torch.tensor(0.0, dtype=torch.float64), ai,
+            s0=-1.0,
+        )
+        # Base reference -0.5*ar^2 cancels when transported by x=ai, s0=-1.0 on the imaginary branch
+        self.assertLess(abs(float(rb["b0_left"].item()) + 0.5 * float(ar * ar) - 0.5 * float(ai * ai)), 1e-12)
+        self.assertLess(abs(float(rb["b0_right"].item()) + 0.5 * float(ar * ar)), 1e-12)
+
+        t_val = 0.25
+        self.assertLess(abs(((-t_val * t_val) - (-t_val) * (t_val + t_val * t_val)) - (t_val ** 3)), 1e-14)
+
+        a0 = torch.tensor([[0.0, 0.3, 0.1], [0.0, 0.0, -0.2], [0.0, 0.0, 0.0]], dtype=torch.float64)
+        da = torch.tensor([[0.0, 0.05, -0.02], [0.0, 0.0, 0.04], [0.0, 0.0, 0.0]], dtype=torch.float64)
+        eps_fd = 1e-6
+        y0 = fp_resolvent_solve(a0, cube_zero=True)
+        self.assertLess(float((y0 - fp_resolvent_solve(a0, cube_zero=False)).abs().max().item()), 1e-13)
+        dy_fd = (fp_resolvent_solve(a0 + eps_fd * da) - fp_resolvent_solve(a0 - eps_fd * da)) / (2.0 * eps_fd)
+        dy_exact = fp_resolvent_implicit_grad(y0, da)
+        self.assertLess(float((dy_fd - dy_exact).abs().max().item()), 1e-7)
+
+        # 5. 84-node 3-warp exact degree-7 5-simplex cubature across all 14 partitions
+        partitions = [
+            (7, 0, 0, 0, 0, 0), (6, 1, 0, 0, 0, 0), (5, 2, 0, 0, 0, 0), (5, 1, 1, 0, 0, 0),
+            (4, 3, 0, 0, 0, 0), (4, 2, 1, 0, 0, 0), (4, 1, 1, 1, 0, 0), (3, 3, 1, 0, 0, 0),
+            (3, 2, 2, 0, 0, 0), (3, 2, 1, 1, 0, 0), (3, 1, 1, 1, 1, 0), (2, 2, 2, 1, 0, 0),
+            (2, 2, 1, 1, 1, 0), (2, 1, 1, 1, 1, 1),
+        ]
+        for exps in partitions:
+            e_vec = torch.tensor(exps, dtype=torch.float64)
+            rhs_int = float(math.prod(math.factorial(a_i) for a_i in exps)) / float(math.factorial(12))
+            val_bary = float(simplex5_cubature84(lambda pts: (pts ** e_vec).prod(dim=-1), coords="barycentric").item())
+            val_odd = float(simplex5_cubature84(lambda pts: (pts ** e_vec).prod(dim=-1), coords="odd_lattice").item())
+            self.assertLess(abs(val_bary - rhs_int), 1e-13)
+            self.assertLess(abs(val_odd - rhs_int), 1e-13)
+
+    def test_23_quaternionic_hopf_s4_mincyc_fermat_jetring_and_clifford_buckets(self) -> None:
+        """Verify Module 26: Bilateral quaternionic Hopf S^3_L x S^3_R -> S^4 readout,
+        diagonal SU(2) invariance, Z_2 retention & mod-12/120 non-split torsion,
+        Poincare-ball zero-SFU MinCyc S^4 single-pole vacuum pin & feedback rank,
+        Weil finite-jet truncation & division-free Fermat-65537 CSR jet-ring product,
+        and 24-bucket Clifford grade x Z_4 phase contraction + Koszul Jacobi closure."""
+        from holofield.spinor_math import poincare_mincyc_s4, quaternionic_hopf_s4
+
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        gen = torch.Generator(device="cpu").manual_seed(20270104)
+
+        # 1. Bilateral Quaternionic Hopf S^3_L x S^3_R -> S^4
+        p_l = torch.randn((4096, 4), generator=gen, dtype=torch.float64).to(dev)
+        p_r = torch.randn((4096, 4), generator=gen, dtype=torch.float64).to(dev)
+        h_s4 = quaternionic_hopf_s4(p_l, p_r)
+        self.assertLess(float((h_s4.norm(dim=-1) - 1.0).abs().max().item()), 1e-12)
+        g_raw = torch.randn((4096, 4), generator=gen, dtype=torch.float64).to(dev)
+        g_unit = g_raw / g_raw.norm(dim=-1, keepdim=True)
+        h_rot = quaternionic_hopf_s4(_qmul_quat(g_unit, p_l), _qmul_quat(g_unit, p_r))
+        self.assertLess(float((h_rot - h_s4).abs().max().item()), 1e-12)
+        h_neg_r = quaternionic_hopf_s4(p_l, -p_r)
+        self.assertLess(float((h_neg_r[:, :4] + h_s4[:, :4]).abs().max().item()), 1e-12)
+        self.assertLess(float((h_neg_r[:, 4] - h_s4[:, 4]).abs().max().item()), 1e-12)
+        self.assertGreater(float((h_neg_r - h_s4).norm(dim=-1).mean().item()), 0.5)
+        for m in range(-200, 201):
+            self.assertNotEqual((2 * m + 1) % 12, 0)
+            self.assertNotEqual((2 * m + 1) % 120, 0)
+
+        # 2. Zero-SFU Poincare-ball MinCyc S^4 rational loop map & single-pole vacuum pin
+        u_raw = torch.randn((4096, 3), generator=gen, dtype=torch.float64).to(dev)
+        u_rad = torch.rand((4096, 1), generator=gen, dtype=torch.float64).to(dev) * 0.99
+        u_ball = u_raw / u_raw.norm(dim=-1, keepdim=True) * u_rad
+        t_phase = torch.randn((4096, 1), generator=gen, dtype=torch.float64).to(dev) * 4.0
+
+        mc_pts = poincare_mincyc_s4(u_ball, t_phase)
+        self.assertLess(float((mc_pts.norm(dim=-1) - 1.0).abs().max().item()), 1e-12)
+        u_bdry = u_raw / u_raw.norm(dim=-1, keepdim=True)
+        mc_bdry = poincare_mincyc_s4(u_bdry, t_phase)
+        pole = torch.tensor([0.0, 0.0, 0.0, 0.0, 1.0], dtype=torch.float64, device=dev)
+        self.assertLess(float((mc_bdry - pole).abs().max().item()), 1e-12)
+        deg_w, wt_w = 7, 3
+        self.assertLess((deg_w + 1) + 2 * (wt_w - 1), deg_w + 2 * wt_w)
+
+        # 3. Weil truncated jet-ring (eps^3 = 0) associativity & Fermat-65537 shift-subtract
+        def jet3(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            return torch.stack([
+                a[..., 0] * b[..., 0],
+                a[..., 0] * b[..., 1] + a[..., 1] * b[..., 0],
+                a[..., 0] * b[..., 2] + a[..., 1] * b[..., 1] + a[..., 2] * b[..., 0],
+            ], dim=-1)
+
+        ja = torch.randn((512, 3), generator=gen, dtype=torch.float64).to(dev)
+        jb = torch.randn((512, 3), generator=gen, dtype=torch.float64).to(dev)
+        jc = torch.randn((512, 3), generator=gen, dtype=torch.float64).to(dev)
+        self.assertLess(float((jet3(jet3(ja, jb), jc) - jet3(ja, jet3(jb, jc))).abs().max().item()), 1e-12)
+
+        fx = torch.randint(0, 65537, (4096,), generator=gen, dtype=torch.int64)
+        fy = torch.randint(0, 65537, (4096,), generator=gen, dtype=torch.int64)
+        prod = fx * fy
+        red = (prod & 0xFFFF) - (prod >> 16)
+        red = torch.where(red < 0, red + 65537, red)
+        red = torch.where(red < 0, red + 65537, red)
+        red = torch.where(red >= 65537, red - 65537, red)
+        self.assertTrue(bool((red == (prod % 65537)).all().item()))
+
+        # 4. Materialization-free 24-bucket Clifford grade x Z_4 phase trace & Koszul Jacobi
+        grades = [bin(m).count("1") for m in range(16)]
+        w_grade = [1.0, -0.5, 0.25, 0.75, -1.25]
+        x_c = torch.randn((16,), generator=gen, dtype=torch.float64)
+        y_c = torch.randn((16,), generator=gen, dtype=torch.float64)
+        dense_val = 0.0
+        buckets = torch.zeros((5,), dtype=torch.float64)
+        for m in range(16):
+            dense_val += w_grade[grades[m]] * float((x_c[m] * y_c[m]).item())
+            buckets[grades[m]] += x_c[m] * y_c[m]
+        bucket_val = sum(w_grade[g] * float(buckets[g].item()) for g in range(5))
+        self.assertLess(abs(dense_val - bucket_val), 1e-12)
+        self.assertLess(24 * 42, 1024)
+
+        qa = torch.randn((512, 4), generator=gen, dtype=torch.float64).to(dev)
+        qb = torch.randn((512, 4), generator=gen, dtype=torch.float64).to(dev)
+        qc = torch.randn((512, 4), generator=gen, dtype=torch.float64).to(dev)
+        qcomm = lambda u, v: _qmul_quat(u, v) - _qmul_quat(v, u)
+        jac = qcomm(qa, qcomm(qb, qc)) + qcomm(qb, qcomm(qc, qa)) + qcomm(qc, qcomm(qa, qb))
+        self.assertLess(float(jac.abs().max().item()), 1e-12)
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import math
 import sys
 import unittest
 from pathlib import Path
@@ -945,9 +946,85 @@ class TestHolofieldPhase6Possibility(unittest.TestCase):
         self.assertTrue(bool(verify_source_positive_dag_wavefront([0, 1, 2, 3], [1.0, -0.5, 2.0, 0.25])["anchored_acyclic"]))
         self.assertTrue(bool(char2_center_collapse_vs_ternary_diagnostic()["ternary_center_preserved"]))
 
+    def test_q17_gate_q20_hopf_s4_mincyc_witt_adjugate_vacuum_cubature84_and_modular_cert(self) -> None:
+        from holofield.hemispheres import (
+            augmentation_ideal_vacuum_guard,
+            real_branch_transport_merge,
+            simplex5_cubature84,
+        )
+        from holofield.spinor_math import (
+            adjugate_route,
+            poincare_mincyc_s4,
+            quat_mul,
+            quaternionic_hopf_s4,
+            witt_double_shear,
+        )
+        from holofield.spinor_muon import (
+            certify_modular_right_inverse,
+            check_int8_int32_l1_overflow_guard,
+            fp_resolvent_implicit_grad,
+            fp_resolvent_solve,
+            offset_balanced_unsigned_ternary_gemm,
+            start_frozen_regulated_adapter_step,
+        )
+        from holofield.wave_bus import HolographicWaveBus
+
+        gen = torch.Generator(device="cpu").manual_seed(20270104)
+        pl = torch.randn((32, 4), generator=gen, dtype=torch.float64)
+        pr = torch.randn((32, 4), generator=gen, dtype=torch.float64)
+        hs = quaternionic_hopf_s4(pl, pr)
+        self.assertLess(float((hs.norm(dim=-1) - 1.0).abs().max().item()), 1e-12)
+        g = torch.randn((32, 4), generator=gen, dtype=torch.float64)
+        g = g / g.norm(dim=-1, keepdim=True)
+        self.assertLess(float((quaternionic_hopf_s4(quat_mul(g, pl), quat_mul(g, pr)) - hs).abs().max().item()), 1e-12)
+        self.assertLess(float((quaternionic_hopf_s4(pl, -pr)[:, :4] + hs[:, :4]).abs().max().item()), 1e-12)
+
+        u = torch.randn((16, 3), generator=gen, dtype=torch.float64)
+        u_bdry = u / u.norm(dim=-1, keepdim=True)
+        pole = torch.tensor([0.0, 0.0, 0.0, 0.0, 1.0], dtype=torch.float64)
+        self.assertLess(float((poincare_mincyc_s4(u_bdry, 2.5) - pole).abs().max().item()), 1e-12)
+
+        x = torch.randn((16,), generator=gen, dtype=torch.float64)
+        y = torch.randn((16,), generator=gen, dtype=torch.float64)
+        z = torch.randn((16, 4), generator=gen, dtype=torch.float64)
+        b = torch.randn((16, 4), generator=gen, dtype=torch.float64)
+        xs, ys, zs = witt_double_shear(x, y, z, b)
+        self.assertLess(
+            float(((2.0 * xs * ys + (zs * zs).sum(dim=-1)) - (2.0 * x * y + (z * z).sum(dim=-1))).abs().max().item()),
+            1e-12,
+        )
+        ms = torch.tensor([[3.0, 6.0], [1.0, 2.0]], dtype=torch.float64)
+        ar = adjugate_route(ms, ms @ torch.tensor([2.0, -7.0], dtype=torch.float64))
+        self.assertTrue(bool(torch.isfinite(ar).all().item()))
+        self.assertLess(float(ar.abs().max().item()), 1e-13)
+
+        self.assertEqual(float(augmentation_ideal_vacuum_guard(torch.ones((12,), dtype=torch.float64) * 3.0).abs().max().item()), 0.0)
+        rb = real_branch_transport_merge(
+            torch.tensor(-0.4, dtype=torch.float64), torch.tensor(0.0, dtype=torch.float64), torch.tensor(0.0, dtype=torch.float64),
+            torch.tensor(-0.4, dtype=torch.float64), torch.tensor(0.0, dtype=torch.float64), torch.tensor(0.8, dtype=torch.float64),
+            s0=-1.0,
+        )
+        self.assertLess(abs(float(rb["b0_right"].item()) - (-0.72)), 1e-12)
+        c_val = float(simplex5_cubature84(lambda pts: pts[:, 0] ** 2 * pts[:, 1] ** 2 * pts[:, 2]).item())
+        c_ref = float(math.factorial(2) * math.factorial(2) * math.factorial(1)) / float(math.factorial(10))
+        self.assertLess(abs(c_val - c_ref), 1e-13)
+
+        sf = start_frozen_regulated_adapter_step(torch.tensor([1.5]), torch.tensor([2.0]), eta=1e-6)
+        self.assertLess(float((sf["regulated_update"] - sf["target_t0"]).abs().max().item()), 1e-5)
+        a0 = torch.tensor([[0.0, 0.2], [0.0, 0.0]], dtype=torch.float64)
+        y0 = fp_resolvent_solve(a0, cube_zero=True)
+        self.assertEqual(tuple(fp_resolvent_implicit_grad(y0, torch.eye(2, dtype=torch.float64)).shape), (2, 2))
+        self.assertTrue(bool(check_int8_int32_l1_overflow_guard(torch.full((2, 16384), 127, dtype=torch.int64))["safe"]))
+        wt = torch.randint(-1, 2, (4, 40), generator=gen, dtype=torch.int64)
+        xi = torch.randint(-10, 11, (40, 2), generator=gen, dtype=torch.int64)
+        self.assertEqual(int((offset_balanced_unsigned_ternary_gemm(wt, xi) - wt @ xi).abs().max().item()), 0)
+        cert = certify_modular_right_inverse([[3, 5], [2, 7]], p=257)
+        self.assertTrue(bool(cert["certified"]))
+        self.assertEqual(HolographicWaveBus().fast_bus_bytes, 512 * 4 * 4)
+
     def test_q6_all_8_falsification_gates_pass(self) -> None:
         res = run_benchmark(n_seeds=10, dequant_audit=True)
-        self.assertEqual(len(res["gates"]), 19)
+        self.assertEqual(len(res["gates"]), 20)
         self.assertTrue(res["all_pass"], f"Failed gates: {[k for k, (ok, _) in res['gates'].items() if not ok]}")
 
 

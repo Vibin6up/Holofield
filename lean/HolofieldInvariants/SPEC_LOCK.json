@@ -205,6 +205,22 @@
       "source_positive_dag_anchoring_and_wavefront_layering_schedule_invariance",
       "char_two_center_collapse_obstruction_vs_odd_ternary_and_koszul_parabolic_sign",
       "overnight_192gib_asymmetric_2pc_full_nf4_86b_and_single_pc_86b_unlock"
+    ],
+    "HalfAddressZeroCarryAndPlasticitySafety.lean": [
+      "half_address_split_lut_compression_and_xor_parity_drop_recovery",
+      "offset_balanced_unsigned_gemm_cancel_and_16384_mac_l1_overflow_guard",
+      "packed_modular_right_inverse_zero_carry_and_double_shear_adjugate_safety",
+      "orbit_shear_113x_quotient_and_rank1_radial_volume_jacobian",
+      "start_frozen_regulated_adapter_cancellation_vs_unregulated_phantom_drift",
+      "augmentation_ideal_vacuum_guard_zero_hallucination_and_exact_differential",
+      "transport_before_averaging_skew_phase_lock_and_non_nilpotent_resolvent",
+      "simplex_84_node_exact_degree7_cubature_and_dirichlet_linear_covariance"
+    ],
+    "QuaternionicHopfMinCycAndFermatJetRing.lean": [
+      "bilateral_quaternionic_hopf_s4_norm_z2_retention_and_mod12_heisenberg_nonsplit",
+      "poincare_mincyc_s4_zero_sfu_rational_norm_single_pole_pin_and_feedback_rank",
+      "weil_finite_jet_truncation_and_fermat_65537_division_free_jetring_bound",
+      "clifford_permutation_phase_class_bucketing_42x_reduction_and_koszul_jacobi"
     ]
   },
   "files": {
@@ -231,6 +247,8 @@
     "IsingLayerJSpaceAndWitnessShells.lean": "f2f5aa3d8624c61d768633f2517db9bdbde750635131f000450485d01c7d04cd",
     "PostFP32TilesMooseLiftsAndWholeBrain2PC.lean": "525c20f1f339ef6847a512d7650d088115a2ad66650add7a530d2fc4166e6d35",
     "OzakiGramFreeGenomicTernaryAndGodement.lean": "fbdc73c36545d6011c34003a94937e525b3e1fbdb71320f9277094b75cbf174c",
-    "HypergridPascalGrayAndAnchoring.lean": "ace745f2f3e7e5ab4a29c8ceafe63f21b0b2aab810c0179c44fa8418dbb33643"
+    "HypergridPascalGrayAndAnchoring.lean": "ace745f2f3e7e5ab4a29c8ceafe63f21b0b2aab810c0179c44fa8418dbb33643",
+    "HalfAddressZeroCarryAndPlasticitySafety.lean": "42d3fa7c80fc3d781dc29950a374eca99b910822aa86154201522ec696ded325",
+    "QuaternionicHopfMinCycAndFermatJetRing.lean": "1628e2ee55aa36529361533894ceffdc28c1756e83e9a3b98591979e602f06ef"
   }
 }

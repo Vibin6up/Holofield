@@ -34,7 +34,7 @@ import itertools
 import math
 from collections import deque
 from dataclasses import dataclass
-from typing import Dict, List, Literal, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -1849,6 +1849,10 @@ __all__ = [
     "verify_source_positive_dag_wavefront",
     "pascal_lax_gray_shear",
     "pascal_lax_gray_unshear",
+    "augmentation_ideal_vacuum_guard",
+    "transport_branch_to_base_b0",
+    "real_branch_transport_merge",
+    "simplex5_cubature84",
 ]
 
 
@@ -2543,3 +2547,121 @@ def euler_binomial_damped_sum(terms: Tensor, k_taps: int = 32) -> Tensor:
     prefix = terms[..., :-k].sum(dim=-1)
     tail = (terms[..., -k:] * w_tail).sum(dim=-1)
     return prefix + tail
+
+
+def augmentation_ideal_vacuum_guard(
+    w: Tensor,
+    *,
+    dim: int = -1,
+    lift_op: Optional[Tensor] = None,
+) -> Tensor:
+    """A-Positive augmentation-ideal vacuum guard P = I - e (0.0 rest drift).
+
+    Projects out the bare DC vacuum component before horizontal/predictive inverse lifts;
+    when lift_op is supplied, applies lift_op to the vacuum-projected tensor.
+    """
+    w_aug = w - w.mean(dim=dim, keepdim=True)
+    if lift_op is None:
+        return w_aug
+    return torch.matmul(w_aug, lift_op.to(dtype=w_aug.dtype, device=w_aug.device).transpose(-1, -2))
+
+
+def transport_branch_to_base_b0(
+    b: Tensor,
+    a: Tensor,
+    x: Tensor,
+    *,
+    s0: Tensor | float = 1.0,
+) -> Tensor:
+    """Transport a 2nd-order branch state back to base 0: B_0 = B + X A + 0.5 X^2 S_0."""
+    return b + x * a + 0.5 * (x * x) * s0
+
+
+def real_branch_transport_merge(
+    b_left: Tensor,
+    a_left: Tensor,
+    x_left: Tensor,
+    b_right: Tensor,
+    a_right: Tensor,
+    x_right: Tensor,
+    *,
+    s0: Tensor | float = 1.0,
+) -> Dict[str, Tensor]:
+    """Real-Branch transport-before-averaging bilateral callosal merge.
+
+    Transports both branches via B_0 = B + X A + 0.5 X^2 S_0 before averaging so
+    quadratic drift cancels identically instead of leaking +A_i^2 bias.
+    """
+    b0_left = transport_branch_to_base_b0(b_left, a_left, x_left, s0=s0)
+    b0_right = transport_branch_to_base_b0(b_right, a_right, x_right, s0=s0)
+    b0_merged = 0.5 * (b0_left + b0_right)
+    b_naive = 0.5 * (b_left + b_right)
+    return {
+        "b0_merged": b0_merged,
+        "b0_left": b0_left,
+        "b0_right": b0_right,
+        "b_naive": b_naive,
+        "quadratic_drift_canceled": b_naive - b0_merged,
+    }
+
+
+def _simplex5_cubature84_nodes(
+    *,
+    coords: Literal["barycentric", "odd_lattice"] = "barycentric",
+    dtype: torch.dtype = torch.float64,
+    device: torch.device | str = "cpu",
+) -> Tuple[Tensor, Tensor]:
+    """Generate the 84 nodes (1+6+21+56 <= 3*32 CUDA warps) and exact degree-7 Delta_5 weights."""
+    c_coeffs = (-220.0, 66.0, -12.0, 1.0)
+    denom_exact = float(64 * math.factorial(12))
+    nodes: List[List[float]] = []
+    weights: List[float] = []
+
+    def _gen(rem: int, depth: int, cur: List[int], d_ord: int) -> None:
+        if depth == 5:
+            ks = cur + [rem]
+            if coords == "barycentric":
+                s_den = float(2 * d_ord + 6)
+                nodes.append([(2 * k + 1) / s_den for k in ks])
+                weights.append(c_coeffs[d_ord] * (s_den ** 7) / denom_exact)
+            elif coords == "odd_lattice":
+                nodes.append([float(2 * k + 1) for k in ks])
+                weights.append(c_coeffs[d_ord] / denom_exact)
+            else:
+                raise ValueError(f"Unsupported coords mode: {coords!r}")
+            return
+        for k in range(rem + 1):
+            _gen(rem - k, depth + 1, cur + [k], d_ord)
+
+    for d_ord in range(4):
+        _gen(d_ord, 0, [], d_ord)
+    return (
+        torch.tensor(nodes, dtype=dtype, device=device),
+        torch.tensor(weights, dtype=dtype, device=device),
+    )
+
+
+def simplex5_cubature84(
+    fn: Callable[[Tensor], Tensor],
+    *,
+    coords: Literal["barycentric", "odd_lattice"] = "barycentric",
+    dtype: torch.dtype = torch.float64,
+    device: torch.device | str = "cpu",
+) -> Tensor:
+    """84-node 3-warp exact degree-7 6-modality Delta_5 simplex cubature.
+
+    Uses compositions of orders d=0..3 (1+6+21+56 = 84 nodes) with base coefficients
+    (-220, +66, -12, +1) / (64 * 12!). Default coords="barycentric" returns the exact
+    simplex integral int_{Delta_5} fn(p) dp (degree <= 7); coords="odd_lattice" evaluates
+    on unnormalized odd-integer lattice nodes (2*k_i + 1) for homogeneous degree-7 polynomials.
+    """
+    pts, w = _simplex5_cubature84_nodes(coords=coords, dtype=dtype, device=device)
+    try:
+        vals = fn(pts)
+        if not isinstance(vals, Tensor) or vals.ndim == 0 or int(vals.shape[0]) != 84:
+            vals = torch.stack([torch.as_tensor(fn(pt), dtype=dtype, device=device) for pt in pts], dim=0)
+    except Exception:
+        vals = torch.stack([torch.as_tensor(fn(pt), dtype=dtype, device=device) for pt in pts], dim=0)
+    vals_t = vals.to(dtype=dtype, device=device)
+    w_view = w.reshape(84, *([1] * (vals_t.ndim - 1)))
+    return (w_view * vals_t).sum(dim=0)

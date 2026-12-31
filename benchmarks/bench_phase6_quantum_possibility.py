@@ -1806,6 +1806,130 @@ def _eval_q19_hypergrid_2k_minus_1_pascal_gray_pl_shear_and_char2(seed: int) -> 
     }
 
 
+def _eval_q20_hopf_s4_mincyc_witt_adjugate_vacuum_cubature84_and_modular_cert(seed: int) -> Dict[str, float]:
+    """Q-20 (Modules 25 & 26): Quaternionic Hopf S^4, Poincare MinCyc S^4 boundary pin,
+    Witt double-shear, singular 2x2 adjugate routing, A-Positive vacuum guard, Real-Branch
+    transport-before-averaging, 84-node degree-7 Delta_5 cubature, Start-Frozen regulated
+    adapter parity, FP-Resolvent implicit grad, 16,384-MAC L1 guard & modular rank certs."""
+    from holofield.hemispheres import (
+        augmentation_ideal_vacuum_guard,
+        real_branch_transport_merge,
+        simplex5_cubature84,
+    )
+    from holofield.spinor_math import adjugate_route, poincare_mincyc_s4, quat_mul, witt_double_shear
+    from holofield.spinor_muon import (
+        certify_modular_right_inverse,
+        check_int8_int32_l1_overflow_guard,
+        fp_resolvent_implicit_grad,
+        fp_resolvent_solve,
+        offset_balanced_unsigned_ternary_gemm,
+        start_frozen_regulated_adapter_step,
+    )
+    from holofield.spinor_math import quaternionic_hopf_s4
+
+    gen = torch.Generator(device="cpu").manual_seed(int(seed) + 20000)
+
+    p_l = torch.randn((256, 4), generator=gen, dtype=torch.float64)
+    p_r = torch.randn((256, 4), generator=gen, dtype=torch.float64)
+    h_s4 = quaternionic_hopf_s4(p_l, p_r)
+    h_norm_err = float((h_s4.norm(dim=-1) - 1.0).abs().max().item())
+    g = torch.randn((256, 4), generator=gen, dtype=torch.float64)
+    g = g / g.norm(dim=-1, keepdim=True)
+    h_inv_err = float((quaternionic_hopf_s4(quat_mul(g, p_l), quat_mul(g, p_r)) - h_s4).abs().max().item())
+    h_z2_err = float((quaternionic_hopf_s4(p_l, -p_r)[:, :4] + h_s4[:, :4]).abs().max().item())
+
+    u_raw = torch.randn((256, 3), generator=gen, dtype=torch.float64)
+    u_ball = u_raw / u_raw.norm(dim=-1, keepdim=True) * (torch.rand((256, 1), generator=gen, dtype=torch.float64) * 0.99)
+    t_ph = torch.randn((256, 1), generator=gen, dtype=torch.float64) * 3.0
+    mc_norm_err = float((poincare_mincyc_s4(u_ball, t_ph).norm(dim=-1) - 1.0).abs().max().item())
+    pole = torch.tensor([0.0, 0.0, 0.0, 0.0, 1.0], dtype=torch.float64)
+    mc_pin_err = float((poincare_mincyc_s4(u_raw / u_raw.norm(dim=-1, keepdim=True), t_ph) - pole).abs().max().item())
+
+    xw = torch.randn((64,), generator=gen, dtype=torch.float64)
+    yw = torch.randn((64,), generator=gen, dtype=torch.float64)
+    zw = torch.randn((64, 4), generator=gen, dtype=torch.float64)
+    bw = torch.randn((64, 4), generator=gen, dtype=torch.float64)
+    xs, ys, zs = witt_double_shear(xw, yw, zw, bw)
+    witt_err = float(((2.0 * xs * ys + (zs * zs).sum(dim=-1)) - (2.0 * xw * yw + (zw * zw).sum(dim=-1))).abs().max().item())
+
+    m_sing = torch.tensor([[2.0, 4.0], [1.0, 2.0]], dtype=torch.float64)
+    adj_res = adjugate_route(m_sing, m_sing @ torch.tensor([3.0, -5.0], dtype=torch.float64))
+    adj_ok = 1.0 if (bool(torch.isfinite(adj_res).all().item()) and float(adj_res.abs().max().item()) < 1e-13) else 0.0
+
+    vac_drift = float(augmentation_ideal_vacuum_guard(torch.ones((16,), dtype=torch.float64) * 7.0).abs().max().item())
+    w_r = torch.randn((16,), generator=gen, dtype=torch.float64)
+    d_op = torch.eye(16, dtype=torch.float64) - torch.full((16, 16), 1.0 / 16.0, dtype=torch.float64)
+    aug_diff_err = float((augmentation_ideal_vacuum_guard(w_r, lift_op=d_op) - d_op @ w_r).abs().max().item())
+
+    ar = torch.tensor(1.2, dtype=torch.float64)
+    ai = torch.tensor(0.8, dtype=torch.float64)
+    b_val = -0.5 * (ar * ar - ai * ai)
+    rb = real_branch_transport_merge(
+        b_val, torch.tensor(0.0, dtype=torch.float64), torch.tensor(0.0, dtype=torch.float64),
+        b_val, torch.tensor(0.0, dtype=torch.float64), ai,
+        s0=-1.0,
+    )
+    rb_err = abs(float(rb["b0_right"].item()) + 0.5 * float(ar * ar))
+    rb_naive = abs(float(rb["b_naive"].item()) + 0.5 * float(ar * ar))
+
+    e_vec = torch.tensor([3, 2, 1, 1, 0, 0], dtype=torch.float64)
+    cub_exact = float(math.prod(math.factorial(int(a)) for a in e_vec.tolist())) / float(math.factorial(12))
+    cub_val = float(simplex5_cubature84(lambda pts: (pts ** e_vec).prod(dim=-1)).item())
+    cub_err = abs(cub_val - cub_exact)
+
+    a_c = torch.tensor([2.5, -1.2], dtype=torch.float64)
+    c_c = torch.tensor([3.0, 0.8], dtype=torch.float64)
+    sf = start_frozen_regulated_adapter_step(a_c, c_c, eta=1e-6)
+    sf_err = float((sf["regulated_update"] - sf["target_t0"]).abs().max().item())
+    sf_phan = float(sf["phantom_drift"].abs().min().item())
+
+    a0 = torch.tensor([[0.0, 0.3, 0.1], [0.0, 0.0, -0.2], [0.0, 0.0, 0.0]], dtype=torch.float64)
+    da = torch.tensor([[0.0, 0.05, -0.02], [0.0, 0.0, 0.04], [0.0, 0.0, 0.0]], dtype=torch.float64)
+    y0 = fp_resolvent_solve(a0, cube_zero=True)
+    dy_fd = (fp_resolvent_solve(a0 + 1e-6 * da) - fp_resolvent_solve(a0 - 1e-6 * da)) / 2e-6
+    fp_err = float((dy_fd - fp_resolvent_implicit_grad(y0, da)).abs().max().item())
+
+    wt = torch.randint(-1, 2, (8, 72), generator=gen, dtype=torch.int64)
+    xi = torch.randint(-64, 65, (72, 4), generator=gen, dtype=torch.int64)
+    gemm_err = float((offset_balanced_unsigned_ternary_gemm(wt, xi, slice_cols=36) - wt @ xi).abs().max().item())
+    l1_ok = 1.0 if bool(check_int8_int32_l1_overflow_guard(torch.full((2, 16384), 127, dtype=torch.int64))["safe"]) else 0.0
+
+    mod_ok = 1.0
+    for p_mod in (257, 1009):
+        while True:
+            am = torch.randint(-15, 16, (4, 4), generator=gen, dtype=torch.int64)
+            try:
+                cert = certify_modular_right_inverse(am, p=p_mod)
+                break
+            except ValueError:
+                continue
+        b_bad = [list(r) for r in cert["b_mod_p"]]
+        b_bad[0][0] = (b_bad[0][0] + 1) % p_mod
+        if not (bool(cert["certified"]) and (not bool(certify_modular_right_inverse(am, b_bad, p=p_mod)["certified"]))):
+            mod_ok = 0.0
+
+    return {
+        "h_norm_err": h_norm_err,
+        "h_inv_err": h_inv_err,
+        "h_z2_err": h_z2_err,
+        "mc_norm_err": mc_norm_err,
+        "mc_pin_err": mc_pin_err,
+        "witt_err": witt_err,
+        "adj_ok": adj_ok,
+        "vac_drift": vac_drift,
+        "aug_diff_err": aug_diff_err,
+        "rb_err": rb_err,
+        "rb_naive": rb_naive,
+        "cub_err": cub_err,
+        "sf_err": sf_err,
+        "sf_phan": sf_phan,
+        "fp_err": fp_err,
+        "gemm_err": gemm_err,
+        "l1_ok": l1_ok,
+        "mod_ok": mod_ok,
+    }
+
+
 def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, object]:
     seeds = list(LOCKED_EVAL_SEEDS_10[: max(1, min(10, int(n_seeds)))])
     q1_a, q1_c = [], []
@@ -1826,6 +1950,7 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
     q17_res: List[Dict[str, float]] = []
     q18_res: List[Dict[str, float]] = []
     q19_res: List[Dict[str, float]] = []
+    q20_res: List[Dict[str, float]] = []
     q1_bytes = 24
 
     for sd in seeds:
@@ -1880,6 +2005,7 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
         q17_res.append(_eval_q17_post_fp32_bf16_polar_express_moose_lifts_log_prime_and_triality(sd))
         q18_res.append(_eval_q18_ozaki_gram_free_genomic_ternary_godement_and_naturality(sd))
         q19_res.append(_eval_q19_hypergrid_2k_minus_1_pascal_gray_pl_shear_and_char2(sd))
+        q20_res.append(_eval_q20_hopf_s4_mincyc_witt_adjugate_vacuum_cubature84_and_modular_cert(sd))
 
     r8 = _eval_q08_hardware_and_lean()
 
@@ -1947,8 +2073,8 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
             and bool(r8["sm86_zero_stack"])
             and bool(r8["sm86_diwd_zero_sfu"])
             and bool(r8["lean_ok"])
-            and int(r8["lean_files"]) == 24
-            and int(r8["lean_theorems"]) == 155,
+            and int(r8["lean_files"]) == 26
+            and int(r8["lean_theorems"]) == 167,
             f"L2={int(r8['active_bytes']):,}B, out_r={float(r8['outlier_ratio']):.2f}, w8a8={float(r8['w8a8_drop_pp']):.2f}pp, spill=0, zero_sfu={r8['sm86_diwd_zero_sfu']}, lean={r8['lean_files']}/{r8['lean_theorems']}",
         ),
         "Q-09": (
@@ -2147,10 +2273,31 @@ def run_benchmark(n_seeds: int = 10, dequant_audit: bool = True) -> Dict[str, ob
             and min(r["c2_ok"] for r in q19_res) == 1.0,
             f"hg=511({min(r['comp_256'] for r in q19_res):.1f}x), su2={max(r['su2_err'] for r in q19_res):.1e}, pasc={max(r['pasc_err'] for r in q19_res):.1e}, shock=0, pl={max(r['pl_err'] for r in q19_res):.1e}, wf=ok, c2=ok",
         ),
+        "Q-20": (
+            max(r["h_norm_err"] for r in q20_res) < 1e-12
+            and max(r["h_inv_err"] for r in q20_res) < 1e-12
+            and max(r["h_z2_err"] for r in q20_res) < 1e-12
+            and max(r["mc_norm_err"] for r in q20_res) < 1e-12
+            and max(r["mc_pin_err"] for r in q20_res) < 1e-12
+            and max(r["witt_err"] for r in q20_res) < 1e-12
+            and min(r["adj_ok"] for r in q20_res) == 1.0
+            and max(r["vac_drift"] for r in q20_res) == 0.0
+            and max(r["aug_diff_err"] for r in q20_res) < 1e-12
+            and max(r["rb_err"] for r in q20_res) < 1e-12
+            and min(r["rb_naive"] for r in q20_res) > 0.1
+            and max(r["cub_err"] for r in q20_res) < 1e-13
+            and max(r["sf_err"] for r in q20_res) < 1e-5
+            and min(r["sf_phan"] for r in q20_res) > 0.5
+            and max(r["fp_err"] for r in q20_res) < 1e-7
+            and max(r["gemm_err"] for r in q20_res) == 0.0
+            and min(r["l1_ok"] for r in q20_res) == 1.0
+            and min(r["mod_ok"] for r in q20_res) == 1.0,
+            f"hopf={max(r['h_inv_err'] for r in q20_res):.1e}, mincyc={max(r['mc_pin_err'] for r in q20_res):.1e}, witt={max(r['witt_err'] for r in q20_res):.1e}, vac=0, cub84={max(r['cub_err'] for r in q20_res):.1e}, sf={max(r['sf_err'] for r in q20_res):.1e}, mod=ok",
+        ),
     }
 
     all_pass = all(ok for ok, _ in gates.values())
-    print(f"=== Holofield v5.0 QCPF Phase 6 Benchmark ({len(seeds)} seeds, dequant={dequant_audit}) ===")
+    print(f"=== Holofield v5.1 QCPF Phase 6 Benchmark ({len(seeds)} seeds, dequant={dequant_audit}) ===")
     for gid, (ok, msg) in gates.items():
         status = "PASS" if ok else "FAIL"
         print(f"  [{status}] {gid}: {msg}")
